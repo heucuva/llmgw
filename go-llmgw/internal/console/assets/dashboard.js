@@ -1,0 +1,483 @@
+import { Chart } from './vendor.js';
+
+const byID = id => document.getElementById(id);
+const text = (id, value) => { byID(id).textContent = value; };
+const number = value => value.toLocaleString();
+const sum = (rows, field) => rows.reduce((total, row) => total + (row[field] || 0), 0);
+const duration = ms => ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`;
+const rate = value => value ? `${value.toFixed(1)} tok/s` : 'N/A';
+const percent = (value, limit) => limit ? `${(value / limit * 100).toFixed(1)}%` : 'N/A';
+const matches = (field, values) => values.join(' ').toLowerCase().includes(byID(field).value.trim().toLowerCase());
+const clock = new Intl.DateTimeFormat([], {hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
+const compact = new Intl.NumberFormat([], {notation: 'compact', maximumFractionDigits: 1});
+const graphs = new Map();
+const measured = new Set(['mean_ms', 'first_output_ms', 'output_rate']);
+const blocked = [['queue_full', 'Queue full', '--failed'], ['queue_timeout', 'Timeout', '--secondary'],
+  ['queue_disabled', 'Queue disabled', '--muted'], ['pool_inactive', 'Inactive']];
+const outcomes = [['gateway_busy', 'Busy responses', '--failed'], ['capacity_recoveries', 'Planner recoveries']];
+const series = [
+  ['Requests', 'requests', [['requests', 'Finished'], ['failed', 'Failed', '--failed'], ['canceled', 'Canceled', '--secondary']]],
+  ['Token usage', 'tokens', [['input_tokens', 'Input', '--secondary'], ['output_tokens', 'Output']]],
+  ['Response latency', 'ms', [['mean_ms', 'Mean'], ['first_output_ms', 'First output', '--secondary']]],
+  ['Output throughput', 'tok/s', [['output_rate', 'Output rate', '--secondary']]],
+  ['Model calls', 'calls', [['calls', 'Generations']]],
+  ['Reasoning watchdog', 'events', [['reasoning_warnings', 'Warnings', '--secondary'], ['reasoning_stops', 'Stops', '--failed']]],
+  ['Blocked reservations', 'events', blocked],
+  ['Capacity outcomes', 'events', outcomes],
+];
+
+function node(tag, content) {
+  const result = document.createElement(tag);
+  if (content != null) result.append(content);
+  return result;
+}
+
+function bytes(value) {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) { value /= 1024; index++; }
+  return `${number(+value.toFixed(2))} ${units[index]}`;
+}
+
+function usedSlots({active, available}) {
+  return `${number(active)} / ${number(active + available)}`;
+}
+
+function meter(row) {
+  const {name, active, available, capacity, disabled} = row;
+  const progress = node('progress');
+  progress.max = active + available || 1;
+  progress.value = active;
+  progress.setAttribute('aria-label', `${name} slots used`);
+  progress.setAttribute('aria-valuetext', `${number(active)} used, ${number(available)} available`);
+  const slots = node('span', progress);
+  slots.className = 'slot-count';
+  slots.title = `${number(capacity)} configured`;
+  slots.append(usedSlots(row), node('small', `${number(available)} available${disabled ? ' (disabled)' : ''}`));
+  return slots;
+}
+
+function table(id, rows, empty) {
+  const body = byID(id);
+  const focused = document.activeElement;
+  const focusRow = body.contains(focused) && focused.matches('a') ? focused.closest('tr').cells[0].textContent : null;
+  body.replaceChildren();
+  for (const values of rows) {
+    const row = node('tr');
+    for (const value of values) row.append(node('td', value));
+    body.append(row);
+    if (focusRow !== null && row.cells[0].textContent === focusRow) {
+      Array.from(row.querySelectorAll('a')).find(link => link.href === focused.href)?.focus({preventScroll: true});
+    }
+  }
+  if (!rows.length) {
+    const cell = node('td', empty);
+    cell.colSpan = body.closest('table').tHead.rows[0].cells.length;
+    cell.className = 'empty';
+    body.append(node('tr', cell));
+  }
+}
+
+function options(select, items) {
+  const current = select.value;
+  if (select.options.length === items.length && items.every(([key], index) => select.options[index].value === key)) return;
+  select.replaceChildren(...items.map(([key, name]) => new Option(name, key)));
+  select.value = items.some(([key]) => key === current) ? current : items[0][0];
+}
+
+const poolHash = name => `#pools?${new URLSearchParams({name})}`;
+const meanTime = model => model.calls ? duration(model.mean_ms) : 'N/A';
+
+function poolLink(name) {
+  const link = node('a', name);
+  link.href = poolHash(name);
+  return link;
+}
+
+function renderPoolSummary(pools) {
+  const rows = [];
+  for (const pool of pools) {
+    const members = (pool.members || []).map(model => model.name);
+    if (!matches('pool-filter', [pool.name, pool.strategy, ...members])) continue;
+    rows.push([poolLink(pool.name), members.join(', ') || 'No enabled models', pool.strategy,
+      meter(pool), number(pool.queued),
+      ...blocked.map(([field]) => number(pool[field] ?? 0))]);
+  }
+  text('pool-count', `${rows.length} of ${pools.length}`);
+  table('pool-rows', rows, pools.length ? 'No matching pools' : 'No active pools');
+}
+
+function warmupMeter({name, warmup}) {
+  if (!warmup) return 'N/A';
+  const {samples, target, failed, stale} = warmup;
+  const meter = node('span', `${number(samples)} / ${number(target)}`);
+  meter.className = 'warmup';
+  const bar = node('progress');
+  bar.max = target;
+  bar.value = samples;
+  bar.setAttribute('aria-label', `${name} latency samples`);
+  bar.setAttribute('aria-valuetext', `${number(samples)} of ${number(target)} samples`);
+  meter.append(bar);
+  if (failed || stale) {
+    meter.classList.add(failed ? 'failed' : 'stale');
+    meter.append(node('small', failed ? 'Last call failed' : 'Expired'));
+  }
+  return meter;
+}
+
+function memberships(model) {
+  const tags = node('div');
+  tags.className = 'memberships';
+  for (const name of model.pools) {
+    const link = poolLink(name);
+    link.className = 'pill';
+    tags.append(link);
+  }
+  return tags;
+}
+
+function modelTable(models, empty, pool) {
+  const columns = [['Registration', model => model.name]];
+  if (!pool) columns.push(['Memberships', memberships]);
+  columns.push(['Slots', meter]);
+  if (pool?.strategy === 'fastest') {
+    columns.push(['Warm-up', warmupMeter, 'Current successful latency samples / configured target for this pool']);
+  }
+  columns.push(
+    ['Assignments', model => number(model.assignments ?? 0), 'New worker reservations, including work still in progress'],
+    ['Continuations', model => number(model.continuations ?? 0), 'Resumed work pinned to the same worker, excluding retries'],
+    ['Retries', model => number(model.retries ?? 0), 'Worker reservations for another attempt, including pinned retries'],
+    ['Calls', model => number(model.calls), 'Finished generations, including failed attempts'],
+    ['Mean time', meanTime], ['Input', model => number(model.input_tokens)], ['Output', model => number(model.output_tokens)],
+    ['Tok/s', model => model.output_rate ? model.output_rate.toFixed(1) : 'N/A'],
+    ['Warnings', model => number(model.reasoning_warnings)], ['Stops', model => number(model.reasoning_stops)],
+  );
+  const header = byID(pool ? 'pool-columns' : 'model-columns');
+  if (header.cells.length !== columns.length) {
+    header.replaceChildren(...columns.map(([label, , hint]) => {
+      const cell = node('th', label);
+      if (hint) cell.title = hint;
+      return cell;
+    }));
+  }
+  const rows = models.map(model => columns.map(([, render]) => render(model)));
+  table(pool ? 'pool-members' : 'model-rows', rows, empty);
+}
+
+function renderPool(pools) {
+  const select = byID('pool-select');
+  options(select, pools.length ? pools.map(pool => [pool.name, pool.name]) : [['', 'No active pools']]);
+  select.disabled = !pools.length;
+  byID('pool-view').hidden = !pools.length;
+  if (!pools.length) {
+    text('pool-strategy', '');
+    return;
+  }
+  const requested = new URLSearchParams(location.hash.split('?')[1]).get('name');
+  const pool = pools.find(pool => pool.name === requested) || pools[select.selectedIndex];
+  if (requested !== pool.name) window.history.replaceState(null, '', poolHash(pool.name));
+  if (select.value !== pool.name) select.value = pool.name;
+  select.onchange = () => { location.hash = poolHash(select.value); };
+  text('pool-strategy', `Strategy: ${pool.strategy}`);
+  text('pool-slots', usedSlots(pool));
+  text('pool-queued', number(pool.queued));
+  text('pool-full', number(pool.queue_full));
+  text('pool-timeouts', number(pool.queue_timeout));
+  text('pool-disabled', number(pool.queue_disabled));
+  text('pool-inactive', number(pool.pool_inactive));
+  const members = pool.members || [];
+  text('pool-member-count', number(members.length));
+  modelTable(members, 'No enabled models', pool);
+  renderDistribution('pool-distribution', members);
+}
+
+function renderModels(models) {
+  const pool = byID('model-pool').value;
+  const selected = models.filter(model => (!pool || model.pools.includes(pool)) && matches('model-filter', [model.name, ...model.pools]));
+  text('capacity', `${selected.length} of ${models.length} models`);
+  modelTable(selected, models.length ? 'No matching models' : 'No active models');
+  renderDistribution('distribution', selected);
+}
+
+function renderDistribution(id, selected) {
+  const distribution = byID(id);
+  distribution.replaceChildren();
+  for (const [field, title] of [['calls', 'Generation calls'], ['output_tokens', 'Output tokens']]) {
+    const group = node('section');
+    group.className = 'details';
+    group.append(node('h2', title));
+    const total = sum(selected, field);
+    for (const model of selected.toSorted((left, right) => right[field] - left[field])) {
+      const line = node('div');
+      line.className = 'share';
+      const bar = node('progress');
+      bar.value = model[field];
+      bar.max = total || 1;
+      bar.setAttribute('aria-label', `${model.name} ${title}`);
+      line.append(node('span', model.name), bar, node('b', percent(model[field], total)));
+      group.append(line);
+    }
+    if (!selected.length) group.append(node('p', 'No selected models'));
+    distribution.append(group);
+  }
+}
+
+function graph(canvas, bins, fields, spark = false) {
+  const style = getComputedStyle(canvas);
+  const color = name => style.getPropertyValue(name).trim();
+  const labels = bins.map(bin => clock.format(bin.time * 1000));
+  const datasets = fields.map(([field, label, variable = '--accent']) => {
+    const data = bins.map(bin => measured.has(field) && !bin[field] ? null : bin[field]);
+    const pointRadius = data.map((value, index) => value != null && data[index - 1] == null && data[index + 1] == null ? 3 : 0);
+    return {
+      label, data, borderColor: color(variable), backgroundColor: `${color(variable)}20`,
+      fill: true, borderWidth: 2, pointRadius, pointHoverRadius: 4, cubicInterpolationMode: 'monotone',
+    };
+  });
+  const existing = graphs.get(canvas);
+  if (existing) {
+    existing.data.labels = labels;
+    datasets.forEach((dataset, index) => Object.assign(existing.data.datasets[index], dataset));
+    existing.update('none');
+    return;
+  }
+  const tick = { color: color('--muted'), font: { family: 'Manrope', size: 11 } };
+  const chart = new Chart(canvas, {
+    type: 'line', data: { labels, datasets },
+    options: {
+      animation: false, responsive: true, maintainAspectRatio: false, normalized: true,
+      interaction: { mode: 'index', intersect: false },
+      scales: {
+        x: { display: !spark, grid: {display: false}, ticks: {...tick, maxRotation: 0, maxTicksLimit: 6} },
+        y: { display: !spark, beginAtZero: true, suggestedMax: 1, border: {display: false}, grid: { color: color('--rule') },
+          ticks: { ...tick, precision: measured.has(fields[0][0]) ? undefined : 0, maxTicksLimit: 5, callback: value => compact.format(value) } },
+      },
+      plugins: {
+        tooltip: { enabled: !spark, callbacks: { label: point => `${point.dataset.label}: ${number(+point.parsed.y.toFixed(2))}` } },
+        legend: { display: !spark, position: 'bottom', align: 'start', labels: {
+          color: color('--muted'), usePointStyle: true, pointStyle: 'line', boxWidth: 16, font: { family: 'Manrope', size: 12 },
+        } },
+      },
+    },
+  });
+  graphs.set(canvas, chart);
+}
+
+function renderGraphs(container, bins, definitions) {
+  for (const [index, [title, unit, fields]] of definitions.entries()) {
+    let section = container.children[index];
+    if (!section) {
+      section = node('section');
+      const heading = node('h2', title);
+      heading.append(node('small', unit));
+      const canvas = node('canvas');
+      canvas.setAttribute('role', 'img');
+      canvas.setAttribute('aria-label', `${title} per minute`);
+      const plot = node('div', canvas);
+      plot.className = 'chart';
+      section.append(heading, plot, node('small', 'No recent samples'));
+      container.append(section);
+    }
+    section.lastChild.hidden = bins.some(bin => fields.some(([key]) => bin[key] > 0));
+    graph(section.querySelector('canvas'), bins, fields);
+  }
+}
+
+function details(id, entries) {
+  byID(id).replaceChildren(...entries.flatMap(([label, value]) => [node('dt', label), node('dd', value)]));
+}
+
+function fileCount(ranges) {
+  return new Set(ranges.map(file => file.path)).size;
+}
+
+function viewButton(label, action) {
+  const button = node('button', 'View');
+  button.setAttribute('aria-label', `View ${label}`);
+  button.onclick = action;
+  return button;
+}
+
+const documentSize = file => file.live && !file.bytes ? 'Not saved' : bytes(file.bytes);
+let filePage = 0, documentView;
+export function cacheTables(rows, preview, notice = '') {
+  const user = byID('cache-user'), key = byID('cache-key');
+  const users = [...new Set(rows.map(row => row.username))].sort();
+  options(user, [['', 'All users'], ...users.map(name => [name || '-', name || 'Unassigned'])]);
+  const spaces = rows.map(row => {
+    const keyName = row.key || `Removed key ${row.namespace?.slice(0, 8) || ''}`;
+    const name = `${row.username || 'Unassigned'} / ${keyName}`;
+    return { ...row, name, keyName, id: row.namespace || `${row.username}/${row.key}`, items: row.items || [] };
+  }).sort((left, right) => left.name.localeCompare(right.name));
+  const selected = spaces.filter(row => !user.value || (row.username || '-') === user.value);
+  options(key, [['', 'All keys'], ...selected.filter(row => row.id).map(row => [row.id, row.name])]);
+  const all = rows.flatMap(row => row.ranges);
+  text('cache-size', bytes(sum(all, 'bytes')));
+  details('cache-counts', [['Files across keys', number(rows.reduce((count, row) => count + fileCount(row.ranges), 0))],
+    ['Ranges', number(all.length)], ['Handoffs', number(all.filter(file => !file.saved).length)],
+    ['Saved snapshots', number(all.filter(file => file.saved).length)]]);
+  text('namespace-count', `${selected.length} of ${rows.length}`);
+  const reset = () => { filePage = 0; cacheTables(rows, preview, notice); };
+  const switchView = documents => {
+    documentView = documents;
+    byID('file-filter').value = '';
+    byID('file-rows').closest('.scroll').scrollLeft = 0;
+    reset();
+  };
+  user.onchange = () => { key.value = ''; switchView(undefined); };
+  key.onchange = () => switchView(undefined);
+  byID('show-documents').onclick = () => switchView(true);
+  byID('show-ranges').onclick = () => switchView(false);
+  byID('file-limit').onchange = byID('file-filter').oninput = reset;
+  table('namespaces', selected.map(row => [row.username || 'Unassigned', row.keyName,
+    number(fileCount(row.ranges)), number(row.ranges.length), bytes(sum(row.ranges, 'bytes')), number(row.documents),
+    number(row.checkpoints), bytes(row.bytes), viewButton(row.name, () => {
+      key.value = row.id;
+      switchView(undefined);
+      byID('cached-files').scrollIntoView({block: 'start'});
+      byID('file-filter').focus({preventScroll: true});
+    })]), notice || 'No cached documents');
+
+  const scope = selected.filter(row => !key.value || key.value === row.id);
+  const ranges = scope.reduce((count, row) => count + row.ranges.length, 0);
+  const documents = scope.reduce((count, row) => count + row.items.length, 0);
+  if (!rows.length) documentView = undefined;
+  const showDocuments = documentView ?? (ranges === 0 && documents > 0);
+  text('document-total', number(documents));
+  text('range-total', number(ranges));
+  byID('show-documents').setAttribute('aria-pressed', String(showDocuments));
+  byID('show-ranges').setAttribute('aria-pressed', String(!showDocuments));
+  const search = showDocuments ? 'Search documents' : 'Search file paths';
+  byID('file-filter').placeholder = search;
+  byID('file-filter').setAttribute('aria-label', search);
+  const columns = showDocuments
+    ? ['Document', 'Username / key', 'State', 'Disk size', 'Ranges', 'Last accessed', 'Expires', 'Actions']
+    : ['Path', 'Username / key', 'Lines', 'Size', 'State', 'Fetched', 'Expires', 'Actions'];
+  byID('cache-columns').replaceChildren(...columns.map(title => node('th', title)));
+  const timeField = showDocuments ? 'accessed' : 'fetched';
+  const files = scope.flatMap(row => (showDocuments ? row.items : row.ranges).map(file => ({ ...file, name: row.name })))
+    .filter(file => matches('file-filter', showDocuments ? [file.label, file.state, file.checkpoint ? 'checkpoint' : 'plan'] : [file.path, file.document]))
+    .sort((left, right) => Number(!!right.live) - Number(!!left.live) || Date.parse(right[timeField]) - Date.parse(left[timeField]));
+  const limit = Number(byID('file-limit').value) || files.length || 1;
+  filePage = Math.min(filePage, Math.max(0, Math.ceil(files.length / limit) - 1));
+  const start = filePage * limit, end = Math.min(start + limit, files.length);
+  const stamp = value => {
+    const date = new Date(value);
+    const time = node('time', showDocuments ? date.toLocaleString() : date.toLocaleTimeString());
+    time.dateTime = value;
+    time.title = date.toLocaleString();
+    return time;
+  };
+  const empty = showDocuments ? 'No stored documents' : 'No cached file ranges';
+  table('file-rows', files.slice(start, end).map(file => showDocuments ? [
+    file.label, file.name, file.checkpoint ? `Checkpoint / ${file.state}` : file.state, documentSize(file), number(file.ranges),
+    stamp(file.accessed), file.live ? '-' : stamp(file.expires), file.details ? viewButton(file.label, () => preview(file)) : 'Metadata only',
+  ] : [file.path, file.name, `${file.start}-${file.end}`,
+    bytes(file.bytes), file.saved ? 'Snapshot' : 'Handoff', stamp(file.fetched), stamp(file.expires),
+    file.ref ? viewButton(`${file.path} lines ${file.start}-${file.end}`, () => preview(file)) : 'Metadata only']),
+  notice || (byID('file-filter').value ? 'No matching entries' : empty));
+  text('file-count', files.length ? `${start + 1}-${end} of ${files.length}` : showDocuments ? '0 documents' : '0 ranges');
+  byID('file-prev').disabled = start === 0;
+  byID('file-next').disabled = end === files.length;
+  byID('file-prev').onclick = () => { filePage--; cacheTables(rows, preview, notice); };
+  byID('file-next').onclick = () => { filePage++; cacheTables(rows, preview, notice); };
+}
+
+export function cacheDetails(file, summary) {
+  if (!file.label) {
+    details('document-info', [['Type', file.saved ? 'Snapshot' : 'Handoff'], ['Document', file.document],
+      ['Lines', `${file.start}-${file.end}`], ['Text size', bytes(file.bytes)],
+      ['Fetched', new Date(file.fetched).toLocaleString()], ['Expires', new Date(file.expires).toLocaleString()]]);
+    return;
+  }
+  details('document-info', [['Type', summary.kind], ['State', file.state], ['API', summary.api || 'N/A'],
+    [file.live && file.bytes ? 'Last saved size' : 'Disk size', documentSize(file)], [file.live ? 'Last updated' : 'Last accessed', new Date(file.accessed).toLocaleString()],
+    ['Expires', file.live ? '-' : new Date(file.expires).toLocaleString()], ['Planner rounds', number(summary.rounds)],
+    ['Planner messages', number(summary.messages)], ['Component messages', number(summary.component_messages)],
+    ['Completed components', `${summary.completed} / ${summary.components}`], ['Pending tool calls', number(summary.pending)],
+    ['Document lookups', number(summary.lookups)], ['Current file ranges', number(file.ranges)]]);
+}
+
+let lastPage;
+export function resetGraphs() {
+  for (const chart of graphs.values()) chart.destroy();
+  graphs.clear();
+}
+
+export function dashboard(status, page, controlling) {
+  if (page !== lastPage) resetGraphs();
+  lastPage = page;
+  const { completed, failed, canceled, active, server_state: state, uptime_seconds: up, cache } = status;
+  const models = status.models || [], pools = status.pools || [], bins = status.history || [];
+  const used = sum(models, 'active'), available = sum(models, 'available'), queued = sum(pools, 'queued');
+  const capacity = used + available;
+  const uptime = `${Math.floor(up / 3600)}h ${Math.floor(up / 60) % 60}m ${up % 60}s`;
+  byID('load').value = capacity ? used / capacity * 100 : 0;
+  text('load-value', capacity ? `${Math.round(used / capacity * 100)}%` : 'N/A');
+  options(byID('model-pool'), [['', 'All pools'], ...pools.map(pool => [pool.name, pool.name])]);
+  if (page === 'overview') {
+    const total = completed + failed + canceled;
+    text('uptime', state === 'running' ? `Up ${uptime}` : '');
+    text('requests', number(total));
+    text('success', percent(completed, total));
+    text('recent', number(bins.at(-1)?.requests || 0));
+    for (const key of ['completed', 'failed', 'canceled', 'active']) text(key, number(status[key]));
+    text('queued', number(queued));
+    text('slots', usedSlots({active: used, available}));
+    text('latency', completed ? duration(status.mean_ms) : 'N/A');
+    text('percentile', completed ? duration(status.p95_ms) : 'N/A');
+    text('first', status.first_output_ms ? duration(status.first_output_ms) : 'N/A');
+    text('rate', rate(status.output_rate));
+    text('tokens-in', number(status.input_tokens));
+    text('tokens-out', number(status.output_tokens));
+    text('calls', number(sum(models, 'calls')));
+    text('warnings', number(sum(models, 'reasoning_warnings')));
+    text('stops', number(sum(models, 'reasoning_stops')));
+    for (const [field] of [...outcomes, ...blocked]) text(field, number(status[field] ?? 0));
+    text('traffic-window', bins.length ? `Last ${number(bins.length)} min` : '');
+    graph(byID('latency-trend'), bins, [['mean_ms', 'Mean']], true);
+    graph(byID('rate-trend'), bins, [['output_rate', 'Output rate', '--secondary']], true);
+    graph(byID('calls-trend'), bins, [['calls', 'Calls', '--failed']], true);
+    renderPoolSummary(pools);
+    byID('no-models').hidden = !!models.length;
+    byID('model-means').replaceChildren(...models.map(model => {
+      const row = node('div', node('dt', model.name));
+      row.append(node('dd', meanTime(model)));
+      return row;
+    }));
+    renderGraphs(byID('home-charts'), bins, series.slice(0, 2));
+  } else if (page === 'models') {
+    renderModels(models);
+  } else if (page === 'pools') {
+    renderPool(pools);
+  } else if (page === 'cache') {
+    const hits = status.reads_cached || 0, misses = status.reads_missed || 0;
+    text('cache-mode', cache?.quota ? (cache.persistent ? 'Persistent' : 'Temporary') : (state === 'running' ? 'Planner disabled' : 'Not open'));
+    text('cache-used', bytes(cache?.bytes || 0));
+    byID('cache-meter').max = cache?.quota || 1;
+    byID('cache-meter').value = cache?.bytes || 0;
+    details('cache-storage', [['Quota', bytes(cache?.quota || 0)], ['Utilization', percent(cache?.bytes, cache?.quota)],
+      ['Available', bytes(Math.max(0, (cache?.quota || 0) - (cache?.bytes || 0)))], ['Documents', number(cache?.documents || 0)]]);
+    text('cache-ratio', percent(hits, hits + misses));
+    graph(byID('cache-trend'), bins, [['reads_cached', 'Hits'], ['reads_missed', 'Misses', '--secondary']], true);
+    details('cache-lookups', [['Hits', number(hits)], ['Misses', number(misses)],
+      ['Native conversions', number(status.reads_native || 0)], ['Merged reads', number(status.reads_merged || 0)]]);
+  } else if (page === 'telemetry') {
+    const select = byID('time-window');
+    const ranges = [5, 15, 30, 60].filter(minutes => minutes < bins.length).map(minutes => [String(minutes), `Last ${minutes} min`]);
+    options(select, [['', bins.length ? `Last ${bins.length} min` : 'No history'], ...ranges]);
+    select.options[0].text = bins.length ? `Last ${bins.length} min` : 'No history';
+    renderGraphs(byID('charts'), bins.slice(-Number(select.value)), series);
+  } else if (page === 'administration') {
+    const messages = {running: 'Running', starting: 'Starting...', stopping: 'Stopping...', stopped: 'Stopped', restarting: 'Restarting...', failed: 'Unavailable. Check the serve terminal for details.'};
+    text('server-state', messages[state] || 'Unavailable');
+    byID('server-state').dataset.state = state;
+    byID('start-server').disabled = controlling || !['stopped', 'failed'].includes(state);
+    byID('restart-server').disabled = byID('stop-server').disabled = controlling || state !== 'running';
+    details('server-details', [['Listener', status.listen], ['Profile', status.profile], ['Uptime', state === 'running' ? uptime : 'N/A'],
+      ['Requests in flight', number(active)], ['Queued', number(queued)], ['Authentication', status.keyed ? 'API key' : 'Off']]);
+    details('storage-details', cache?.quota ? [['Mode', cache.persistent ? 'Persistent' : 'Temporary'], ['Encryption', 'AES-256-GCM'],
+      ['Documents', number(cache.documents)], ['Used', bytes(cache.bytes)], ['Quota', bytes(cache.quota)], ['Utilization', percent(cache.bytes, cache.quota)]]
+      : [['Mode', state === 'running' ? 'Planner disabled' : 'Not open']]);
+  }
+}

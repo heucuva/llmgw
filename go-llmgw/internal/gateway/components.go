@@ -1,0 +1,497 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"slices"
+	"sync"
+	"time"
+)
+
+type component struct {
+	Source   *assignmentRef  `json:"source,omitempty"`
+	Retry    *assignmentRef  `json:"retry,omitempty"`
+	ID       string          `json:"id,omitempty"`
+	Parent   string          `json:"parent,omitempty"`
+	Role     string          `json:"role,omitempty"`
+	Depends  []string        `json:"depends_on,omitempty"`
+	Criteria string          `json:"criteria,omitempty"`
+	Title    string          `json:"title,omitempty"`
+	CallID   string          `json:"call_id"`
+	Messages []planTurn      `json:"messages"`
+	Replay   responseHistory `json:"replay,omitzero"`
+	Pool     string          `json:"pool"`
+	Worker   string          `json:"worker"`
+	Work     Workload        `json:"workload"`
+	Done     bool            `json:"done"`
+	Failed   bool            `json:"failed,omitempty"`
+	Stalls   int             `json:"reasoning_stalls,omitempty"`
+	Paging   readSequence    `json:"paging,omitzero"`
+}
+
+type pendingCall struct {
+	Component int          `json:"component"`
+	Call      functionCall `json:"call"`
+	Joined    []string     `json:"joined,omitempty"`
+	ReadAt    time.Time    `json:"read_at,omitzero"`
+	coveredBy int
+}
+
+type planState struct {
+	Work               Workload                   `json:"workload,omitempty"`
+	Delegated          bool                       `json:"delegated,omitempty"`
+	Reviewed           bool                       `json:"reviewed,omitempty"`
+	Workflow           string                     `json:"workflow,omitempty"`
+	WorkerPrompt       string                     `json:"worker_prompt,omitempty"`
+	API                string                     `json:"api"`
+	Messages           []planTurn                 `json:"messages"`
+	Replay             responseHistory            `json:"replay,omitzero"`
+	Components         []component                `json:"components,omitempty"`
+	Pending            []pendingCall              `json:"pending,omitempty"`
+	Tools              []planTool                 `json:"tools"`
+	Options            map[string]json.RawMessage `json:"options"`
+	Rounds             int                        `json:"rounds"`
+	CapacityRecoveries int                        `json:"capacity_recoveries,omitempty"`
+	OutputRecoveries   int                        `json:"output_recoveries,omitempty"`
+	Compactions        int                        `json:"compactions,omitempty"`
+	Checkpoint         bool                       `json:"checkpoint,omitempty"`
+	UntilDone          bool                       `json:"until_done,omitempty"`
+	Goal               string                     `json:"goal,omitempty"`
+	Lookups            int                        `json:"lookups,omitempty"`
+	Completed          []component                `json:"completed,omitempty"`
+	Blocked            []component                `json:"blocked,omitempty"`
+	ReturnedTools      []string                   `json:"returned_tools,omitempty"`
+	Reads              readWindow                 `json:"reads,omitzero"`
+	Files              fileCache                  `json:"files,omitzero"`
+
+	reader     fileReader
+	previewID  string
+	resumeID   string
+	recoveryID string
+	savedID    string
+	transcript []planTurn
+}
+
+func (plan *planState) request(messages []planTurn, tools []planTool) map[string]json.RawMessage {
+	body := maps.Clone(plan.Options)
+	if plan.reader.name != "" {
+		tools = slices.Clone(tools)
+		for index, tool := range tools {
+			if tool.Function.Name == plan.reader.name || slices.Contains(plan.reader.shells, tool.Function.Name) {
+				tools[index].Function.Description += "\n" + plan.reader.hint
+			}
+		}
+	}
+
+	body["messages"] = planJSON(messages)
+	if len(tools) > 0 {
+		body["tools"] = planJSON(tools)
+	} else {
+		delete(body, "tool_choice")
+		delete(body, "parallel_tool_calls")
+	}
+
+	body["stream"], body["store"] = json.RawMessage("false"), json.RawMessage("false")
+	return body
+}
+
+func (plan *planState) accepts(call functionCall) bool {
+	if string(plan.Options["tool_choice"]) == `"none"` {
+		return false
+	}
+
+	return slices.ContainsFunc(plan.Tools, func(tool planTool) bool { return tool.Function.Name == call.Function.Name })
+}
+
+func (gateway *router) complete(ctx context.Context, selected *reservation, body map[string]json.RawMessage, needs *requirements, history *responseHistory, activity *requestLog) (planTurn, int, error) {
+	request, status, err := gateway.preflight(ctx, selected, needs, body, history, activity)
+	if err != nil {
+		return planTurn{}, status, err
+	}
+
+	defer selected.release()
+	worker := selected.worker
+	api, body := request.api, request.body
+	if history.Worker != "" && history.Worker != worker.Name {
+		*history = responseHistory{}
+	}
+
+	if worker.Pool != plannerPool && !worker.Exceptional {
+		limits, err := gateway.workers.responseLimits(*selected, worker)
+		if err != nil {
+			return planTurn{}, http.StatusInternalServerError, errors.New("response loop rule failed")
+		}
+
+		selected.limits = limits
+	}
+
+	var metrics struct {
+		Usage   *tokenUsage
+		Timings *modelTimings
+	}
+	var upstreamStatus int
+	completed := false
+	start := time.Now()
+	response, err := gateway.postGeneration(ctx, *selected, api, body, request.budget.limit, activity)
+	if errors.Is(err, ErrBusy) {
+		return planTurn{}, http.StatusServiceUnavailable, err
+	}
+
+	defer func() {
+		elapsed := time.Since(start)
+		if ctx.Err() != context.Canceled {
+			gateway.workers.recordResponse(worker, elapsed, completed && ctx.Err() == nil)
+		}
+
+		gateway.workers.stats.generation(worker.Name, worker.Pool, start, metrics.Usage)
+		activity.generation(worker, upstreamStatus, elapsed, metrics.Usage, metrics.Timings)
+	}()
+
+	if err == errReasoningStalled || err == errResponseLoop {
+		upstreamStatus = http.StatusOK
+		return planTurn{}, http.StatusUnprocessableEntity, err
+	}
+
+	if err != nil {
+		return planTurn{}, http.StatusBadGateway, worker.upstreamFailure(api, nil, err)
+	}
+	defer response.Body.Close()
+
+	upstreamStatus = response.StatusCode
+	if response.StatusCode != http.StatusOK {
+		err := fmt.Errorf("model %q returned HTTP %d", worker.Name, response.StatusCode)
+		return planTurn{}, http.StatusBadGateway, worker.upstreamFailure(api, response, err)
+	}
+
+	limit := int64(gateway.workers.runtime.ReplyBytes)
+	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return planTurn{}, http.StatusBadGateway, planFailure("invalid or oversized planner model response")
+	}
+
+	_ = json.Unmarshal(data, &metrics)
+	var turn planTurn
+	if api == ResponsesAPI {
+		turn, err = responsesPlanTurn(data)
+	} else {
+		var result struct {
+			Choices []struct {
+				Message planTurn `json:"message"`
+				Finish  string   `json:"finish_reason"`
+			}
+		}
+		if json.Unmarshal(data, &result) != nil || len(result.Choices) != 1 {
+			return planTurn{}, http.StatusBadGateway, planFailure("expected one complete model response")
+		}
+
+		if result.Choices[0].Finish == "length" {
+			err = errCompletionLimit
+		}
+
+		turn = result.Choices[0].Message
+	}
+
+	if errors.Is(err, errCompletionLimit) {
+		return planTurn{}, http.StatusBadRequest, request.budget.exhausted(worker, *needs, data)
+	}
+
+	if err != nil {
+		return planTurn{}, http.StatusBadGateway, err
+	}
+
+	if api == ResponsesAPI && selected.limits.MinRepeats > 0 {
+		data = planJSON(map[string]any{"choices": []any{map[string]any{"message": turn}}})
+		guard := loopGuard{limits: selected.limits, readTools: gateway.readLoop.activeTools()}
+		if guard.inspect(data) {
+			return planTurn{}, http.StatusUnprocessableEntity, errResponseLoop
+		}
+	}
+
+	turn.Role = "assistant"
+	var text string
+	if len(turn.ToolCalls) == 0 && (json.Unmarshal(turn.Content, &text) != nil || text == "") {
+		return planTurn{}, http.StatusBadGateway, planFailure("model returned neither text nor a tool call")
+	}
+
+	if len(turn.ToolCalls) > gateway.planning.MaxCalls || (len(turn.ToolCalls) > 1 && string(body["parallel_tool_calls"]) == "false") {
+		return planTurn{}, http.StatusBadGateway, planFailure("model exceeded parallel tool call limit")
+	}
+
+	seen := make(map[string]bool)
+	for _, call := range turn.ToolCalls {
+		if call.ID == "" || seen[call.ID] || call.Type != "function" || !json.Valid([]byte(call.Function.Arguments)) {
+			return planTurn{}, http.StatusBadGateway, planFailure("invalid model function call")
+		}
+
+		seen[call.ID] = true
+	}
+
+	completed = true
+	gateway.workers.notePrefill(worker.Name, needs.identity, selected.prefix)
+	return turn, 0, nil
+}
+
+func (gateway *router) runComponent(ctx context.Context, owner string, plan *planState, part *component, messages []planTurn, compacted bool, activity requestLog) (int, error) {
+	tools := plan.Tools
+	if plan.Workflow != "" {
+		tools = slices.DeleteFunc(slices.Clone(tools), func(tool planTool) bool {
+			return gateway.planning.ClientTools[tool.Function.Name] != ""
+		})
+	}
+
+	body := plan.request(messages, tools)
+	if string(body["tool_choice"]) != `"none"` {
+		delete(body, "tool_choice")
+	}
+
+	task, needs, err := inspectTask(ChatAPI, body)
+	if err != nil {
+		return http.StatusBadRequest, err
+	}
+
+	needs.identity = owner
+	needs.role = part.Role
+	needs.planning = true
+	needs.planRetry = compacted || (part.Worker == "" && part.Retry != nil)
+	activity.component = true
+	var selected reservation
+	if part.Worker == "" {
+		var status int
+		selected, status, err = gateway.assign(ctx, plan.API, body, task, &needs, &activity)
+		if err != nil {
+			if activity.classifyError != "" {
+				reason := fmt.Sprintf("component classifier %q: %s",
+					activity.classifier,
+					activity.classifyError)
+				return status, &routeFailure{error: err, reason: reason}
+			}
+
+			return status, err
+		}
+
+		part.Work = selected.work
+	} else {
+		facts := requestFacts{API: plan.API, Vision: needs.vision, Effort: needs.effort}
+		waiting := time.Now()
+		worker, release, err := gateway.workers.resumeComponent(ctx, part.Pool, part.Worker, facts, needs)
+		activity.resumeWait = time.Since(waiting)
+		if err != nil && ctx.Err() != nil {
+			return http.StatusRequestTimeout, ctx.Err()
+		}
+
+		if err != nil {
+			return http.StatusServiceUnavailable, err
+		}
+
+		selected = reservation{worker: worker, release: release, work: part.Work, queueAPI: plan.API}
+		selected.facts = requestFacts{API: ChatAPI, Vision: needs.vision, Effort: needs.effort}
+		needs.effort = worker.mappedEffort(needs.effort)
+		if activity.logger != nil {
+			activity.classifyInput = "resume"
+			activity.selected(ChatAPI, part.Work, worker, needs, 0, body)
+		}
+	}
+
+	var answer planTurn
+	var status int
+	for {
+		answer, status, err = gateway.complete(ctx, &selected, body, &needs, &part.Replay, &activity)
+		part.Pool, part.Worker = selected.worker.Pool, selected.worker.Name
+		if err == nil {
+			break
+		}
+
+		if err != errReasoningStalled && err != errResponseLoop {
+			return status, err
+		}
+
+		part.Stalls++
+		selected, status, err = gateway.afterStall(ctx, selected, part.Stalls, err, &needs, &activity)
+		if err == errReasoningStalled || err == errResponseLoop {
+			code, event := stallKind(err)
+			report := planJSON(map[string]any{
+				"status": "failed", "code": code, "attempts": part.Stalls,
+				"message": gateway.workers.watchdog.RescueMessage,
+			})
+			part.Failed = true
+			part.Messages = append(part.Messages, textTurn("assistant", string(report)))
+			if activity.logger != nil {
+				activity.printf("#%d %s_rescue pool=%q endpoint=%q attempts=%d", activity.id, event, part.Pool, part.Worker, part.Stalls)
+			}
+
+			return 0, nil
+		}
+
+		if err != nil {
+			return status, err
+		}
+	}
+
+	for _, call := range answer.ToolCalls {
+		if !plan.accepts(call) || plan.Workflow != "" && gateway.planning.ClientTools[call.Function.Name] != "" {
+			return http.StatusBadGateway, planFailure("component requested an undeclared client tool")
+		}
+	}
+
+	part.Replay.remember(part.Worker, len(messages), answer)
+	part.Messages = append(part.Messages, answer)
+	return 0, nil
+}
+
+func (plan *planState) recoverOutput(policy planningPolicy, limit *completionLimitError, activity *requestLog) bool {
+	if plan.OutputRecoveries >= *policy.OutputRecoveries {
+		return false
+	}
+
+	plan.OutputRecoveries++
+	if activity.logger != nil {
+		activity.printf("#%d output_recovery endpoint=%q round=%d recovery=%d reason=%q",
+			activity.id,
+			limit.worker.Name,
+			activity.planRound,
+			plan.OutputRecoveries,
+			limit.reason)
+	}
+
+	return true
+}
+
+func (gateway *router) runComponents(ctx context.Context, owner string, plan *planState, activity requestLog) (int, error) {
+	type result struct {
+		status int
+		err    error
+	}
+
+	recovering, capacityRecovery := false, false
+	for {
+		waiting := plan.readyComponents(gateway.planning)
+		if len(waiting) == 0 {
+			break
+		}
+
+		gateway.previewPlan(owner, plan)
+		requests := make([][]planTurn, len(waiting))
+		for position, index := range waiting {
+			messages, err := plan.componentMessages(&plan.Components[index])
+			if err != nil {
+				return http.StatusBadGateway, planFailure(err.Error())
+			}
+
+			requests[position] = messages
+		}
+
+		results := make([]result, len(waiting))
+		var batch sync.WaitGroup
+		for position, index := range waiting {
+			batch.Go(func() {
+				part := &plan.Components[index]
+				status, err := gateway.runComponent(ctx, owner, plan, part, requests[position], false, activity)
+				results[position] = result{status: status, err: err}
+			})
+		}
+		batch.Wait()
+
+		for position, result := range results {
+			index := waiting[position]
+			part := &plan.Components[index]
+			var limit *completionLimitError
+			if errors.As(result.err, &limit) && ctx.Err() == nil {
+				if recovering || plan.recoverOutput(gateway.planning, limit, &activity) {
+					recovering = true
+					part.Failed = true
+					report := planJSON(map[string]any{
+						"status": "failed", "code": completionLimitCode, "message": gateway.planning.OutputRecoveryPrompt,
+					})
+					part.Messages = append(part.Messages, textTurn("assistant", string(report)))
+					result.err = nil
+				} else {
+					short := plan.compactRetry(gateway.planning.Compaction, requests[position], limit, &activity)
+					if short == nil {
+						return result.status, result.err
+					}
+
+					result.status, result.err = gateway.runComponent(ctx, owner, plan, part, short, true, activity)
+				}
+			}
+
+			if result.err != nil {
+				var busy *capacityError
+				if ctx.Err() != nil || !errors.As(result.err, &busy) {
+					return result.status, result.err
+				}
+
+				if !capacityRecovery {
+					if plan.CapacityRecoveries >= *gateway.planning.CapacityRecoveries {
+						return result.status, result.err
+					}
+
+					capacityRecovery = true
+					plan.CapacityRecoveries++
+					gateway.workers.stats.capacityRecovery()
+				}
+
+				if activity.logger != nil {
+					activity.printf("#%d capacity_recovery pool=%q reason=%s round=%d recovery=%d",
+						activity.id,
+						busy.pool,
+						busy.reason,
+						activity.planRound,
+						plan.CapacityRecoveries)
+				}
+
+				part.Failed = true
+				report := planJSON(map[string]string{
+					"status": "failed", "code": capacityCode, "reason": busy.reason, "message": gateway.planning.CapacityPrompt,
+				})
+				part.Messages = append(part.Messages, textTurn("assistant", string(report)))
+			}
+
+			last := part.Messages[len(part.Messages)-1]
+			for _, call := range last.ToolCalls {
+				plan.Pending = append(plan.Pending, pendingCall{Component: index, Call: call})
+			}
+
+			if len(last.ToolCalls) == 0 {
+				if plan.Workflow != "" && workerBlocked(last) {
+					part.Failed = true
+				}
+
+				part.Done = true
+				part.Replay = responseHistory{}
+				plan.Messages = append(plan.Messages, planTurn{Role: "tool", ToolCallID: part.CallID, Content: last.Content})
+			}
+		}
+	}
+
+	if len(plan.Pending) == 0 {
+		for _, part := range plan.Components {
+			if !part.Done {
+				return http.StatusBadGateway, planFailure("unresolved worker dependencies")
+			}
+
+			if plan.Workflow != "" {
+				plan.Blocked = slices.DeleteFunc(plan.Blocked, func(previous component) bool { return previous.ID == part.ID })
+				if part.Failed {
+					part.Messages = nil
+					plan.Blocked = append(plan.Blocked, part)
+				}
+			}
+
+			if part.Failed {
+				plan.Files = fileCache{}
+				continue
+			}
+
+			plan.Completed = append(plan.Completed, part)
+		}
+
+		plan.Components = nil
+	}
+
+	return 0, nil
+}

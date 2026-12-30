@@ -1,0 +1,508 @@
+package cmd
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"unicode"
+
+	"github.com/awnumar/memguard"
+	"github.com/heucuva/go-llmgw/internal/gateway"
+	"github.com/kballard/go-shellquote"
+	"github.com/mattn/go-runewidth"
+	"github.com/olekukonko/tablewriter"
+	"github.com/olekukonko/tablewriter/renderer"
+	"github.com/olekukonko/tablewriter/tw"
+	"github.com/spf13/cobra"
+	sse "github.com/tmaxmax/go-sse"
+	"golang.org/x/term"
+)
+
+type message struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type conversation struct {
+	settings  gateway.Runtime
+	baseURL   string
+	client    *http.Client
+	inMemory  bool
+	token     *memguard.Enclave
+	api       string
+	history   []message
+	out       io.Writer
+	status    io.Writer
+	showRoute bool
+}
+
+func (application *app) cli() *cobra.Command {
+	var responses, showRoute bool
+	cmd := &cobra.Command{
+		Use:   "cli [prompt...]",
+		Short: "Chat interactively, send a prompt or read one from stdin",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return application.run(cmd, func(chat *conversation) error {
+				chat.api = gateway.ChatAPI
+				chat.out = cmd.OutOrStdout()
+				chat.status = cmd.ErrOrStderr()
+				chat.showRoute = showRoute
+				if responses {
+					chat.api = gateway.ResponsesAPI
+				}
+
+				if len(args) > 0 {
+					return chat.ask(cmd.Context(), strings.Join(args, " "))
+				}
+
+				input := cmd.InOrStdin()
+				if file, ok := input.(*os.File); ok && term.IsTerminal(int(file.Fd())) {
+					return chat.interactive(cmd, file)
+				}
+
+				data, err := io.ReadAll(input)
+				if err != nil {
+					return err
+				}
+
+				return chat.ask(cmd.Context(), string(data))
+			})
+		},
+	}
+	classifierFlags(cmd)
+	cmd.Flags().String("api-key-file", "", "Read the listener token from a private text file instead of prompting")
+	cmd.Flags().Bool("passphrase", false, "Prompt for the vault passphrase when hosting a gateway")
+	cmd.Flags().BoolVar(&responses, "responses", false, "use the stateless Responses API instead of Chat Completions")
+	cmd.Flags().BoolVar(&showRoute, "show-route", false, "print classification, pool and selected worker to stderr")
+	return cmd
+}
+
+func clientToken(cmd *cobra.Command) (*memguard.Enclave, error) {
+	path, err := cmd.Flags().GetString("api-key-file")
+	if err != nil {
+		return nil, err
+	}
+
+	var value []byte
+	if path != "" {
+		value, err = os.ReadFile(path)
+	} else {
+		input, ok := cmd.InOrStdin().(*os.File)
+		if !ok || !term.IsTerminal(int(input.Fd())) {
+			return nil, errors.New("use --api-key-file when piping a prompt")
+		}
+
+		cmd.PrintErr("Listener API key: ")
+		value, err = term.ReadPassword(int(input.Fd()))
+		cmd.PrintErrln()
+	}
+
+	defer clear(value)
+	if err != nil {
+		return nil, err
+	}
+
+	token := bytes.TrimSpace(value)
+	if len(token) == 0 || bytes.ContainsAny(token, " \n\t\r") {
+		return nil, errors.New("expected one listener API key")
+	}
+
+	return memguard.NewEnclave(token), nil
+}
+
+func (chat *conversation) send(req *http.Request) (*http.Response, error) {
+	if chat.token != nil {
+		secret, err := chat.token.Open()
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Authorization", "Bearer "+string(secret.Bytes()))
+		secret.Destroy()
+	}
+
+	return chat.client.Do(req)
+}
+
+func (chat *conversation) writeHelp(width int) error {
+	return chat.writeHelpTable(width, "", [][]string{
+		{"/new", "clear conversation"},
+		{"/help", "commands"},
+		{"/exit", "quit"},
+	})
+}
+
+func (chat *conversation) writeFullHelp(width int, root *cobra.Command) error {
+	if err := chat.writeHelp(width); err != nil {
+		return err
+	}
+
+	var entries [][]string
+	var collect func(*cobra.Command)
+	collect = func(parent *cobra.Command) {
+		for _, command := range parent.Commands() {
+			if !command.IsAvailableCommand() {
+				continue
+			}
+
+			name := strings.TrimPrefix(command.CommandPath(), root.Name()+" ")
+			group, _, _ := strings.Cut(name, " ")
+			if !chatManagementCommand(group) {
+				name += " --help"
+			}
+
+			entries = append(entries, []string{"/" + name, command.Short})
+			if name == "setup" {
+				if pull := command.Flags().Lookup("pull"); pull != nil && !pull.Hidden {
+					entries = append(entries, []string{"/setup --pull", pull.Usage})
+				}
+			}
+
+			collect(command)
+		}
+	}
+	collect(root)
+
+	const heading = "Gateway commands (local; /help COMMAND for details):"
+	return chat.writeHelpTable(width, heading, entries)
+}
+
+func (chat *conversation) writeHelpTable(width int, heading string, entries [][]string) error {
+	const columnGap = "    "
+	if width <= 0 {
+		width = chat.settings.WithDefaults().HelpWidth
+	}
+
+	var help strings.Builder
+	if heading != "" {
+		fmt.Fprintln(&help, heading)
+	}
+
+	table := tablewriter.NewTable(&help,
+		tablewriter.WithRenderer(renderer.NewBlueprint(tw.Rendition{
+			Borders:  tw.BorderNone,
+			Settings: tw.Settings{Separators: tw.SeparatorsNone},
+		})),
+		tablewriter.WithRowAlignment(tw.AlignLeft))
+	if err := table.Bulk(entries); err != nil {
+		return err
+	}
+
+	if err := table.Render(); err != nil {
+		return err
+	}
+
+	var rows []string
+	appendText := func(text, gap string) {
+		if last := len(rows) - 1; last >= 0 && gap != "" {
+			joined := rows[last] + gap + text
+			if runewidth.StringWidth(joined) <= width {
+				rows[last] = joined
+				return
+			}
+		}
+
+		rows = append(rows, strings.Split(runewidth.Wrap(text, width), "\n")...)
+	}
+
+	gap := columnGap
+	if heading != "" {
+		rows = append(rows, "")
+		gap = ""
+	}
+
+	for line := range strings.Lines(help.String()) {
+		entry := strings.TrimSpace(line)
+		if runewidth.StringWidth(entry) <= width {
+			appendText(entry, gap)
+			continue
+		}
+
+		for index, word := range strings.Fields(entry) {
+			if index == 0 {
+				appendText(word, gap)
+			} else {
+				appendText(word, " ")
+			}
+		}
+	}
+
+	_, err := fmt.Fprintln(chat.status, strings.Join(rows, "\n"))
+	return err
+}
+
+func (chat *conversation) interactive(cmd *cobra.Command, input *os.File) error {
+	ctx := cmd.Context()
+	output := input
+	if status, ok := chat.status.(*os.File); ok {
+		output = status
+	}
+
+	terminalWidth := func() int {
+		width, _, _ := term.GetSize(int(output.Fd()))
+		return width
+	}
+
+	chat.showRoute = true
+	fmt.Fprintln(chat.status, "llmgw  | ", chat.baseURL, " | ", chat.api)
+	if err := chat.writeHelp(terminalWidth()); err != nil {
+		return err
+	}
+
+	terminal := term.NewTerminal(struct {
+		io.Reader
+		io.Writer
+	}{input, chat.status}, "you > ")
+	fd := int(input.Fd())
+	readLine := func() (string, error) {
+		state, err := term.MakeRaw(fd)
+		if err != nil {
+			return "", err
+		}
+
+		defer term.Restore(fd, state)
+		if width, height, err := term.GetSize(int(output.Fd())); err == nil {
+			terminal.SetSize(width, height)
+		}
+
+		return terminal.ReadLine()
+	}
+	for ctx.Err() == nil {
+		fmt.Fprintln(chat.status)
+		line, err := readLine()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+
+		if err != nil {
+			return err
+		}
+
+		exit, err := chat.handleLine(cmd, line, terminalWidth())
+		if exit {
+			return nil
+		}
+
+		if err != nil {
+			fmt.Fprintln(chat.status, "error:", err)
+		}
+	}
+
+	return nil
+}
+
+func (chat *conversation) handleLine(cmd *cobra.Command, line string, width int) (bool, error) {
+	text := strings.TrimSpace(line)
+	switch text {
+	case "":
+		return false, nil
+	case "/exit", "/quit":
+		return true, nil
+	case "/help":
+		return false, chat.writeFullHelp(width, cmd.Root())
+	case "/new", "/clear":
+		chat.history = nil
+		_, err := fmt.Fprintln(chat.status, "New conversation")
+		return false, err
+	}
+
+	if strings.HasPrefix(text, "/") {
+		return false, chat.runCommand(cmd, text)
+	}
+
+	return false, chat.ask(cmd.Context(), line)
+}
+
+func chatManagementCommand(name string) bool {
+	return name == "keys" || name == "setup" || name == "status" || name == "cache" || name == "files"
+}
+
+func (chat *conversation) runCommand(cmd *cobra.Command, text string) error {
+	args, err := shellquote.Split(text)
+	if err != nil {
+		return fmt.Errorf("invalid command: %w", err)
+	}
+
+	args[0] = strings.TrimPrefix(args[0], "/")
+	application := &app{reuseOllamaOnly: chat.inMemory, chat: chat}
+	root := application.root()
+	root.SetIn(cmd.InOrStdin())
+	root.SetOut(chat.status)
+	root.SetErr(chat.status)
+
+	if !chatManagementCommand(args[0]) {
+		if args[0] == "help" {
+			args = args[1:]
+		} else if last := args[len(args)-1]; last == "--help" || last == "-h" {
+			args = args[:len(args)-1]
+		}
+
+		root.InitDefaultCompletionCmd()
+		topic, rest, err := root.Find(args)
+		if err != nil || topic == root || !topic.IsAvailableCommand() || len(rest) != 0 {
+			return errors.New("unknown or shell-only command; type /help for commands")
+		}
+
+		topic.InitDefaultHelpFlag()
+		return topic.Help()
+	}
+
+	path, err := cmd.Root().PersistentFlags().GetString("config")
+	if err != nil {
+		return err
+	}
+
+	prepare := root.PersistentPreRunE
+	root.PersistentPreRunE = func(selected *cobra.Command, args []string) error {
+		if selected.Flags().Changed("config") {
+			return errors.New("chat commands use the active profile; omit --config")
+		}
+
+		if err := selected.Flags().Set("config", path); err != nil {
+			return err
+		}
+
+		return prepare(selected, args)
+	}
+	root.SetArgs(args)
+	return root.ExecuteContext(cmd.Context())
+}
+
+func (chat *conversation) ask(ctx context.Context, prompt string) error {
+	text := strings.TrimSpace(prompt)
+	if text == "" {
+		return errors.New("empty prompt")
+	}
+
+	if strings.HasPrefix(text, "/") {
+		return errors.New("slash commands require interactive chat")
+	}
+
+	messages := append(chat.history, message{Role: "user", Content: prompt})
+	key := "messages"
+	if chat.api == gateway.ResponsesAPI {
+		key = "input"
+	}
+
+	payload, err := json.Marshal(map[string]any{"model": gateway.ModelID, "stream": true, key: messages})
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, chat.baseURL+"/"+chat.api, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	response, err := chat.send(req)
+	if err != nil {
+		return err
+	}
+
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		var failure struct{ Error struct{ Message string } }
+		json.NewDecoder(io.LimitReader(response.Body, int64(chat.settings.WithDefaults().EventBytes))).Decode(&failure)
+		return fmt.Errorf("%s: %s",
+			response.Status,
+			cleanText(failure.Error.Message))
+	}
+
+	if chat.showRoute {
+		route := cleanText(response.Header.Get(gateway.WorkloadHeader))
+		if pool := cleanText(response.Header.Get(gateway.PoolHeader)); pool != "" && pool != route {
+			route += " -> " + pool
+		}
+
+		fmt.Fprintf(chat.status, "assistant [%s -> %s]\n",
+			route,
+			cleanText(response.Header.Get(gateway.EndpointHeader)))
+	}
+
+	var answer strings.Builder
+	if err := readStream(response.Body, io.MultiWriter(chat.out, &answer), int(chat.settings.WithDefaults().EventBytes)); err != nil {
+		return err
+	}
+
+	fmt.Fprintln(chat.out)
+	chat.history = append(messages, message{Role: "assistant", Content: answer.String()})
+	return nil
+}
+
+func cleanText(text string) string {
+	return strings.Map(func(char rune) rune {
+		if char != '\n' && char != '\t' && unicode.IsControl(char) {
+			return -1
+		}
+
+		return char
+	}, text)
+}
+
+func readStream(body io.Reader, out io.Writer, limit int) error {
+	for event, err := range sse.Read(bufio.NewReader(body), &sse.ReadConfig{MaxEventSize: limit}) {
+		if err != nil {
+			return err
+		}
+
+		if event.Data == "[DONE]" {
+			return nil
+		}
+
+		var chunk struct {
+			Type    string
+			Delta   json.RawMessage
+			Error   json.RawMessage
+			Choices []struct {
+				Delta        struct{ Content string }
+				FinishReason string `json:"finish_reason"`
+			}
+		}
+
+		if err := json.Unmarshal([]byte(event.Data), &chunk); err != nil {
+			return fmt.Errorf("invalid stream event: %w", err)
+		}
+
+		if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
+			return fmt.Errorf("upstream error: %s", cleanText(string(chunk.Error)))
+		}
+
+		var text, finishReason string
+		switch chunk.Type {
+		case "response.completed":
+			return nil
+		case "response.failed", "response.incomplete", "error":
+			return fmt.Errorf("stream ended with %s", chunk.Type)
+		case "response.output_text.delta", "response.refusal.delta":
+			if err := json.Unmarshal(chunk.Delta, &text); err != nil {
+				return err
+			}
+		default:
+			if len(chunk.Choices) > 0 {
+				text = chunk.Choices[0].Delta.Content
+				finishReason = chunk.Choices[0].FinishReason
+			}
+		}
+
+		if _, err := io.WriteString(out, cleanText(text)); err != nil {
+			return err
+		}
+
+		switch finishReason {
+		case "length":
+			return errors.New("incomplete reply: output token limit reached (finish_reason=length)")
+		case "content_filter":
+			return errors.New("incomplete reply: provider filtered the output (finish_reason=content_filter)")
+		}
+	}
+
+	return io.ErrUnexpectedEOF
+}

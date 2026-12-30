@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>llmgw | Local console</title>
+  <link rel="icon" href="data:,">
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header><div class="wrap bar">
+    <a class="brand" href="#overview"><span class="mark" aria-hidden="true"><b></b><b></b><b></b></span><span>llmgw<small id="identity" class="profile-name mono" hidden></small></span></a>
+    <div id="live-tools" class="actions" hidden>
+      <div class="load"><span>Slot load</span><progress id="load" max="100" value="0" aria-label="Slot utilization"></progress><b id="load-value"></b></div>
+      <button class="icon" id="refresh" title="Refresh now" aria-label="Refresh now"><i data-lucide="refresh-cw"></i></button>
+      <button class="icon" id="pause" title="Pause updates" aria-label="Pause updates" aria-pressed="false"><i data-lucide="pause"></i><i data-lucide="play"></i></button>
+      <button class="icon" id="widen" title="Widen content" aria-label="Widen content" aria-pressed="false"><i data-lucide="maximize-2"></i><i data-lucide="minimize-2"></i></button>
+    </div>
+    <div id="connection"><span class="dot"></span><span id="state">Local console</span></div>
+    <div id="theme" role="radiogroup" aria-label="Theme">
+      <label title="System"><input type="radio" name="theme" value="system" aria-label="System" checked><i data-lucide="monitor" aria-hidden="true"></i></label>
+      <label title="Light"><input type="radio" name="theme" value="light" aria-label="Light"><i data-lucide="sun" aria-hidden="true"></i></label>
+      <label title="Dark"><input type="radio" name="theme" value="dark" aria-label="Dark"><i data-lucide="moon" aria-hidden="true"></i></label>
+    </div>
+    <button id="logout" class="icon" title="Sign out" aria-label="Sign out" hidden><i data-lucide="log-out"></i></button>
+  </div>
+    <nav class="wrap" hidden aria-label="Console">
+      <a href="#overview"><i data-lucide="activity"></i>Home</a>
+      <a href="#models"><i data-lucide="cpu"></i>Models</a>
+      <a href="#pools"><i data-lucide="layers"></i>Pools</a>
+      <a href="#cache"><i data-lucide="database"></i>Cache</a>
+      <a href="#telemetry"><i data-lucide="chart-spline"></i>Telemetry</a>
+      <a href="#chat"><i data-lucide="message-square"></i>Chat</a>
+      <a href="#profile"><i data-lucide="file-cog"></i>Configuration</a>
+      <a href="#keys"><i data-lucide="key-round"></i>API keys</a>
+      <a href="#administration"><i data-lucide="server"></i>Administration</a>
+    </nav>
+  </header>
+
+  <main id="entry">
+    <form id="login" autocomplete="off">
+      <div class="tile"><i data-lucide="lock-keyhole"></i></div>
+      <h1 id="login-title">Connect to gateway</h1>
+      <div class="mono muted" id="address"></div>
+      <div id="primary-login" hidden>
+        <div id="rsa-challenge" hidden>
+          <label for="challenge">RSA-PSS challenge</label>
+          <input id="challenge" class="mono" readonly spellcheck="false">
+        </div>
+        <label id="admin-label" for="admin">Temporary console key</label>
+        <input id="admin" type="password" placeholder="web_..." required autocomplete="off" spellcheck="false">
+        <button class="primary" type="submit">Sign in<i data-lucide="arrow-right"></i></button>
+        <button id="new-challenge" type="button" hidden><i data-lucide="refresh-cw"></i>New challenge</button>
+      </div>
+      <button id="use-passkey" type="button" hidden><i data-lucide="key-round"></i>Sign in with a passkey</button>
+      <button id="use-oidc" type="button" hidden><i data-lucide="arrow-right"></i>Sign in with OpenID Connect</button>
+      <p role="alert" class="error" id="login-error"></p>
+    </form>
+  </main>
+
+  <main id="workspace" class="wrap" hidden>
+    <p id="alert" class="error" role="alert"></p>
+    <aside id="changes" hidden>
+      <i data-lucide="file-cog"></i>
+      <div role="status"><strong id="change-title"></strong><p id="change-detail"></p></div>
+      <button id="apply-profile" class="primary" hidden><i data-lucide="refresh-cw"></i>Drain and reload</button>
+    </aside>
+    <section id="overview" hidden>
+      <div class="heading"><h1>Activity</h1><span id="uptime" class="muted"></span><a class="more" href="#telemetry">Telemetry<i data-lucide="arrow-right"></i></a></div>
+      <div class="activity-strip">
+        <div><h2>Requests</h2><div class="figures"><span><b id="requests"></b>finished</span><span><b id="success"></b>success</span><span><b id="recent"></b>this minute</span></div></div>
+        <div><h2>Outcomes</h2><div class="figures"><span><b id="completed"></b>completed</span><span><b id="failed"></b>failed</span><span><b id="canceled"></b>canceled</span></div></div>
+        <div><h2>Capacity</h2><div class="figures"><span><b id="active"></b>in flight</span><span><b id="queued"></b>queued</span><span><b id="slots"></b>slots used</span></div></div>
+      </div>
+      <div class="metrics">
+        <a href="#telemetry"><h2>Latency<i data-lucide="activity"></i></h2>
+          <div class="trend"><strong id="latency"></strong><div><canvas id="latency-trend" role="img" aria-label="Mean latency trend"></canvas></div></div>
+          <dl><dt>95th percentile</dt><dd id="percentile"></dd><dt>First output</dt><dd id="first"></dd></dl>
+        </a>
+        <a href="#telemetry"><h2>Token throughput<i data-lucide="chart-spline"></i></h2>
+          <div class="trend"><strong id="rate"></strong><div><canvas id="rate-trend" role="img" aria-label="Output rate trend"></canvas></div></div>
+          <dl><dt>Input tokens</dt><dd id="tokens-in"></dd><dt>Output tokens</dt><dd id="tokens-out"></dd></dl>
+        </a>
+        <a href="#models"><h2>Model calls<i data-lucide="cpu"></i></h2>
+          <div class="trend"><strong id="calls"></strong><div><canvas id="calls-trend" role="img" aria-label="Generation calls trend"></canvas></div></div>
+          <dl><dt>Reasoning warnings</dt><dd id="warnings"></dd><dt>Watchdog stops</dt><dd id="stops"></dd></dl>
+        </a>
+      </div>
+      <div class="section-title"><h2>Worker pools</h2><span class="muted" id="pool-count"></span>
+        <label class="search"><i data-lucide="search"></i><input type="search" id="pool-filter" placeholder="Search pools" aria-label="Search pools"></label>
+      </div>
+      <dl id="capacity-totals" class="capacity-totals" aria-label="Gateway capacity since startup">
+        <div><dt>Busy responses</dt><dd id="gateway_busy"></dd></div>
+        <div><dt>Planner recoveries</dt><dd id="capacity_recoveries"></dd></div>
+        <div><dt>Queue full</dt><dd id="queue_full"></dd></div>
+        <div><dt>Queue timeouts</dt><dd id="queue_timeout"></dd></div>
+        <div><dt>Queue disabled</dt><dd id="queue_disabled"></dd></div>
+        <div><dt>Pool inactive</dt><dd id="pool_inactive"></dd></div>
+      </dl>
+      <div class="scroll inventory"><table><thead><tr><th>Pool</th><th>Models</th><th>Strategy</th><th>Slots</th><th>Queued</th>
+        <th>Queue full</th><th>Timeouts</th><th>Queue disabled</th><th>Inactive</th></tr></thead><tbody id="pool-rows"></tbody></table></div>
+      <div class="section-title"><h2>Mean time by model</h2><span class="muted">All pools</span><a class="more" href="#models">Models<i data-lucide="arrow-right"></i></a></div>
+      <dl id="model-means"></dl>
+      <p id="no-models" class="muted" hidden>No active models</p>
+      <div class="section-title"><h2>Traffic</h2><span class="muted" id="traffic-window"></span><a class="more" href="#telemetry">All graphs<i data-lucide="arrow-right"></i></a></div>
+      <div id="home-charts" class="graphs"></div>
+    </section>
+
+    <section id="models" hidden>
+      <div class="heading"><h1>Models</h1><span id="capacity" class="muted"></span>
+        <div class="actions"><select id="model-pool" aria-label="Filter models by pool"><option value="">All pools</option></select>
+          <label class="search"><i data-lucide="search"></i><input type="search" id="model-filter" placeholder="Search models" aria-label="Search models"></label></div>
+      </div>
+      <div class="scroll inventory"><table aria-label="Models"><thead><tr id="model-columns"></tr></thead><tbody id="model-rows"></tbody></table></div>
+      <div class="section-title"><h2>Work distribution</h2><span class="muted">Share of selected models</span></div>
+      <div class="graphs" id="distribution"></div>
+    </section>
+
+    <section id="pools" hidden>
+      <div class="heading"><h1>Pools</h1>
+        <select id="pool-select" aria-label="Pool"></select><span class="muted" id="pool-strategy"></span>
+      </div>
+      <div id="pool-view" hidden>
+        <dl class="capacity-totals" aria-label="Pool capacity and queue">
+          <div><dt>Slots used</dt><dd id="pool-slots"></dd></div>
+          <div><dt>Queued</dt><dd id="pool-queued"></dd></div>
+          <div><dt>Queue full</dt><dd id="pool-full"></dd></div>
+          <div><dt>Queue timeouts</dt><dd id="pool-timeouts"></dd></div>
+          <div><dt>Queue disabled</dt><dd id="pool-disabled"></dd></div>
+          <div><dt>Pool inactive</dt><dd id="pool-inactive"></dd></div>
+        </dl>
+        <div class="section-title"><h2>Members</h2><span class="muted" id="pool-member-count"></span></div>
+        <div class="scroll inventory"><table aria-label="Pool members"><thead><tr id="pool-columns"></tr></thead><tbody id="pool-members"></tbody></table></div>
+        <div class="section-title"><h2>Work distribution</h2><span class="muted">Share of pool</span></div>
+        <div class="graphs" id="pool-distribution"></div>
+      </div>
+    </section>
+
+    <section id="cache" hidden>
+      <div class="heading"><h1>Cache</h1><span id="cache-mode" class="muted"></span></div>
+      <details open>
+        <summary>Cache service stats</summary>
+        <div class="cache-stats">
+          <div><h2>Encrypted storage</h2>
+            <strong id="cache-used"></strong><progress id="cache-meter" aria-label="Cache utilization"></progress>
+            <dl id="cache-storage"></dl>
+          </div>
+          <div><h2>Read hit ratio</h2>
+            <div class="trend"><strong id="cache-ratio"></strong><div><canvas id="cache-trend" role="img" aria-label="File hits and misses per minute"></canvas></div></div>
+            <dl id="cache-lookups"></dl>
+          </div>
+          <div><h2>File ranges</h2>
+            <strong id="cache-size"></strong><dl id="cache-counts"></dl>
+          </div>
+        </div>
+      </details>
+      <p id="cache-error" class="error" role="alert"></p>
+      <div class="section-title"><h2>Cache namespaces</h2><span class="muted" id="namespace-count"></span>
+        <select id="cache-user" aria-label="Filter by user"><option value="">All users</option></select>
+      </div>
+      <div class="scroll inventory"><table><thead><tr><th>Username</th><th>API key</th><th>Files</th><th>Ranges</th><th>Text size</th><th>Documents</th><th>Checkpoints</th><th>Disk size</th><th>Actions</th></tr></thead><tbody id="namespaces"></tbody></table></div>
+      <div class="section-title" id="cached-files">
+        <div class="cache-views" role="group" aria-label="Namespace contents">
+          <button type="button" id="show-documents" aria-pressed="false">Documents <span id="document-total"></span></button>
+          <button type="button" id="show-ranges" aria-pressed="false">File ranges <span id="range-total"></span></button>
+        </div>
+        <select id="cache-key" aria-label="Filter by key"><option value="">All keys</option></select>
+        <label class="search"><i data-lucide="search"></i><input type="search" id="file-filter" placeholder="Search cache" aria-label="Search cache" spellcheck="false" autocomplete="off"></label>
+      </div>
+      <div class="scroll inventory"><table><thead><tr id="cache-columns"></tr></thead><tbody id="file-rows"></tbody></table></div>
+      <div class="actions pager">
+        <select id="file-limit" aria-label="Entries per page"><option value="10">10 rows</option><option value="25">25 rows</option><option value="50">50 rows</option><option value="0">All rows</option></select>
+        <button id="file-prev" class="icon" title="Previous page" aria-label="Previous page"><i data-lucide="arrow-right"></i></button>
+        <span class="muted" id="file-count" role="status"></span>
+        <button id="file-next" class="icon" title="Next page" aria-label="Next page"><i data-lucide="arrow-right"></i></button>
+      </div>
+    </section>
+
+    <section id="telemetry" hidden>
+      <div class="heading"><h1>Telemetry</h1><span class="muted">One-minute intervals</span>
+        <select id="time-window" aria-label="Graph time range"></select>
+      </div>
+      <div id="charts" class="graphs"></div>
+    </section>
+
+    <section id="administration" hidden>
+      <div class="heading"><h1>Administration</h1><span class="muted mono profile-name"></span></div>
+      <div class="server-controls">
+        <div><h2>Gateway server</h2><p id="server-state" role="status"></p></div>
+        <div class="actions">
+          <button id="start-server" class="primary" disabled><i data-lucide="play"></i>Start</button>
+          <button id="restart-server" disabled><i data-lucide="rotate-cw"></i>Restart</button>
+          <button id="stop-server" disabled><i data-lucide="power"></i>Stop</button>
+        </div>
+      </div>
+      <div class="graphs">
+        <section class="details"><h2><i data-lucide="server"></i>Server details</h2><dl id="server-details"></dl></section>
+        <section class="details"><h2><i data-lucide="database"></i>Planner storage</h2><dl id="storage-details"></dl></section>
+      </div>
+      <div class="server-controls" id="passkey-management" hidden>
+        <div><h2>Administrator passkeys</h2><p id="passkey-status" role="status"></p></div>
+        <div class="actions">
+          <button id="add-passkey"><i data-lucide="key-round"></i>Add passkey</button>
+          <button id="clear-passkeys">Remove all passkeys</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="chat" hidden>
+      <div class="heading"><div><h1>Chat</h1><span class="muted mono profile-name"></span></div>
+        <button id="new-chat"><i data-lucide="plus"></i>New chat</button>
+      </div>
+      <div class="conversation">
+        <label id="listener-field" hidden>Listener API key<input id="listener" type="password" placeholder="llmgw_..." autocomplete="off" spellcheck="false"></label>
+        <div id="thread" role="log" aria-live="polite"><div id="empty"><i data-lucide="message-square"></i><h2>New conversation</h2></div></div>
+        <p class="error" id="chat-error" role="alert"></p>
+        <form id="composer"><textarea aria-label="Message" id="message" rows="2" placeholder="Message llmgw" required></textarea>
+          <button class="icon primary" id="send" title="Send message" aria-label="Send message"><i data-lucide="arrow-up"></i></button>
+          <button class="icon" id="stop" type="button" hidden title="Stop generating" aria-label="Stop generating"><i data-lucide="square"></i></button>
+        </form>
+      </div>
+    </section>
+
+    <section id="profile" hidden>
+      <div class="heading"><div><h1>Configuration</h1><span class="muted mono profile-name"></span></div>
+        <div class="actions"><button id="reload" class="icon" title="Reload from disk" aria-label="Reload from disk"><i data-lucide="refresh-cw"></i></button>
+          <button id="save" class="primary" disabled><i data-lucide="save"></i>Save profile</button></div>
+      </div>
+      <div class="editor"><pre id="lines" aria-hidden="true"></pre><textarea id="source" aria-label="Full gateway profile" wrap="off" spellcheck="false" autocomplete="off" disabled></textarea></div>
+      <p id="save-result" role="status"></p>
+    </section>
+
+    <section id="keys" hidden>
+      <div class="heading"><div><h1>API keys</h1><span id="vault" class="muted"></span></div>
+        <button class="primary" id="create" disabled><i data-lucide="plus"></i>Create key</button>
+      </div>
+      <div id="key-list" class="scroll"><table><thead><tr><th>Name</th><th>Username</th><th>Created</th><th>Duration</th><th>Expires</th><th>Status</th><th>Actions</th></tr></thead><tbody id="entries"></tbody></table></div>
+      <p class="muted" id="key-empty"></p>
+    </section>
+  </main>
+
+  <dialog id="file-dialog" aria-labelledby="file-title">
+    <div class="section-title"><h2 id="file-title" class="mono"></h2><button class="icon" id="close-file" title="Close preview" aria-label="Close preview"><i data-lucide="x"></i></button></div>
+    <p class="muted" id="file-info"></p>
+    <div id="preview-tabs" role="tablist" aria-label="Cache entry">
+      <button role="tab" id="details-tab" aria-selected="true" aria-controls="file-details">Details</button>
+      <button role="tab" id="contents-tab" aria-selected="false" aria-controls="file-view" tabindex="-1">Contents</button>
+    </div>
+    <p id="file-message" role="status"></p>
+    <div id="file-details" role="tabpanel" tabindex="0" aria-labelledby="details-tab"><dl id="document-info"></dl></div>
+    <div id="file-view" role="tabpanel" tabindex="0" aria-labelledby="contents-tab" hidden><pre id="file-numbers" aria-hidden="true"></pre><pre id="file-content"></pre></div>
+  </dialog>
+  <dialog id="key-dialog">
+    <form id="key-form" autocomplete="off">
+      <div class="section-title"><h2 id="key-title">Create key</h2><button class="icon" id="close-dialog" type="button" title="Close" aria-label="Close"><i data-lucide="x"></i></button></div>
+      <div id="fields"><label>Username<input id="username" maxlength="64" placeholder="Optional" spellcheck="false"></label>
+        <label>Key name<input id="name" maxlength="64" required spellcheck="false"></label>
+        <label>Duration<input id="duration" list="durations" value="30d" required></label>
+        <datalist id="durations"><option>7d</option><option>30d</option><option>90d</option><option>forever</option></datalist>
+      </div>
+      <p id="warning"></p>
+      <p class="error" role="alert" id="key-error"></p>
+      <button class="primary" id="issue">Create key</button>
+      <div id="issued" hidden><label>New API key (shown once)<input id="token" readonly></label><button type="button" id="copy"><i data-lucide="clipboard"></i>Copy key</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

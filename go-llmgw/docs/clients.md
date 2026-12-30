@@ -1,0 +1,168 @@
+# Clients and API
+
+[Home](../README.md) | [Terminal](#terminal) | [HTTP](#openai-clients) | [VS Code](#vs-code) | [Copilot CLI](#copilot-cli)
+
+All clients use the same model ID, `llmgw`. Start the gateway with the
+[quickstart](../README.md#quickstart) before connecting an external client.
+The built-in CLI can also run a private gateway without listening on a port.
+
+## Terminal
+
+Run these commands from the release directory. PowerShell examples use
+`.\llmgw.exe`; on Linux and macOS use `./llmgw`.
+
+```powershell
+.\llmgw.exe cli
+.\llmgw.exe cli --show-route 'Explain how a Go channel works.'
+'Summarize this text: ...' | .\llmgw.exe cli --responses
+```
+
+| Command in chat | Effect |
+| --- | --- |
+| `/new` | Start a fresh conversation. |
+| `/help` or `/help keys create` | Show commands or help for a specific command. |
+| `/status` or `/status --json` | Inspect [gateway performance](operations.md) without sending a prompt. |
+| `/cache` or `/cache --documents` | List cached file ranges or planner documents for the current listener key. |
+| `/cache --view REF` or `/cache --contents REF` | Read a summary or transcript, or the file text for a range. See [cache access](operations.md#browse-cached-files). |
+| `/exit` | End the session. |
+
+### Connection and history
+
+The CLI probes the configured listener first. If the profile matches, it
+uses the running gateway. **Only a refused connection** starts a private
+in-memory gateway. A profile mismatch, invalid key or timeout stops the CLI.
+Private sessions do not bind a TCP listener or start Ollama. They keep the
+initial profile until you exit. A shared `serve` process can [reload a
+profile](operations.md#reloading-profiles).
+
+For standalone use with the default models, start Ollama separately. With
+the portable Windows installation, run this in a second terminal:
+
+```powershell
+$env:OLLAMA_HOST = '127.0.0.1:11434'
+$env:OLLAMA_NO_CLOUD = '1'
+$env:OLLAMA_NOPRUNE = '1'
+& "$env:LOCALAPPDATA\llmgw\ollama\ollama.exe" serve
+```
+
+Both modes stream replies and send the in-memory conversation with each
+turn. Managed NPU classifiers use their own private loopback ports.
+If Chat ends with `length` or `content_filter`, the CLI leaves partial text
+visible, reports the reason on stderr and excludes the turn from history.
+One-shot and piped calls exit with a nonzero status in that case.
+
+### Local commands
+
+At the chat prompt, `/keys` and `/setup` use the active profile's
+[administration policy](security.md#administration-sign-in), just like the shell commands.
+A listener token does not grant administration or vault access.
+For example, `/keys list --user alice` lists local key metadata and
+`/setup --pull` downloads configured Ollama models. In an in-memory session
+it requires an already running Ollama. Use single quotes around Windows
+paths or JSON arguments. The CLI does not expand shell variables. Start another
+chat, server or NPU process from a shell; only their help is available in chat.
+
+Lines starting with `/` after leading whitespace are reserved for commands.
+Even unrecognized commands stay out of model requests and conversation history.
+One-shot and piped prompts starting with `/` are rejected, never executed.
+Model responses cannot invoke local commands.
+
+## OpenAI clients
+
+Set the SDK base URL to `http://127.0.0.1:8080/v1` and model to `llmgw`.
+Use the exact address configured in `listen`. With [listener keys](security.md#listener-api-keys),
+every inference-listener route requires `Authorization: Bearer <listener-key>`.
+Only keyless profiles accept a placeholder if an SDK requires a key. The
+listener rejects browser origins; use the [console](operations.md#local-web-console)
+to chat in a browser.
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /v1/models` | Verify the connection and discover the public model. |
+| `POST /v1/chat/completions` | Send `messages`. Set `stream: true` for server-sent events. |
+| `POST /v1/responses` | Send `input` with the full history. Streaming is supported. Do not send `previous_response_id` or `conversation`. |
+| `GET /v1/status` | Inspect [traffic and capacity](operations.md#watch-routing-and-performance) without running inference. |
+
+Try Chat Completions with the default keyless profile:
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"llmgw","messages":[{"role":"user","content":"Explain TCP in one paragraph."}]}'
+```
+
+Or try Responses from PowerShell:
+
+```powershell
+$body = @{ model = 'llmgw'; input = 'Explain TCP in one paragraph.' } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/v1/responses -ContentType application/json -Body $body
+```
+
+For direct routing the gateway replaces `model`, applies configured worker
+controls and forwards the request on the same API path. Tool, media and other
+feature support depends on the chosen worker. [Planned requests](planning.md#planner-pool)
+use the function-tool adapter instead.
+Inspect `X-LLMGW-Workload`, `X-LLMGW-Pool` and `X-LLMGW-Endpoint` for the route.
+Request bodies default to a 16 MiB limit (`runtime.request_bytes`). For a
+failed call, check the [error code](operations.md#troubleshooting) first.
+
+## VS Code and Copilot CLI
+
+These clients connect as model consumers. This does not replace Copilot Auto,
+install an agent host or display private workers as native subagents. Keep
+approval controls on the client. Use a distinct **listener** key per trust
+boundary, never an administrator or upstream provider credential.
+
+### VS Code
+
+1. Open [Chat: Manage Language Models](https://code.visualstudio.com/docs/agent-customization/model-providers).
+2. Choose **Add Models** > **Custom Endpoint**, then **Chat Completions**.
+3. Enter the listener key when prompted and add the following entry to the
+  provider's `models` array. Select **LLMGW** in the model picker.
+
+The limits below are examples. Set `maxInputTokens` below the input limits of the workers
+you want to keep eligible. Leave room for differences between tokenizers,
+the local estimation margin and the Chat formatting reserve.
+
+```json
+{
+  "id": "llmgw",
+  "name": "LLMGW",
+  "url": "http://127.0.0.1:8080/v1/chat/completions",
+  "apiType": "chat-completions",
+  "toolCalling": true,
+  "maxInputTokens": 12288,
+  "maxOutputTokens": 4096
+}
+```
+
+For Responses use `/v1/responses`, `"apiType": "responses"` and
+**`"statefulResponses": false`** on the model. For the Copilot harness,
+enable `chat.agentHost.byokModels.enabled` if required. Advertise tool calling
+only if the selected upstreams support it.
+
+### Copilot CLI
+
+Configure an [OpenAI provider](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-llm-models)
+in a protected `~/.copilot/providers.json` or a separate file selected with
+`COPILOT_PROVIDERS_CONFIG`. Replace the placeholder locally and select
+`llmgw` in the CLI. Do not commit the populated file.
+
+```json
+{
+  "providers": [
+    {"name":"local-gateway", "type":"openai", "baseUrl":"http://127.0.0.1:8080/v1", "bearerToken":"YOUR-LISTENER-KEY"}
+  ],
+  "models": [
+    {"id":"llmgw", "provider":"local-gateway", "maxPromptTokens":12288, "maxOutputTokens":4096}
+  ]
+}
+```
+
+Use the default `completions` wire API unless the client can send full
+stateless history with `"wireApi":"responses"`. For local-only testing set
+`COPILOT_OFFLINE=true` and keep `allow_remote: false` on the gateway.
+In a disposable workspace, ask for a small edit and verification, inspect
+the approval and result, then cancel a second request. Check the route and
+generation logs. `go test ./internal/gateway -run '^TestAdaptive'` exercises
+the HTTP contracts with simulated models, not the installed client applications.

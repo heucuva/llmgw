@@ -1,0 +1,414 @@
+# Operating llmgw
+
+[Home](../README.md) | [Status](#watch-routing-and-performance) | [Console](#local-web-console) | [Cache](#browse-cached-files) | [Reload](#reloading-profiles) | [Logs](#routing-logs) | [Troubleshooting](#troubleshooting)
+
+## Watch routing and performance
+
+Start `serve` in one terminal. In another, use `status` for a snapshot,
+`--watch` for live updates or `--json` for automation. These examples use
+the default profile. For a custom profile add `-c PATH` before the command.
+
+```powershell
+.\llmgw.exe status
+.\llmgw.exe status --watch 5s
+.\llmgw.exe status --json
+```
+
+`status` queries the running listener, never a fallback instance. For a keyed
+profile use the hidden prompt or `--api-key-file`. `--watch` is shell-only;
+combine it with `--json` for one snapshot per line. `GET /v1/status` uses
+the same authentication as inference. All authorized callers see gateway-wide
+counts and registration and pool names, not prompts, users, keys or provider
+URLs. Polls and failed authentication attempts do not count as inference.
+
+### Read the counters
+
+Statistics stay in memory, reset on restart and also work with `--quiet`.
+One client request may produce several model calls. An idle worker can have
+zero available slots while its schedule or cooldown blocks new work.
+
+- Active, completed, failed and canceled count client requests. By default the last hour
+  is grouped by finish minute, including the current minute. Mean and p95
+  measure successful end-to-end requests; p95 uses the last 256 successes.
+  First output averages observed streaming deltas.
+- Model calls include classification, judgments, planned turns, components and
+  direct generation, not token-count preflights. A single request can make many
+  calls. The rate is reported output tokens divided by the summed generation
+  time of calls reporting positive output. Missing usage is not estimated.
+- Pools show strategy, reservations, available slots and waiters. The console
+  and CLI show slots used as `active / (active + available)`. A disabled,
+  cooling-down or off-schedule member has zero available slots. In-flight
+  reservations stay visible. The status API keeps `capacity` separate from
+  `available`, which accounts for shared model usage, remaining cooldown
+  allowances and pool limits. Pool counts are not additive: overall slot
+  load counts each model once. A free
+  slot still needs to match the request's routing rules.
+- Each entry in `pools[].members` counts only reservations and model calls
+  through that pool. The same registration in `models` combines all pools.
+  Its `mean_ms` weights each call equally, not each pool. These are cumulative
+  timings, separate from the rolling samples used by `fastest` routing.
+- Each granted slot increments exactly one counter, even while work is still
+  running. `assignments` counts fresh selections. `continuations` counts work
+  resumed on its previous worker, such as after a tool result. `retries` counts
+  reservations for another attempt, including classifier fallback, context
+  reselection, watchdog retries and planner retries. A pinned retry counts
+  only as a retry. Waiting or denied requests do not increment these counters.
+- `calls` counts generations when they finish, not scheduling decisions.
+  One assignment followed by a continuation can produce two calls without
+  a second turn in the rotation. A token preflight can also reject an
+  assignment before a call is made.
+- In a `fastest` pool, **Warm-up** shows each enabled member's current
+  successful latency samples against `runtime.fastest_samples` (for example,
+  `3 / 8`). The gateway rotates among eligible healthy workers until their
+  windows are full. A failed measurement adds no sample and marks the worker
+  as failed. After `runtime.fastest_refresh` without a measurement, the
+  window expires and displays zero. The status API exposes `warmup.samples`,
+  `warmup.target` and, when applicable, `warmup.failed` or `warmup.stale`.
+- `queue_full`, `queue_timeout`, `queue_disabled` and `pool_inactive` count
+  blocked reservations by reason, gateway-wide and per pool. Each reservation
+  counts once, not once per backoff check. `queued` is the number waiting now.
+- `gateway_busy` counts local capacity errors returned to clients, regardless
+  of `runtime.busy_status`. An upstream 429 does not count. `capacity_recoveries`
+  counts planner recovery attempts, not successful completions. Two blocked
+  components in one batch can produce two reservation failures, one recovery
+  and no busy response. All six counters also appear in each minute of `history`.
+- File counters include `reads_cached` (hits), `reads_missed` (eligible reads
+  sent to the client), `reads_native` (shell conversions) and `reads_merged`
+  (redundant reads folded into another request), both overall and per minute.
+  Hit ratio is hits divided by hits plus misses. Browsing does not count as a hit.
+- `history` includes finished requests, failures, cancellations, model calls,
+  reported input and output tokens, mean latency, first output, output rate
+  and reasoning warnings and stops per minute. Model rows also include input
+  and output totals and output rate. The current minute is incomplete.
+
+## Local Ollama
+
+For the default `http://127.0.0.1:11434/v1` backend, `serve` and the shell
+command `setup --pull` reuse a running Ollama server. Otherwise they start
+one on loopback with cloud access and automatic model pruning disabled.
+llmgw stops only the process it started. An existing server keeps its own
+environment. The [standalone CLI](clients.md#connection-and-history) needs
+Ollama to be running already.
+
+`--pull` downloads only enabled, non-remote models with an enabled pool
+membership at the configured local Ollama URL. It does not provision LAN
+servers or native NPU runtimes. For a custom local model created from a
+Modelfile, run `setup` without `--pull`.
+
+The Windows x64 installer verifies pinned archives, installs under
+`%LOCALAPPDATA%\llmgw\ollama` and refuses to overwrite an installation.
+It does not edit `PATH`. The executable search order is `runtime.ollama_binary`,
+the portable Windows installation, then `PATH`. If you change
+`runtime.ollama_port`, update the local model URLs as well.
+
+## Local web console
+
+Choose one startup mode. Do not run a second server on the same address.
+
+```powershell
+.\llmgw.exe serve --web --request-usage
+```
+
+`--web` starts the inference listener and management console together. To start
+only the console and wait for **Administration > Start**, use this instead:
+
+```powershell
+.\llmgw.exe serve --console-only --request-usage
+```
+
+Open the address printed at startup and use the configured
+[administration sign-in](security.md#administration-sign-in). Use `--web-port 0` for an
+automatically assigned port. The console binds only to `127.0.0.1` and is off
+by default. In ephemeral mode the URL defaults to `http://127.0.0.1:8081/`.
+Each `serve` process prints one temporary key granting full administration.
+Keep the terminal and redirected stderr private. The key is never written to
+the API vault or profile. Ctrl+C exits the process and invalidates it.
+
+The header's theme selector defaults to **System** (monitor), which follows
+your browser's color preference. Choose **Light** (sun) or **Dark** (moon)
+to keep that theme even when the system changes. Your choice applies across
+tabs for this console address. Select **System** to resume automatic changes.
+
+- **Home** groups request outcomes, capacity, latency, token throughput and
+  model calls. Mean time by model covers all pools. Search the worker pools
+  by name, model or strategy, or select a pool name to open its statistics.
+  The header controls refresh, pause/resume and content width.
+  Pausing updates does not pause inference or statistics collection.
+- **Models** filters by pool or registration and compares reservations, slot
+  use, timings, token usage, watchdog events and each model's share of calls
+  and output. Filtering changes which models appear, not their all-pool totals
+  or averages. Select
+  a membership tag to open that pool in **Pools**.
+- **Pools** shows the selected pool's strategy, queue, capacity and members,
+  including idle and disabled entries. Compare **Assignments** for fresh work,
+  **Continuations** and **Retries** for repeat work, and **Calls** for finished
+  generations. All metrics here are specific to the selected pool.
+- **Cache** shows storage, hit ratio, documents and file ranges across all API
+  keys. Filter by username and select **View** on a namespace. **Documents**
+  lists its retained planner history even when **File ranges** is empty.
+  Select **View** on an entry to open **Details**, then **Contents** to read it.
+  See [Browse cached files](#browse-cached-files).
+- **Telemetry** graphs requests, token usage, response latency, throughput,
+  calls, reasoning watchdog events, blocked reservations and capacity outcomes.
+  Choose a window within the configured
+  `runtime.status_minutes`, point at a minute for values or toggle series in
+  the legend. Missing latency and throughput measurements leave gaps. The
+  console refreshes every three seconds by default (`runtime.refresh_interval`).
+- **Administration** shows server state and aggregate planner cache usage,
+  quota and persistence mode. **Start** loads the saved profile. **Stop** and
+  **Restart** stop new inference, drain active requests within
+  `runtime.request_timeout` and release the listener, managed workers and cache.
+  Restart starts them again with the saved profile. Stop leaves the console
+  running, with status and Configuration available. Cache, Chat, API keys and live
+  reload require a running gateway. A failed startup leaves the console open
+  for corrections and another Start; check the terminal for the error.
+- **Configuration** edits the full YAML or JSON file, including provider URLs,
+  paths and startup settings. A save validates it, rejects stale edits, and
+  verifies a sibling `.pre-web-*.bak` backup before replacing the profile.
+  Live changes apply immediately. Review pending changes before reloading.
+- **API keys** lists metadata and creates, rotates or deletes scoped keys in
+  the running vault. Changes apply immediately. New tokens appear once.
+  Legacy v1 remains read-only. Initialize, upgrade or rekey vaults via the CLI.
+- **Chat** streams through the running gateway. Keyed listeners require a
+  separate listener API key. The console key is not a chat credential. The
+  conversation stays in the tab and prior messages accompany each new prompt.
+
+For automation, send an empty `POST /api/start`, `POST /api/restart` or
+`POST /api/stop` to the loopback **console** address, not the inference port.
+Use `Authorization: Bearer` with the temporary console key or a persistent
+mode's session token, never a listener key. In vault mode, `POST /auth/login`
+with JSON `{"proof":"<admin-key>"}` returns `token`. In RSA mode first
+`POST /auth/challenge`, sign `challenge`, then `POST /auth/login` with
+`{"id":"<id>","proof":"<signature>"}`. `POST /auth/logout` with the session
+bearer revokes it. `202 Accepted` for a control action acknowledges the request, not completion. Read
+`GET /api/status` with the same key for `server_state`: `starting`, `running`,
+`restarting`, `stopping`, `stopped` or `failed`. Start is valid when stopped or
+failed; Stop and Restart require running. Conflicts and failed profile
+preflight checks return `409`.
+
+Gateway restart reuses the foreground process, executable, environment and
+flags. A passphrase-unlocked vault can be reused when its configuration is
+unchanged. To change binaries, environment, console listener settings or
+enter a new passphrase after the terminal reload reader starts, exit with
+Ctrl+C and run `serve` again. Ctrl+C may interrupt active generation.
+
+The console is embedded in the Go executable. No external asset server or
+Node.js installation is needed to run it. See [rebuilding console dependencies](build.md#rebuild-console-dependencies)
+for source changes.
+
+## Browse cached files
+
+Use the same keyed profile as the running server. Replace the example path
+with your own and obtain a reference from one of the listing commands first.
+
+```powershell
+$pool = Join-Path $env:APPDATA 'llmgw\config.yaml'
+.\llmgw.exe -c $pool cache
+.\llmgw.exe -c $pool cache --documents
+.\llmgw.exe -c $pool cache --json
+.\llmgw.exe -c $pool cache --view REF
+.\llmgw.exe -c $pool cache --contents REF
+```
+
+Use the listener key prompt or `--api-key-file`. Replace `REF` with a `doc-`
+label, a file range reference, or a unique prefix. `files` is an alias for `cache`.
+`--contents` prints plain text; add `--json` for a JSON response with a `text`
+field. As with other CLI snapshots, `runtime.event_bytes` limits the response size.
+The shell, chat and `GET /v1/cache` see **only the authenticated key**, even
+if another key has the same username. `GET /v1/cache/{ref}` returns a document
+summary or one file range. `GET /v1/cache/{ref}?view=contents` returns the
+document transcript or the captured file range.
+Both routes require listener authentication. The regular status endpoint
+never includes paths or file contents.
+
+**The local administrator can see all users' cached paths, text and transcripts by default.**
+The web console uses its own authenticated `GET /api/cache` and
+`GET /api/cache/{ref}` endpoints with the same `?view=contents` option.
+`read_loop.cache_view` controls both APIs: `preview` allows listings, summaries
+and contents, `metadata` allows only listings, and `disabled` blocks browsing.
+This is independent of planner reuse and aggregate statistics. Restrict this
+setting for sensitive workspaces.
+
+**Documents** shows active planner turns first, marked **in progress**. Open
+**View** and select **Contents** to follow the request, assignments and
+completed exchanges. The preview updates at planner and worker batch
+boundaries on the console's usual refresh cycle, not token by token. Direct
+requests bypass the planner and have no document.
+
+The preview lives in memory only. It is not a checkpoint or a searchable
+snapshot. A new plan shows **Not saved**; a resumed plan shows the last
+saved disk size on the same row. On success the saved handoff, checkpoint
+or final document replaces the preview. Cancellation or failure discards
+the preview without replacing any prior snapshot.
+
+The table also lists each plan's current or final encrypted snapshot. With
+[history enabled](planning.md#encrypted-working-documents), it also lists retained
+consumed handoffs and checkpoints. The table shows encrypted size, last
+access, idle expiry and the number of current file ranges. **Details** shows
+the plan type, API, rounds, message counts, components and pending calls.
+**Contents** loads the goal, planner and component messages, tool calls and
+client results as plain text on demand. An assignment label such as
+`planner/4/2` points to the second call in the fourth planner message in
+that document. This is a transcript, not a dump of
+provider replay data, internal lookup results or resume state. It can contain
+sensitive prompts and tool output, including text from expired file ranges:
+document retention uses `planner_cache.idle_ttl`, not `read_loop.cache_ttl`.
+Labels are not resume handles. Inspection never reactivates a consumed handoff.
+
+**File ranges** shows only [validated client reads](guardrails.md#delegated-file-reads).
+Select **View** for the range details, then **Contents** to see the returned
+text with original line numbers. Each row is a
+captured range, not necessarily the whole file or its current contents. The
+gateway never opens the path or asks the client for more lines. The range
+response excludes the surrounding transcript. A handoff can reuse its own ranges; completed plans
+and checkpoints show read-only snapshots. Claimed and consumed handoffs are
+excluded. Ranges disappear at `cache_ttl` or document expiry or eviction,
+whichever comes first. Browsing does not refresh either timer or LRU order.
+
+Text size sums the UTF-8 bytes of listed ranges, including separate snapshots
+of the same lines. Disk size includes all encrypted working documents for
+that key, including history with no visible ranges. Paths are counted once
+per key. Removed keys have no current username or key name.
+
+## Reloading profiles
+
+`serve` checks the YAML or JSON file every second by default, including edits
+made outside the console. Web saves trigger an immediate check. The gateway
+compares validated settings after applying defaults and session classifier
+overrides. Comments, formatting and equivalent duration strings do not cause
+a reload. Invalid or missing files leave the working configuration active.
+
+- **Live:** `rules.queue` (including `timeout`, waiter limits and backoff),
+  profile polling, console refresh, scrolling and input limits. Changing
+  `timeout: 15s` to `timeout: 2m` affects new reservations; existing waiters
+  keep their original deadlines. CLI-only settings affect new CLI processes.
+- **Drain and reload:** Changes to models, pools, routing and planner policy,
+  managed classifiers, planner storage and other internal limits require
+  approval. Use **Drain and reload** in the web banner or type `reload` and
+  press Enter in the interactive **serve terminal**. `status`, `/status` and
+  their JSON views report pending changes. Listener keys cannot authorize a
+  reload. Use `--web` for approval when `serve` has no interactive terminal.
+- **Relaunch `serve`:** Changes to `admin` require a new foreground process.
+- **Restart the gateway:** Changes to `listen`, `api_keys`, `runtime.ollama_binary`
+  and the HTTP server's `header_bytes`, `header_timeout`, `read_timeout` or
+  `idle_timeout` require restarting the server. Changes to an active persistent
+  store or its model bindings also require a restart. A mixed edit is applied as a unit,
+  using the most restrictive action. Use **Administration > Restart** or
+  relaunch `serve`. The console's own HTTP listener keeps the settings it had
+  at process startup. Changing environment variables also requires a new process.
+
+During a drain, accepted inference requests, including streams and queued
+work, finish under their existing limits. New inference receives HTTP 503
+with `Retry-After`. Status, the console and the current login stay available.
+The gateway rechecks the approved revision and prepares replacement workers
+before switching. If the file changes or preparation fails, the previous
+configuration resumes. Review the new revision or retry after correcting the
+problem. Reloading does not renew the temporary console key.
+
+Compatible reloads retain encrypted plans, cooldowns and statistics. Changing
+the statistics window sizes starts a new measurement window. Changing planner
+storage, disabling planning, removing a model or redirecting an existing model
+can discard saved tool handoffs and checkpoints. The banner warns before a
+cache reset. Waiting for a client to return tool results is not active inference.
+
+## Troubleshooting
+
+Match the request number in the `serve` terminal to the client error. Check
+`error.code` as well as the HTTP status: two failures with the same status
+can need different fixes.
+
+| Symptom | What to check |
+| --- | --- |
+| `status` cannot connect | Start `serve`. Check the listener address and `-c` path in both terminals. A private `cli` session has no HTTP listener. |
+| CLI reports a profile mismatch | Use the same profile and classifier overrides. Approve any [pending reload](#reloading-profiles) before reconnecting. |
+| `401` on the inference port | Supply a current [listener key](security.md#listener-api-keys), not the web console key. |
+| `413` with `context_length_exceeded` | Shorten the history or lower the client's input limit. Check [model budgets](configuration.md#optional-worker-controls), including room for output, tools and image estimates. |
+| `413` with a byte limit | Reduce the serialized request, especially inline images. This is `runtime.request_bytes`, not a token limit. |
+| `503` or `429` with `gateway_busy` | Check `error.pool` and `error.reason`. Look for [queue pressure](routing.md#routing-rules), closed schedules or an exhausted [cooldown](configuration.md#cooldowns-and-schedules). |
+| Upstream `429` | Respect the provider's `Retry-After` and check its quota. More gateway slots will not raise that quota. |
+| `404` from `responses/input_tokens` | The worker may not implement provider counting. Choose a [local token counter](configuration.md#optional-worker-controls) for that model. |
+| `400` with `completion_token_limit` | Inspect the generation's `limit`, `limited_by` and reasoning usage. Reduce the task or adjust the relevant output budget. |
+| `502` during classification or planning | Check `stage` and `reason` in the logs. Verify that the classifier supports structured Chat output and that the selected worker supports the requested API and tools. |
+
+## Routing logs
+
+`serve` writes a numbered route and outcome to stderr for each inference request,
+including requests from VS Code. Match the numbers when requests overlap. For
+the [Qwen example](../examples/qwen4/README.md), use the same profile and
+terminal environment that you configured during setup:
+
+```powershell
+$pool = Join-Path $env:APPDATA 'llmgw\qwen4.json'
+.\llmgw.exe --config $pool serve --request-usage
+```
+
+Example output:
+
+```text
+14:32:01 #1 route complex -> "local" host="127.0.0.1:11434" model="llmgw-qwen4:262k" api=chat/completions effort=high vision=true classifier="classifier" classify_input=history classify=386ms pool="complex"
+14:32:02 #2 failed workload=standard endpoint="-" status=503 total=410ms stage=route reason="queue_full pool=standard"
+14:32:05 #1 done workload=complex endpoint="local" status=200 total=4s first_byte=812ms bytes=16243 first_output=965ms in=80 out=120 avg_out=30.0tok/s prefill=209.6tok/s decode=43.0tok/s
+```
+
+- `route` means the worker was reserved. Its budget check can still reject
+  the request before generation. A stream can fail after HTTP `200` has
+  already been sent.
+- `503` with `error.code: gateway_busy` identifies local scheduling pressure,
+  not a provider rate limit. Check `error.pool` and `error.reason` or the
+  logged `reason`. With `runtime.busy_status: 429`, clients may display
+  "Rate limit exceeded". Direct upstream `429` responses keep the
+  provider's original status, body and `Retry-After`.
+- A `400` with `error.code: completion_token_limit` means a planner or
+  component exhausted its output budget and no recovery remains. This is
+  not a content-filter decision. A preceding `output_recovery` line
+  identifies the interrupted generation. `context_compaction` records a
+  final retry with the configured methods and `saved_bytes` (message JSON
+  bytes, not tokens), without logging message contents. Check `endpoint`,
+  `role`, `round`, `effort` and `limit` for the failed turn. `limited_by`
+  identifies the client request, model ceiling, remaining context, or a tie
+  such as `client+model`. `provider` means no explicit limit was sent.
+  `in`, `out` and `reasoning` are reported when available for that turn,
+  not the whole plan. Reasoning tokens count **toward** `out`.
+- For a `502` at `stage=planner`, check `reason`. A rejection from
+  `responses/input_tokens` means generation was skipped. A rejection from
+  `chat/completions` or `responses` means generation reached the provider. The
+  log includes the upstream HTTP status and, when available, bounded `type`,
+  `code` and `param` identifiers, not the provider's free-form message. Local
+  planner validation and component classification failures have separate reasons.
+- `classify` measures the local classifier. `first_byte`, `first_output` and
+  `total` start at gateway entry. A first body byte may be metadata. The first
+  observed output delta can be reasoning, text or a tool call. Neither measures
+  the exact time the model generated its first token.
+- `classify_input=resume classify=0s` means a tool result went back to the
+  original component worker without reclassification. A request can return
+  another tool call without contacting the planner. The `done` line still
+  shows `workload=planner` for the orchestration path, with the resumed worker
+  as `endpoint` (or `multiple` for distinct workers) when no planner ran.
+- Each `generation` line identifies one planner or component call under that
+  request ID. `elapsed` measures the upstream call and response handling,
+  excluding classification, capacity waits and token preflight. `slot_wait`
+  measures the separate wait for a resumed worker. `upstream_status=0` means
+  no response was received. Model calls can overlap. The gateway buffers
+  planned results before replying, so `first_byte` can be close to `total`.
+- `in` and `out` are provider token counts. `avg_out` divides output tokens by
+  `elapsed` on a generation line or total gateway time on a direct request's
+  `done` line. `prefill` and `decode` appear only when the provider supplies
+  those rates directly. Missing usage does not suppress elapsed time.
+
+By default the gateway reads metrics already present in the response.
+`--request-usage` adds `stream_options.include_usage=true` to streaming Chat
+requests when unspecified. This can add a usage event to the client's stream.
+Omit the flag for providers that reject this option. Responses requests are
+unchanged. Metrics are best effort: replies or individual stream events over
+`runtime.metric_bytes` (default 1 MiB) are forwarded without further metrics parsing.
+
+With listener authentication, routes, classifier retries, outcomes, model
+discovery and key listings include the verified names, for example
+`username="alice" key_name="vscode"`. These come from the vault, not a
+client-supplied user field. Unassigned keys omit `username`. Neither the
+bearer token nor the internal key ID is logged. Profiles without authentication
+omit both fields.
+
+Use `serve --quiet` (`-q`) to disable request logs instead. Logs identify
+configured hosts and models but omit prompts, replies, images, tool payloads,
+headers and credentials. They only cover requests made through this gateway.

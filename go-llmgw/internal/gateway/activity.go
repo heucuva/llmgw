@@ -1,0 +1,551 @@
+package gateway
+
+import (
+	"bufio"
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/tmaxmax/go-sse"
+)
+
+const maxMetricSize = 1 << 20
+
+type routeFailure struct {
+	error
+	reason   string
+	endpoint string
+	pool     string
+}
+
+func (failure *routeFailure) Unwrap() error {
+	return failure.error
+}
+
+func planFailure(reason string) error {
+	return &routeFailure{error: errors.New(reason), reason: reason}
+}
+
+func (worker Endpoint) failure(cause error, reason string) error {
+	return &routeFailure{error: cause, reason: reason, endpoint: worker.Name, pool: worker.Pool}
+}
+
+var (
+	providerIdentifier = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+	providerParameter  = regexp.MustCompile(`^[a-z][a-z0-9_]*(?:\[[0-9]+\]|\.[a-z][a-z0-9_]*)*$`)
+)
+
+func (worker Endpoint) upstreamFailure(api string, response *http.Response, cause error) error {
+	reason := fmt.Sprintf("model %q %s", worker.Name, api)
+	if response == nil {
+		return worker.failure(cause, reason+" request failed")
+	}
+
+	reason += fmt.Sprintf(" returned HTTP %d", response.StatusCode)
+	var body struct {
+		Error struct {
+			Type  string `json:"type"`
+			Code  string `json:"code"`
+			Param string `json:"param"`
+		} `json:"error"`
+	}
+
+	settings := worker.settings()
+	maxErrorBytes := int(settings.ErrorBytes)
+	data, err := io.ReadAll(io.LimitReader(response.Body, int64(maxErrorBytes)+1))
+	if err == nil && len(data) <= maxErrorBytes && json.Unmarshal(data, &body) == nil {
+		if len(body.Error.Type) <= int(settings.IdentifierBytes) && providerIdentifier.MatchString(body.Error.Type) {
+			reason += " type=" + body.Error.Type
+		}
+
+		if len(body.Error.Code) <= int(settings.IdentifierBytes) && providerIdentifier.MatchString(body.Error.Code) {
+			reason += " code=" + body.Error.Code
+		}
+
+		if len(body.Error.Param) <= int(settings.ParameterBytes) && providerParameter.MatchString(body.Error.Param) {
+			reason += " param=" + body.Error.Param
+		}
+	}
+
+	return worker.failure(cause, reason)
+}
+
+func requestStreamUsage(body map[string]json.RawMessage) {
+	if string(body["stream"]) != "true" {
+		return
+	}
+
+	options := make(map[string]json.RawMessage)
+	if raw := body["stream_options"]; raw != nil && json.Unmarshal(raw, &options) != nil {
+		return
+	}
+
+	if options == nil || options["include_usage"] != nil {
+		return
+	}
+
+	options["include_usage"] = json.RawMessage(`true`)
+	body["stream_options"], _ = json.Marshal(options)
+}
+
+type requestLog struct {
+	http.ResponseWriter
+	logger         *log.Logger
+	stats          *statistics
+	metricBytes    int
+	username       string
+	keyName        string
+	classifier     string
+	classifyInput  string
+	classifyError  string
+	plannerError   string
+	recovery       string
+	readsDenied    int
+	editsDenied    int
+	commandsDenied int
+	readsNative    int
+	readsMerged    int
+	readsCached    int
+	readsMissed    int
+	planRound      int
+	component      bool
+	resumedBy      string
+	resumeWait     time.Duration
+	answerSeen     bool
+	incomplete     bool
+	id             uint64
+	start          time.Time
+	stage          string
+	status         int
+	firstByte      time.Duration
+	firstOutput    time.Duration
+	bytes          int64
+	usage          *tokenUsage
+	timings        *modelTimings
+}
+
+func (activity *requestLog) Unwrap() http.ResponseWriter {
+	return activity.ResponseWriter
+}
+
+func (activity *requestLog) WriteHeader(status int) {
+	activity.status = status
+	activity.ResponseWriter.WriteHeader(status)
+}
+
+func (activity *requestLog) Write(data []byte) (int, error) {
+	if activity.status == 0 {
+		activity.status = http.StatusOK
+	}
+
+	if activity.bytes == 0 && len(data) > 0 {
+		activity.firstByte = time.Since(activity.start)
+	}
+
+	written, err := activity.ResponseWriter.Write(data)
+	activity.bytes += int64(written)
+	return written, err
+}
+
+func (activity *requestLog) printf(format string, args ...any) {
+	if activity.username != "" {
+		format += " username=%q"
+		args = append(args, activity.username)
+	}
+
+	if activity.keyName != "" {
+		format += " key_name=%q"
+		args = append(args, activity.keyName)
+	}
+
+	activity.logger.Printf(format, args...)
+}
+
+func (activity *requestLog) selected(api string, work Workload, worker Endpoint, needs requirements, classify time.Duration, body map[string]json.RawMessage) {
+	if activity.component {
+		api = worker.planningAPI
+	}
+
+	effort := cmp.Or(worker.chatToolEffort(api, body), needs.effort, worker.FixedReasoningEffort, worker.ReasoningEffort, "default")
+	base, _ := url.Parse(worker.BaseURL)
+	reason := ""
+	if needs.escalation != "" {
+		reason = " reason=" + needs.escalation
+	}
+
+	if needs.role != "" {
+		reason += " task_role=" + needs.role
+	}
+
+	activity.printf("#%d route %s -> %q host=%q model=%q api=%s effort=%s vision=%t classifier=%q classify_input=%s classify=%s%s pool=%q",
+		activity.id,
+		work,
+		worker.Name,
+		base.Host,
+		worker.Model,
+		api,
+		effort,
+		needs.vision,
+		activity.classifier,
+		activity.classifyInput,
+		classify.Round(time.Millisecond),
+		reason,
+		worker.Pool)
+}
+
+func (activity *requestLog) finish(ctx context.Context) {
+	elapsed := time.Since(activity.start)
+	result := "done"
+	if ctx.Err() != nil {
+		result = "canceled"
+	} else if activity.status < http.StatusOK || activity.status >= http.StatusMultipleChoices || activity.stage == "interrupted" || activity.stage == "stream_error" || activity.stage == "response_loop" {
+		result = "failed"
+	}
+
+	if activity.stats != nil {
+		activity.stats.finish(activity, result, elapsed)
+	}
+
+	if activity.logger == nil {
+		return
+	}
+
+	details := ""
+	if result != "done" {
+		details = " stage=" + activity.stage
+		if activity.plannerError != "" {
+			details += fmt.Sprintf(" reason=%q", activity.plannerError)
+		}
+
+		if activity.stage == "classify" && activity.classifier != "" {
+			details += fmt.Sprintf(" classifier=%q classify_input=%s reason=%q",
+				activity.classifier,
+				activity.classifyInput,
+				activity.classifyError)
+		}
+	} else if activity.bytes > 0 {
+		details = fmt.Sprintf(" first_byte=%s bytes=%d",
+			activity.firstByte.Round(time.Millisecond),
+			activity.bytes)
+	}
+
+	if workflow := activity.Header().Get(WorkflowHeader); workflow != "" {
+		details += " workflow=" + workflow
+	}
+
+	if activity.recovery != "" {
+		details += " recovery=" + activity.recovery
+	}
+
+	if activity.readsDenied > 0 {
+		details += fmt.Sprintf(" reads_denied=%d", activity.readsDenied)
+	}
+
+	if activity.editsDenied > 0 {
+		details += fmt.Sprintf(" edits_denied=%d", activity.editsDenied)
+	}
+
+	if activity.commandsDenied > 0 {
+		details += fmt.Sprintf(" commands_denied=%d", activity.commandsDenied)
+	}
+
+	if activity.readsNative > 0 {
+		details += fmt.Sprintf(" reads_native=%d", activity.readsNative)
+	}
+
+	if activity.readsMerged > 0 {
+		details += fmt.Sprintf(" reads_merged=%d", activity.readsMerged)
+	}
+
+	if activity.readsCached > 0 {
+		details += fmt.Sprintf(" reads_cached=%d", activity.readsCached)
+	}
+
+	if activity.readsMissed > 0 {
+		details += fmt.Sprintf(" reads_missed=%d", activity.readsMissed)
+	}
+
+	if activity.firstOutput > 0 {
+		details += " first_output=" + activity.firstOutput.Round(time.Millisecond).String()
+	}
+
+	details += modelRates(activity.usage, activity.timings, elapsed)
+	activity.printf("#%d %s workload=%s endpoint=%q status=%d total=%s%s",
+		activity.id,
+		result,
+		cmp.Or(activity.Header().Get(WorkloadHeader), "-"),
+		cmp.Or(activity.Header().Get(EndpointHeader), activity.resumedBy, "-"),
+		activity.status,
+		elapsed.Round(time.Millisecond),
+		details)
+}
+
+func (activity *requestLog) generation(worker Endpoint, status int, elapsed time.Duration, usage *tokenUsage, timings *modelTimings) {
+	if activity.logger == nil {
+		return
+	}
+
+	role := plannerPool
+	if activity.component {
+		role = "component"
+	}
+
+	details := ""
+	if activity.classifyInput == "resume" {
+		details = " slot_wait=" + activity.resumeWait.Round(time.Millisecond).String()
+	}
+
+	activity.printf("#%d generation role=%s endpoint=%q pool=%q upstream_status=%d elapsed=%s%s%s",
+		activity.id,
+		role,
+		worker.Name,
+		worker.Pool,
+		status,
+		elapsed.Round(time.Millisecond),
+		details,
+		modelRates(usage, timings, elapsed))
+}
+
+func modelRates(usage *tokenUsage, timings *modelTimings, elapsed time.Duration) string {
+	details := ""
+	if usage != nil {
+		input := cmp.Or(usage.PromptTokens, usage.InputTokens)
+		output := cmp.Or(usage.CompletionTokens, usage.OutputTokens)
+		details += fmt.Sprintf(" in=%d out=%d",
+			input,
+			output)
+		if output > 0 && elapsed > 0 {
+			details += fmt.Sprintf(" avg_out=%.1ftok/s", float64(output)/elapsed.Seconds())
+		}
+	}
+
+	if timings != nil {
+		if timings.Prefill > 0 {
+			details += fmt.Sprintf(" prefill=%.1ftok/s", timings.Prefill)
+		}
+
+		if timings.Decode > 0 {
+			details += fmt.Sprintf(" decode=%.1ftok/s", timings.Decode)
+		}
+	}
+
+	return details
+}
+
+type tokenUsage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	InputTokens      int `json:"input_tokens"`
+	OutputTokens     int `json:"output_tokens"`
+}
+
+type modelTimings struct {
+	Prefill float64 `json:"prompt_per_second"`
+	Decode  float64 `json:"predicted_per_second"`
+}
+
+func (activity *requestLog) relay(dest io.Writer, src io.Reader, streaming bool) error {
+	if activity.status != http.StatusOK {
+		_, err := io.Copy(dest, src)
+		return err
+	}
+
+	forwarded := io.TeeReader(src, dest)
+	limit := cmp.Or(activity.metricBytes, maxMetricSize)
+	if streaming {
+		var pending bool
+		for event, err := range sse.Read(forwarded, &sse.ReadConfig{MaxEventSize: limit}) {
+			if errors.Is(err, bufio.ErrTooLong) {
+				_, err = io.Copy(dest, src)
+				return err
+			}
+
+			if err != nil {
+				return err
+			}
+
+			if event.Data == "[DONE]" {
+				pending = false
+				continue
+			}
+
+			activity.observe([]byte(event.Data), &pending)
+		}
+
+		if pending && activity.stage != "stream_error" {
+			activity.stage = "interrupted"
+		}
+
+		return nil
+	}
+
+	data, err := io.ReadAll(io.LimitReader(forwarded, int64(limit)+1))
+	if err != nil {
+		return err
+	}
+
+	if len(data) > limit {
+		_, err = io.Copy(dest, src)
+		return err
+	}
+
+	activity.observe(data, nil)
+	return nil
+}
+
+var errResponseLoop = errors.New("LLMGW stopped repetitive output. Retry the same request for specialist escalation if available.")
+
+func (guard *directReads) relayStream(dest io.Writer, src io.Reader, activity *requestLog) error {
+	reader := bufio.NewReader(src)
+	var frame bytes.Buffer
+	var pending, continued bool
+	for {
+		line, err := reader.ReadSlice('\n')
+		boundary := !continued && (bytes.Equal(line, []byte("\n")) || bytes.Equal(line, []byte("\r\n")))
+		continued = errors.Is(err, bufio.ErrBufferFull)
+		frame.Write(line)
+		if frame.Len() > guard.limit {
+			return errors.New("tool event exceeds runtime.reply_bytes")
+		}
+
+		if !boundary && (err == nil || continued) {
+			continue
+		}
+
+		if boundary || (err == io.EOF && frame.Len() > 0) {
+			for event, parseErr := range sse.Read(bytes.NewReader(frame.Bytes()), &sse.ReadConfig{MaxEventSize: guard.limit}) {
+				if parseErr != nil {
+					return parseErr
+				}
+
+				if event.Data == "[DONE]" {
+					pending = false
+					continue
+				}
+
+				data := []byte(event.Data)
+				guard.fragment(data)
+				activity.observe(data, &pending)
+			}
+		}
+
+		if holdErr := guard.hold(&frame); holdErr != nil {
+			return holdErr
+		}
+
+		if _, writeErr := frame.WriteTo(dest); writeErr != nil {
+			return writeErr
+		}
+
+		if err == io.EOF {
+			if pending && activity.stage != "stream_error" {
+				activity.stage = "interrupted"
+			}
+
+			return guard.flush(dest, activity)
+		}
+
+		if err != nil && !continued {
+			return err
+		}
+	}
+}
+
+func (activity *requestLog) observe(data []byte, pending *bool) {
+	var event struct {
+		Type     string
+		Status   string
+		Delta    string
+		Error    json.RawMessage
+		Usage    *tokenUsage
+		Timings  *modelTimings
+		Response struct{ Usage *tokenUsage }
+		Choices  []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      *struct{}
+			Delta        struct {
+				Content          string
+				Reasoning        string
+				ReasoningContent string            `json:"reasoning_content"`
+				ToolCalls        []json.RawMessage `json:"tool_calls"`
+			}
+		}
+	}
+	if json.Unmarshal(data, &event) != nil {
+		activity.incomplete = true
+		return
+	}
+
+	if event.Type == "response.completed" || event.Status == "completed" {
+		activity.answerSeen = true
+	} else if pending == nil && event.Status != "" {
+		activity.incomplete = true
+	}
+
+	for _, choice := range event.Choices {
+		if choice.FinishReason == "length" || choice.FinishReason == "content_filter" {
+			activity.incomplete = true
+		}
+
+		if choice.Message != nil || pending != nil {
+			activity.answerSeen = true
+		}
+	}
+
+	if event.Type == "response.failed" || event.Type == "response.incomplete" || event.Type == "error" ||
+		(event.Error != nil && string(event.Error) != "null") {
+		activity.stage = "stream_error"
+	}
+
+	if event.Usage != nil {
+		activity.usage = event.Usage
+	}
+
+	if event.Response.Usage != nil {
+		activity.usage = event.Response.Usage
+	}
+
+	if event.Timings != nil {
+		activity.timings = event.Timings
+	}
+
+	if pending == nil {
+		return
+	}
+
+	if strings.HasPrefix(event.Type, "response.") {
+		*pending = event.Type != "response.completed"
+	} else if len(event.Choices) > 0 {
+		*pending = event.Choices[0].FinishReason == ""
+	}
+
+	if activity.firstOutput != 0 {
+		return
+	}
+
+	switch event.Type {
+	case "response.output_text.delta", "response.reasoning_text.delta", "response.reasoning_summary_text.delta", "response.function_call_arguments.delta", "response.refusal.delta":
+		if event.Delta != "" {
+			activity.firstOutput = time.Since(activity.start)
+		}
+
+	default:
+		for _, choice := range event.Choices {
+			delta := choice.Delta
+			if delta.Content != "" || delta.Reasoning != "" || delta.ReasoningContent != "" || len(delta.ToolCalls) > 0 {
+				activity.firstOutput = time.Since(activity.start)
+				break
+			}
+		}
+	}
+}

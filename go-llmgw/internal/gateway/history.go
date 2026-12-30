@@ -1,0 +1,161 @@
+package gateway
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"io"
+	"strings"
+	"sync"
+)
+
+const (
+	maxClassificationPrefixes = 512
+	maxActiveHistories        = 128
+)
+
+type historyKey [sha256.Size]byte
+
+type userHistory struct {
+	history classificationHistory
+	recent  uint64
+}
+
+func (gateway *router) historyFor(identity string) *classificationHistory {
+	if identity == "" {
+		return &gateway.history
+	}
+
+	gateway.historyMu.Lock()
+	defer gateway.historyMu.Unlock()
+	if gateway.users == nil {
+		gateway.users = make(map[string]*userHistory)
+	}
+
+	user := gateway.users[identity]
+	if user == nil {
+		settings := Runtime{}.WithDefaults()
+		if gateway.workers != nil {
+			settings = gateway.workers.runtime
+		}
+
+		if len(gateway.users) >= settings.HistoryUsers {
+			var oldest string
+			for name, current := range gateway.users {
+				if oldest == "" || current.recent < gateway.users[oldest].recent {
+					oldest = name
+				}
+			}
+
+			delete(gateway.users, oldest)
+		}
+
+		user = &userHistory{}
+		user.history.capacity = settings.HistoryPrefixes
+		gateway.users[identity] = user
+	}
+
+	gateway.historyTick++
+	user.recent = gateway.historyTick
+	return &user.history
+}
+
+type classificationHistory struct {
+	mu       sync.Mutex
+	starts   map[historyKey]int
+	recent   []historyKey
+	capacity int
+	next     int
+}
+
+type classificationInput struct {
+	key   historyKey
+	match historyKey
+	start int
+	mode  string
+	text  string
+}
+
+func (history *classificationHistory) lookup(key historyKey) (int, bool) {
+	history.mu.Lock()
+	defer history.mu.Unlock()
+	start, ok := history.starts[key]
+	return start, ok
+}
+
+func (history *classificationHistory) prepare(api string, task taskInput) classificationInput {
+	input := classificationInput{mode: "history"}
+	digest := sha256.New()
+	io.WriteString(digest, api)
+	var size [8]byte
+	for index, turn := range task.turns {
+		io.WriteString(digest, turn.role)
+		binary.LittleEndian.PutUint64(size[:], uint64(len(turn.text)))
+		digest.Write(size[:])
+		io.WriteString(digest, turn.text)
+		digest.Sum(input.key[:0])
+		start, ok := history.lookup(input.key)
+		if !ok {
+			continue
+		}
+
+		input.match = input.key
+		if index == len(task.turns)-1 {
+			input.start, input.mode = start, "replay"
+		} else {
+			input.start, input.mode = index+1, "delta"
+		}
+	}
+
+	input.text = task.classifierText(input.start)
+	return input
+}
+
+func (history *classificationHistory) remember(input classificationInput) {
+	history.mu.Lock()
+	defer history.mu.Unlock()
+	if history.starts == nil {
+		history.starts = make(map[historyKey]int)
+		if history.capacity == 0 {
+			history.capacity = maxClassificationPrefixes
+		}
+
+		history.recent = make([]historyKey, history.capacity)
+	}
+
+	if _, exists := history.starts[input.key]; exists {
+		return
+	}
+
+	delete(history.starts, history.recent[history.next])
+	history.recent[history.next] = input.key
+	history.next = (history.next + 1) % len(history.recent)
+	history.starts[input.key] = input.start
+}
+
+func (task taskInput) classifierText(start int) string {
+	turns := task.turns[start:]
+	var text strings.Builder
+	for index, turn := range turns {
+		if start > 0 && turn.role == "assistant" {
+			continue
+		}
+
+		if text.Len() == 0 && index == len(turns)-1 && turn.role == "user" {
+			return turn.text
+		}
+
+		if text.Len() > 0 {
+			text.WriteByte('\n')
+		}
+
+		text.WriteString(turn.role)
+		text.WriteString(": ")
+		text.WriteString(turn.text)
+	}
+
+	if text.Len() == 0 {
+		return userRequest(task.user)
+	}
+
+	return text.String()
+}

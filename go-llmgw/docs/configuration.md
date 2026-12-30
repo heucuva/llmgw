@@ -1,0 +1,626 @@
+# Configuration
+
+[Home](../README.md) | [Profiles](#profile-files) | [Pools](#pools-and-overrides) | [Templates](#model-templates) | [Cooldowns](#cooldowns-and-schedules) | [Token budgets](#token-budgets) | [Runtime](#runtime-overrides)
+
+A **model** describes one upstream registration. A **pool** groups models
+that can handle a workload. A **member** connects a registration to a pool
+and can override settings just for that pool. Register the same model once
+and reuse its name in several pools to share capacity across them.
+
+## Profile files
+
+The default profile is `llmgw/config.json` under your operating system's
+user configuration directory (`%APPDATA%` on Windows). Pass `-c PATH` or
+`--config PATH` to use another file. JSON, YAML and YML use the same fields
+and validation rules. YAML accepts a single document. Command-line options
+that take JSON objects still require JSON when the file is YAML.
+
+After the [quickstart](../README.md#quickstart), create a separate annotated
+YAML copy of the default profile:
+
+```powershell
+.\llmgw.exe setup --output .\local.yaml --explicit-defaults
+```
+
+`--output` requires a new destination. For a different source, add `-c PATH`
+before `setup`. To convert back to JSON, choose a new `.json` destination.
+`--explicit-defaults` writes commented defaults in YAML and expanded values
+in JSON. To customize the classifier prompt and keep its examples, uncomment
+the entire `classification` block. Explicit overrides such as `priority: 0`
+remain active.
+
+> **Before editing:** `setup` validates **and rewrites** the profile. It does
+> not preserve handwritten comments. Back up custom profiles before running
+> it. `serve` and `cli` read the profile without rewriting it.
+
+### A complete local profile
+
+This example uses the two models downloaded by the quickstart. The three
+answer pools share **one** slot because they reference the same registration.
+The classifier has its own slot and must support Chat with JSON Schema output.
+
+```yaml
+listen: 127.0.0.1:8080
+allow_remote: false
+models:
+  - name: classifier
+    base_url: http://127.0.0.1:11434/v1
+    model: qwen2.5:0.5b
+    capacity: 1
+    apis: [chat/completions]
+  - name: local
+    base_url: http://127.0.0.1:11434/v1
+    model: qwen2.5:3b
+    capacity: 1
+    apis: [chat/completions, responses]
+pools:
+  - {name: classification, members: [{model: classifier}]}
+  - {name: simple, members: [{model: local}]}
+  - {name: standard, members: [{model: local}]}
+  - {name: complex, members: [{model: local}]}
+```
+
+`name` identifies a registration inside llmgw. `model` on the registration
+is the ID sent to the upstream. `model` on a pool member refers to `name`.
+An unassigned model receives no requests and is not downloaded by `--pull`.
+
+To update your separate copy and run it on a free loopback port:
+
+```powershell
+.\llmgw.exe -c .\local.yaml setup --listen 127.0.0.1:8090 --allow-remote=false
+.\llmgw.exe -c .\local.yaml serve
+```
+
+Use the same `-c` path with `cli` and `status`. When editing a running
+gateway, check which changes [require approval or restart](operations.md#reloading-profiles).
+
+## Runtime overrides
+
+The optional `runtime` and `planner` mappings accept partial overrides. Use
+`setup --runtime JSON` and `setup --planner JSON` to update them. Generate a
+separate profile with `setup --explicit-defaults --output PATH` for commented
+defaults in YAML or expanded values in JSON. See [reloading profiles](operations.md#reloading-profiles).
+
+```yaml
+runtime:
+  request_timeout: 30m
+  request_bytes: 32 MiB
+  status_minutes: 120
+  refresh_interval: 5s
+planner:
+  soft_rounds: 12
+  max_components: 3
+```
+
+| Runtime settings | Defaults and use |
+| --- | --- |
+| `request_timeout`, `probe_timeout`, `retry_after` | 15m inference and CLI deadline, 3s CLI probe/status deadline, 1s busy response hint (rounded up to HTTP seconds). Nested deadlines cannot extend their parent. |
+| `busy_status` | HTTP `503` for unavailable gateway capacity. Set to `429` only for clients that require it. |
+| `header_timeout`, `read_timeout`, `idle_timeout`, `header_bytes` | 5s, 1m, 2m, 1 MiB for local HTTP servers. |
+| `request_bytes`, `reply_bytes`, `event_bytes` | 16 MiB each for incoming inference, buffered planner/worker generations and CLI input events/status. |
+| `metric_bytes`, `count_bytes`, `error_bytes` | 1 MiB inspection window, 4096-byte token count response, 16 KiB diagnostic input. |
+| `identifier_bytes`, `parameter_bytes` | 64 and 128 bytes for filtered diagnostic fields. Free-form provider messages are never logged. |
+| `retry_context` | `true`: try another eligible worker when a context check leaves no output space. Set `false` to return 413 on the first such rejection. |
+| `chat_reserve`, `item_reserve` | 1024 tokens plus 8 per converted input item/tool for Chat preflight. Explicit zero is honored. Native Responses has no conversion reserve. |
+| `estimate_image_tokens`, `estimate_margin_percent` | For local counting only: 4096 tokens per image, then 10% extra on the estimated input. Image allowance must be positive; the margin accepts 0 through 100. |
+| `history_users`, `history_prefixes`, `loop_retries` | 128 recent identities, 512 classification prefixes per identity, 512 retry markers. |
+| `status_minutes`, `latency_samples` | 60 one-minute bins and 256 successful requests for p95. |
+| `fastest_samples`, `fastest_refresh` | `8` successful generations per member for warm-up and the rolling mean; refresh after `5m` without a result. Independent of the status window. |
+| `console_bytes`, `console_key_bytes` | 16 MiB for chat/profile input, 4096 bytes for key changes. |
+| `profile_interval` | 1s between file checks by `serve`. |
+| `refresh_interval`, `refresh_timeout`, `scroll_margin` | 3s between dashboard polls, 5s for subsequent fetches, 75 pixels for chat auto-scroll. |
+| `help_width`, `profile_indent` | 80 columns when terminal sizing is unavailable, 2 spaces when setup writes JSON/YAML. |
+| `ollama_port`, `ollama_binary` | Loopback port 11434; optional absolute executable path instead of portable installation/PATH detection. Set the managed model URLs to the matching port. |
+| `ollama_startup`, `ollama_interval`, `ollama_timeout` | 30s startup window, 200ms polling interval, 1s probe timeout. |
+
+On Windows, `api_keys.retry_window` (2s), `first_delay` (10ms) and `max_delay`
+(160ms) control retries for sharing failures during atomic replacement. These
+are profile options, not changes to the vault. Version 1 remains read-only.
+
+## Migrating older profiles
+
+`serve` and `cli` read the old `endpoints` and
+`escalation` format without rewriting the file. Run `setup` with the desired
+`--config` path to save the new format. Workload tags become memberships;
+`exceptional: true` moves that worker into `exceptional`, not ordinary
+`complex`. Existing timers, schedules, enablement and priorities are retained.
+Do not mix the two formats in one file. Review pending changes in `serve` after editing.
+
+## Custom workload example
+
+This complete local example adds a `coding` label. Its `fast-code` pool is
+preferred for coding; `standard` can take the same label if `fast-code` is full.
+The second local server is illustrative, not installed by setup.
+
+```json
+{
+  "listen": "127.0.0.1:8080",
+  "allow_remote": false,
+  "classification": {
+    "retry_pool": "standard",
+    "labels": {
+      "coding": {
+        "description": "Implement a feature or write tests in an existing project",
+        "examples": ["Add pagination to the results table."]
+      }
+    }
+  },
+  "models": [
+    {
+      "name": "classifier",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "model": "qwen2.5:0.5b",
+      "capacity": 1,
+      "apis": ["chat/completions"]
+    },
+    {
+      "name": "local",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "model": "qwen2.5:3b",
+      "priority": 10,
+      "capacity": 1,
+      "apis": ["chat/completions", "responses"]
+    },
+    {
+      "name": "local-large",
+      "base_url": "http://127.0.0.1:8001/v1",
+      "model": "your-local-model",
+      "capacity": 2,
+      "reasoning_efforts": ["low", "high"],
+      "apis": ["chat/completions", "responses"]
+    }
+  ],
+  "pools": [
+    {"name": "classification", "members": [{"model": "classifier"}]},
+    {"name": "simple", "members": [{"model": "local"}]},
+    {
+      "name": "standard",
+      "classifications": ["standard", "coding"],
+      "priority": 20,
+      "defaults": {"priority": 30},
+      "members": [{"model": "local"}, {"model": "local-large"}]
+    },
+    {
+      "name": "fast-code",
+      "classifications": ["coding"],
+      "priority": 5,
+      "capacity": 1,
+      "members": [{"model": "local-large", "reasoning_effort": "low"}]
+    },
+    {
+      "name": "complex",
+      "members": [{"model": "local", "priority": 50}, {"model": "local-large", "reasoning_effort": "high"}]
+    },
+    {
+      "name": "exceptional",
+      "classifications": ["complex"],
+      "defaults": {"cooldown": "15m"}
+    }
+  ]
+}
+```
+
+## Sizes and times
+
+Plain integer sizes still work. For strings, the space before a unit is
+optional. Quote strings in JSON. `setup` saves sizes as integers and durations
+in Go notation, so equivalent settings have the same gateway fingerprint.
+
+| Setting | Accepted examples |
+|---|---|
+| `planner_cache.quota_bytes`, `max_response_bytes` | `64k` = `64KB` = `64KiB` = 65536, `256M` = `256MB` = `256 MiB` |
+| `context_tokens`, `max_input_tokens`, `max_output_tokens`, `max_tokens`, `npu --tokens` | `272k` = 272000, `16Ki` = 16384 |
+| `sample_runes`, `min_runes` | `2k` = 2000, `1Ki` = 1024 |
+| `idle_ttl`, `timeout`, `retry_window`, `cooldown`, `keys create --duration` | `250ms`, `30 SEC`, `15 minutes`, `1h30m`, `1 hr 30 min`, `2d`, `1 week` |
+
+Size prefixes are case-insensitive. **Byte fields always use powers of 1024.**
+For example, `1M`, `1MB`, `1mb` and `1MiB` all mean 1,048,576 bytes.
+For exactly 1,000,000 bytes, write `1000000`.
+
+For token and rune counts, `k`, `M`, `G`, `T`, `P`, `E` scale by 1000 and
+`Ki`, `Mi`, `Gi`, `Ti`, `Pi`, `Ei` scale by 1024.
+Fractional sizes must resolve to a whole byte, token or rune.
+
+Durations accept [Go notation](https://pkg.go.dev/time#ParseDuration) and
+case-insensitive names from nanoseconds through weeks. `m` means minutes,
+`ms` milliseconds. Days and weeks must be whole numbers and represent fixed
+24-hour and 168-hour intervals. Existing per-field limits still apply. Schedule
+windows remain clock times. Only key lifetimes accept `forever`.
+
+## Pools and overrides
+
+| Goal | Setting |
+| --- | --- |
+| Prefer local models before LAN or paid workers | Put each tier in a separate pool. Lower pool `priority` wins. |
+| Prefer a worker within a pool | `strategy: priority` (default). [Key affinity](routing.md#classifier-input) can take precedence over member priority. |
+| Distribute fresh requests evenly | `strategy: round-robin` rotates through eligible members. |
+| Prefer lower observed latency | `strategy: fastest` learns separately in each ordinary pool. |
+| Limit simultaneous work | Set `capacity` on the registration, pool or member. |
+| Limit work over time | Set [cooldown and request count](#cooldowns-and-schedules). |
+
+### Selection order
+
+1. The local classifier samples [conversation history or new additions](routing.md#classifier-input).
+   Its label is an estimate, not a security decision. Invalid decisions return
+   502 without answer generation. Reasoning effort alone cannot promote a task.
+2. Matching ordinary pools are tried by ascending pool `priority` (default 0),
+   then declaration order. The first pool with a compatible available member
+   wins. The gateway does not replay an upstream failure in another pool.
+3. Within a pool, `strategy: priority` applies [key affinity](routing.md#classifier-input)
+    first, then lower member priorities, locality, lower shared utilization and
+    rotation. `round-robin` and `fastest` take precedence over cached prefixes.
+    API, vision, reasoning, schedules and available capacity are checked first.
+    Pinned tool continuations do not advance the fresh-assignment cursor.
+
+### Fastest responder
+
+Set `strategy: fastest` on an ordinary pool such as
+`standard` or `complex`. Fresh assignments rotate in member order, just like
+`round-robin`, until every eligible, available, healthy member has a full
+window of `runtime.fastest_samples` successful generations. A member with
+stale timings or a newly eligible member without enough samples brings back
+rotation. The gateway sends each request once, with no races or probes.
+After warm-up, the lowest mean elapsed time wins; equal times use the usual
+priority, locality and utilization tie-breaks. A slower member can still take
+work when the winner is busy. Keep public providers in a separate, lower-ranked
+pool if they should only take overflow: a remote member of a `fastest` pool
+can receive both warm-up and regular assignments.
+
+Each member keeps its own rolling mean of the last `runtime.fastest_samples`
+successful generations (default `8`). Direct answers, delegated components
+and their continuations count. The measurement runs from upstream dispatch
+through the complete reply, including stream delivery, not time to first token
+or tokens per second. Classification, queueing and client tool execution do
+not count. Short replies can be faster than long ones. `standard` and `complex`
+learn independently even when they share a model. The status page's lifetime
+model mean combines calls across pools, including failures, so it can differ.
+
+Failed or incomplete generations don't contribute a duration. A failed member
+ranks behind healthy alternatives until it succeeds or its observation expires.
+Client cancellations are ignored. After `runtime.fastest_refresh` without a
+result (default `5m`), the next eligible assignment refreshes that member with
+a new window. Both runtime settings must be positive; omitted or zero values
+use the defaults. Compatible in-process reloads keep the history; a different
+upstream, changed sample window or process restart starts fresh.
+
+### Settings precedence
+
+From lowest to highest: `pool.defaults`, model templates
+(parent first), the registered model, then that pool's member. A cooldown
+and its request count form one limit. Other fields resolve separately. An explicit
+priority of 0 wins over an inherited value. In the example `local` uses 10
+instead of 30 in `standard`, but 50 in `complex`. The member's `model` field
+is always a reference, never a replacement upstream ID.
+
+- Overridable settings: `priority`, `reasoning_effort`, `context_tokens`,
+  `max_input_tokens`, `max_output_tokens`, `cooldown`, `cooldown_requests`, `schedule`, and
+  specialist `specialties`.
+  Lists and schedules replace their inherited values. Model token ceilings
+  cannot be raised by a member. URL, key environment variable, remote status,
+  APIs, vision, Chat tool compatibility and supported or fixed effort levels
+  belong to the model.
+- Model `capacity` is the shared ceiling across **all** memberships and APIs.
+  A pool's optional `capacity` caps its total reservations; a member's optional
+  `capacity` caps only that model in the pool. A slot stays occupied until the
+  stream ends. Other clients of the upstream server are not measured.
+- `disabled: true` on a pool, model or member excludes that association. With
+  `allow_remote: false`, no remote model is used. For overflow-only routing,
+  put remote workers in separate pools with higher numeric pool priorities.
+  Member priority alone cannot override key affinity in the same pool.
+  A remote worker can receive **the complete conversation
+  and tools**, not just the classifier sample.
+
+`setup --model JSON` and `setup --pool JSON` add or replace complete named
+objects, not partial patches. `--remove NAME` removes a model and all of its
+memberships. `--remove-pool NAME` removes a pool without deleting models
+(built-ins reset to empty membership). These flags are repeatable.
+`--classification JSON` replaces the classification policy. The legacy
+`--endpoint` and `--escalation` flags remain available.
+
+Use `setup --explicit-defaults` to keep model, pool and member defaults
+visible on subsequent saves of this profile. Templated registrations retain
+only their references and overrides so future template edits still apply.
+With the default classifier it
+also writes the prompt, label descriptions and examples. A `null` override
+inherits its setting. A zero pool capacity means no additional cap; zero
+member capacity or token limits and an empty effort string mean no override.
+`setup --explicit-defaults=false` resumes compact saves without deleting the
+classifier settings you have edited.
+
+## Model templates
+
+Define `model_templates` once in a YAML or JSON profile. Both models and
+templates can include one template or an ordered list. The following
+fragment registers the same provider model twice: an unrestricted planner
+and a weekday specialist with its own cooldown. These remote registrations
+still require `allow_remote: true`, explicit pool membership and the named
+environment variable. A planner pool also requires listener API keys.
+
+```yaml
+model_templates:
+  openai:
+    base_url: https://api.openai.com/v1
+    key_env: LLMGW_ASTRA_API_KEY
+    remote: true
+    capacity: 1
+    apis: [chat/completions, responses]
+    planning_api: responses
+    reasoning_efforts: [low, high, xhigh]
+    context_tokens: 272k
+    max_output_tokens: 16000
+  business-hours:
+    cooldown: 15m
+    schedule:
+      days: [mon, tue, wed, thu, fri]
+      hours: ["09:00-17:00"]
+  openai-business:
+    template: [openai, business-hours]
+    token_counter: o200k_base
+models:
+  - name: astra
+    template: openai
+    model: gpt-6.3-astra
+    reasoning_effort: xhigh
+  - name: astra-exceptional
+    template: openai-business
+    model: gpt-6.3-astra
+    reasoning_effort: xhigh
+```
+
+Use `astra` in `planner` and `astra-exceptional` in `exceptional`. Both
+registrations inherit both APIs. The exceptional pool limits direct routing
+to Chat; `planning_api` separately selects the upstream API for planned
+turns. Each registration owns its own
+capacity and timer even when the upstream model ID is identical. A template
+itself is never a worker and cannot be a pool member.
+
+- `template: openai` includes one template. `template: [openai, business-hours]`
+  merges fully resolved templates from left to right. Later entries override
+  earlier ones, then fields on the including template or model win.
+- Template names follow the same syntax as pool names. Declaration order does
+  not matter. Templates can share ancestors. Unknown references, empty lists,
+  unknown fields and direct or indirect cycles fail validation, even in unused
+  templates. Set `name` and `model` on registrations, not templates.
+- Omit a field to inherit it. An explicit value replaces the whole field,
+  including lists, schedules and `false` booleans. `null` clears a template
+  value before ordinary pool defaults apply. The resulting model must pass
+  the normal validation rules.
+- `setup --model-templates JSON` replaces the complete map. Use it alongside
+  `--model JSON` to create or replace registrations in the same update.
+  For example, with the templates above, `--model` accepts
+  `{"name":"luna","template":"openai-business","model":"gpt-6-luna","reasoning_efforts":["none","low"]}`.
+  Replacing the map with `{}` requires removing or replacing its references.
+
+## Cooldowns and schedules
+
+Pool `defaults`, models and individual members accept `cooldown`,
+`cooldown_requests` and `schedule`.
+Ordinary workers and classifiers have no time restrictions by default.
+
+For up to three upstream requests in **any rolling 15 minutes**, add these
+fields to a model or model template:
+
+```yaml
+cooldown: 15m
+cooldown_requests: 3
+```
+
+Requests can use the allowance back-to-back, subject to capacity. Sends at
+09:00, 09:04 and 09:10 free one request each at 09:15, 09:19 and 09:25.
+There is no reset on the quarter hour. Omitting `cooldown_requests` keeps
+the existing limit of **one** per period. The count must be a positive
+integer on the same model, pool defaults or member as the cooldown. The
+exceptional pool's built-in `15m` period also qualifies.
+
+| Where the limit is set | What spends the allowance | Shared across |
+| --- | --- | --- |
+| Pool `defaults` | New reservations | Members that inherit this pool limit |
+| Model or resolved model template | Each upstream send, including retries and continuations. The first send uses the reserved allowance. | Pools using this registration's limit |
+| Pool member | New reservations | Only this membership |
+
+These limits do not stack. A member cooldown replaces a model cooldown;
+a model cooldown replaces a pool default. **Omitting the count on a new
+cooldown means one**, even when the lower-precedence limit allowed more.
+Keep a model-level limit free of member overrides to enforce it on every send.
+
+### Schedule examples
+
+For example, this `defaults` value allows one reservation every 15 minutes
+during two weekday windows:
+
+```json
+{
+  "cooldown": "15m",
+  "schedule": {
+    "timezone": "America/New_York",
+    "days": ["mon", "tue", "wed", "thu", "fri"],
+    "hours": ["08:00-12:00", "13:00-18:00"]
+  }
+}
+```
+
+To give one specialist its own timer and a Friday night shift, add these
+fields to its model or member object:
+
+```json
+{
+  "cooldown": "1h30m",
+  "schedule": {
+    "timezone": "America/New_York",
+    "days": ["fri"],
+    "hours": ["22:00-02:00"]
+  }
+}
+```
+
+- `cooldown` defaults to `15m` in the exceptional pool and is optional elsewhere.
+  Use a positive [duration](#sizes-and-times) such as `30s`, `1.5m`,
+  `1h30m` or `2 days`.
+- Pool and member limits count new reservations. A **model-level** limit
+  reserves one request before token counting and starts its period at the
+  first upstream send, without counting that send twice. Retries and pinned
+  tool continuations each need another allowance. Each send rechecks the
+  schedule. A continuation cannot switch models to bypass the limit.
+- Once a slot is reserved, a failed preflight or failed send does not refund
+  the allowance. Compatible profile reloads retain the rolling history. Restarting
+  clears cooldowns and task fingerprints.
+- When a model cooldown applies and `context_tokens` is set, configure a local
+  `token_counter` such as `o200k_base` or `cl100k_base`. Provider counting
+  would consume the request allowance before generation, so the gateway
+  rejects that combination. Without `context_tokens` there is no count call.
+- **An overriding schedule replaces the entire inherited schedule**, including its
+  time zone. This does not change which timer applies. No effective schedule
+  means 24/7. Times default to the gateway machine's local time; set `timezone`
+  to `UTC` or an IANA name for a specific zone and its daylight saving rules.
+- Specify `days`, `hours`, or both. Omitted days mean every day; omitted
+  hours mean all day. Use full English weekday names or three-letter forms,
+  case-insensitive. Each `HH:MM-HH:MM` window includes its start and excludes
+  its end. `24:00` is valid only as an end. Overnight windows belong to the
+  starting day: Friday `22:00-02:00` ends Saturday at 02:00.
+- New reservations skip closed or cooling workers before ranking candidates.
+  Existing streams continue. If all matching ordinary workers are closed or
+  cooling, this alone does not trigger paid overflow. A separate promotion
+  can still select an open specialist. A temporarily unavailable pool returns
+  `gateway_busy`. Approve the reload after editing schedules; time boundaries need no reload.
+
+## Pool reasoning levels
+
+Use `reasoning_effort_map` on an answering pool to translate the client's
+level before matching workers. For example, these pools send `low` only to
+complex tasks when the client requests `low`:
+
+```yaml
+pools:
+  - name: simple
+    reasoning_effort_map: {none: none, low: none, medium: none, high: low, xhigh: medium}
+    members: [{model: local}]
+  - name: standard
+    reasoning_effort_map: {none: none, low: none, medium: low, high: medium, xhigh: high}
+    members: [{model: local}]
+  - name: complex
+    reasoning_effort_map: {none: none, low: low, medium: medium, high: high, xhigh: xhigh}
+    members: [{model: local}]
+```
+
+Each pool looks up the original Chat `reasoning_effort` or Responses
+`reasoning.effort` once. Unmapped inputs pass through. Use `default` as an
+input key for omitted or null effort; otherwise existing worker defaults apply.
+The accepted levels are `none`, `off`, `minimal`, `low`, `medium`, `high`,
+`xhigh`, and `max`. Use the exact output names the provider accepts and
+advertise them in the model's `reasoning_efforts`. For example, a provider
+that accepts `none` but not `off` can use `"off": none`. A worker that cannot
+honor the mapped level is skipped, not silently downgraded.
+
+Route logs show the effective level. Routing rules still see the client's
+original effort. An exceptional pool can set its own map. Classification,
+including retries on an answering pool, uses its own controls.
+
+## Optional worker controls
+
+### Capabilities and tool compatibility
+
+- `disabled: true` excludes a worker even when `allow_remote` is true.
+- `vision: true` allows Chat `image_url` and Responses `input_image` parts.
+  Image history counts even when the latest user message is text only.
+  The classifier receives text only, not the image data.
+- `reasoning_efforts: ["low", "high", "xhigh"]` lists selectable levels. The
+  gateway forwards the effective level after pool mapping. An optional `reasoning_effort`
+  supplies a default when the client omits it. Without the list, that setting
+  pins the worker to a single level and sends it upstream.
+- `disable_chat_tools: true` on a model or template skips that worker before
+  reservation for Chat requests with tools, legacy functions or tool-call
+  history. Plain Chat and Responses stay eligible. `planning_api: responses`
+  lets planners and components use tools on that worker, but does not convert
+  direct Chat requests. The default is `false`. Do not combine this restriction
+  with `chat_tool_reasoning_effort`.
+- `chat_tool_reasoning_effort: none` on a model or template handles providers
+  that reject reasoning with Chat Completions function tools. After normal
+  pool selection, this overrides the outgoing effort only for Chat requests
+  offering a function tool or a nonempty legacy `functions` list. It does not
+  change the tools, retry the request, or affect tool-free Chat or Responses
+  (including `planning_api: responses`). If `reasoning_efforts` is set, include
+  the override in that list. Omit the setting to keep normal effort mapping.
+- `fixed_reasoning_effort: "high"` declares an intrinsic level for a worker
+  that **does not accept** an effort parameter. It matches `high` or an
+  unspecified effort, and llmgw removes the effort before forwarding. Do not
+  combine it with the other reasoning settings. A worker with no reasoning
+  settings only accepts requests without an explicit effort. Existing profiles
+  must declare these capabilities before using the corresponding controls.
+
+### Token budgets
+
+Start with the context size actually loaded by the upstream, not the model's
+advertised maximum. For a 131,072-token worker, this fragment reserves room
+for 16,000 output tokens at the input ceiling:
+
+```yaml
+context_tokens: 131072
+max_input_tokens: 115072
+max_output_tokens: 16000
+token_counter: cl100k_base
+```
+
+The effective output limit is the smallest of the client's limit, the
+model's output ceiling and the remaining context. An input limit is a
+separate check. Leave room for [client-side estimation differences](clients.md#vs-code).
+
+- `max_output_tokens` sets a default and ceiling for each completion, including
+  reasoning. Smaller client limits win. Chat uses `max_completion_tokens` and
+  also accepts a legacy `max_tokens` limit instead.
+- `max_input_tokens` optionally limits input independently of the total context.
+  It requires `context_tokens` and cannot exceed it. The input count including
+  any Chat formatting reserve may equal the cap. Larger requests follow the
+  same `retry_context` rules as a full context. For example, `context_tokens: 1.05M`,
+  `max_input_tokens: 272k` and `max_output_tokens: 128k` allow the full 128,000
+  output tokens at the input ceiling. Omit the input cap for no separate limit.
+  Local counters enforce the estimate including its safety margin, not the
+  provider's billed count. They cannot guarantee a particular pricing tier.
+- `context_tokens` requires a positive output cap below the context budget.
+  After reserving a worker, llmgw limits output to the remaining space.
+  If there is no room, the gateway releases that slot and tries another
+  eligible worker for the same workload, using its own counter, reserves,
+  effort mapping and limits. Logs identify the switch with `context_retry`.
+  A rejected registration is skipped for the rest of that turn. No input is
+  truncated, no reclassification occurs, and no watchdog attempt is spent.
+  Without `context_tokens` a worker remains eligible, but its context cannot
+  be verified in advance. Its output cap still applies.
+
+  Ordinary work follows the configured pool order and selection strategies.
+  A context rejection alone never promotes work to the exceptional pool.
+  Planner and exceptional turns stay in their respective pools. A resumed
+  component can move if its updated history no longer fits; provider-specific
+  replay stays with the original model. Watchdog retries stay restricted to
+  monitored members of the same pool.
+
+  If no eligible alternative remains, including when the remaining models
+  are off schedule or cooling down, the last context check returns HTTP 413
+  with `context_length_exceeded`. Compact the conversation or send less input.
+  Occupied alternatives use the normal queue and can return `gateway_busy`.
+  This only retries a failed context preflight, not an oversized HTTP request,
+  a failed token counter, or an error after generation has started.
+
+### Choosing a token counter
+
+- `token_counter: provider` (default) requires `POST /v1/responses/input_tokens`,
+  even for a Chat-only model. It sends the full input to that worker for
+  counting. A failed or invalid count returns 502 without generation. An
+  HTTP 200 error envelope is **not** a count. The gateway never silently
+  switches a provider-counted model to an estimate.
+  Responses counts inline input, instructions, tools and formatting directly.
+  Chat maps text, images, function definitions, calls and results to equivalent
+  Responses input with extra headroom. This is **not an exact Chat billing
+  count**. See the [budget details](../examples/qwen4/README.md#astra-budget).
+  Unsupported request fields on budgeted workers return 400.
+- For a server without the counting endpoint, set `token_counter: cl100k_base`
+  or `token_counter: o200k_base` on that model registration. Both use embedded
+  vocabularies and skip the counter request. Use one of these local counters
+  when a model-level cooldown and `context_tokens` are both configured.
+
+  This is an **estimate**, not the provider's native tokenizer or chat template.
+  It counts the serialized input including tool definitions, calls and results,
+  substitutes an allowance per image instead of counting base64 text, rounds
+  the safety margin up, then adds the usual Chat reserves. Inline files, audio
+  and stored item references aren't supported. A near-limit prompt can still
+  be rejected early or exceed the provider's actual context. Tune the two
+  `runtime.estimate_*` settings above if needed. These settings never change
+  provider-counted models or increase a client or model output limit.

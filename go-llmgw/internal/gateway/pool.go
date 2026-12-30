@@ -1,0 +1,941 @@
+package gateway
+
+import (
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/heucuva/go-llmgw/internal/schedule"
+	"github.com/heucuva/go-llmgw/internal/units"
+)
+
+type Workload string
+
+const (
+	Classification Workload = "classification"
+	Simple         Workload = "simple"
+	Standard       Workload = "standard"
+	Complex        Workload = "complex"
+)
+
+var (
+	ErrBusy        = errors.New("all eligible endpoints are temporarily unavailable")
+	errInactive    = errors.New("no matching endpoint is currently open for reservations")
+	ErrUnsupported = errors.New("no enabled endpoint supports the requested workload, API, vision and reasoning requirements")
+)
+
+const (
+	capacityCode  = "gateway_busy"
+	queueFull     = "queue_full"
+	queueDisabled = "queue_disabled"
+	queueTimeout  = "queue_timeout"
+	poolInactive  = "pool_inactive"
+)
+
+type capacityError struct {
+	pool    string
+	reason  string
+	timeout time.Duration
+}
+
+func (busy *capacityError) Unwrap() error {
+	return ErrBusy
+}
+
+func (busy *capacityError) Error() string {
+	switch busy.reason {
+	case queueTimeout:
+		return fmt.Sprintf("No capacity became available in gateway pool %q within %s.", busy.pool, busy.timeout)
+	case queueDisabled:
+		return fmt.Sprintf("Gateway pool %q is busy and queuing is disabled for this request.", busy.pool)
+	case poolInactive:
+		return fmt.Sprintf("No eligible endpoint in gateway pool %q is open under its schedule or cooldown.", busy.pool)
+	default:
+		return fmt.Sprintf("The waiting queue for gateway pool %q is full.", busy.pool)
+	}
+}
+
+type Endpoint struct {
+	Target
+	Pool                    string           `json:"-"`
+	Name                    string           `json:"name"`
+	Remote                  bool             `json:"remote"`
+	Disabled                bool             `json:"disabled,omitempty"`
+	Priority                int              `json:"priority"`
+	Capacity                int              `json:"capacity"`
+	Workloads               []Workload       `json:"workloads"`
+	APIs                    []string         `json:"apis"`
+	Vision                  bool             `json:"vision,omitempty"`
+	ReasoningEffort         string           `json:"reasoning_effort,omitempty"`
+	ReasoningEfforts        []string         `json:"reasoning_efforts,omitempty"`
+	FixedReasoningEffort    string           `json:"fixed_reasoning_effort,omitempty"`
+	ChatToolReasoningEffort string           `json:"chat_tool_reasoning_effort,omitempty"`
+	DisableChatTools        bool             `json:"disable_chat_tools,omitempty"`
+	ContextTokens           units.Count      `json:"context_tokens,omitempty"`
+	MaxInputTokens          units.Count      `json:"max_input_tokens,omitempty"`
+	MaxOutputTokens         units.Count      `json:"max_output_tokens,omitempty"`
+	TokenCounter            string           `json:"token_counter,omitempty"`
+	Exceptional             bool             `json:"exceptional,omitempty"`
+	Specialties             []string         `json:"specialties,omitempty"`
+	Cooldown                units.Duration   `json:"cooldown,omitempty"`
+	CooldownRequests        *int             `json:"cooldown_requests,omitempty"`
+	Schedule                *schedule.Weekly `json:"schedule,omitempty"`
+	effortMap               map[string]string
+	planningAPI             string
+	watchReasoning          bool
+	runtime                 *Runtime
+	latency                 *responseTimes
+	modelCooldown           *cooldown
+	reservedAt              *time.Time
+}
+
+type contextRetry struct {
+	rejected map[string]bool
+}
+
+type requirements struct {
+	direct        bool
+	role          string
+	identity      string
+	match         historyKey
+	contextRetry  *contextRetry
+	localOnly     bool
+	retry         bool
+	planRetry     bool
+	vision        bool
+	chatTools     bool
+	planning      bool
+	effort        string
+	escalation    string
+	promotedLabel Workload
+	specialty     string
+	taskID        [sha256.Size]byte
+	loopKey       [sha256.Size]byte
+	loopRetry     bool
+}
+
+func (worker Endpoint) IsClassifier() bool {
+	return slices.Contains(worker.Workloads, Classification)
+}
+
+func (worker Endpoint) mappedEffort(requested string) string {
+	return cmp.Or(worker.effortMap[cmp.Or(requested, "default")], requested)
+}
+
+func (worker Endpoint) supports(needs requirements) bool {
+	if needs.localOnly && worker.Remote {
+		return false
+	}
+
+	if needs.vision && !worker.Vision {
+		return false
+	}
+
+	if worker.DisableChatTools && needs.chatTools && !(needs.planning && worker.planningAPI == ResponsesAPI) {
+		return false
+	}
+
+	effort := worker.mappedEffort(needs.effort)
+	if needs.retry || effort == "" {
+		return true
+	}
+
+	if worker.FixedReasoningEffort != "" {
+		return worker.FixedReasoningEffort == effort
+	}
+
+	if len(worker.ReasoningEfforts) == 0 {
+		return worker.ReasoningEffort == effort
+	}
+
+	return slices.Contains(worker.ReasoningEfforts, effort)
+}
+
+type cooldown struct {
+	workers  *pool
+	interval time.Duration
+	limit    int
+	history  []*time.Time
+}
+
+func (timer *cooldown) remaining(now time.Time) int {
+	if timer == nil {
+		return math.MaxInt
+	}
+
+	cutoff := now.Add(-timer.interval)
+	first := sort.Search(len(timer.history), func(index int) bool {
+		return timer.history[index].After(cutoff)
+	})
+	return timer.limit - (len(timer.history) - first)
+}
+
+func (timer *cooldown) record(now time.Time) *time.Time {
+	if len(timer.history) == timer.limit {
+		timer.history = timer.history[1:]
+	}
+
+	timer.history = append(timer.history, &now)
+	return &now
+}
+
+func (worker Endpoint) beginRequest() error {
+	timer := worker.modelCooldown
+	if timer == nil {
+		return nil
+	}
+
+	timer.workers.mu.Lock()
+	defer timer.workers.mu.Unlock()
+	now := timer.workers.now()
+	if !worker.Schedule.Open(now) {
+		return timer.workers.stats.unavailable(worker.Pool, poolInactive, 0)
+	}
+
+	if worker.reservedAt != nil {
+		if index := slices.Index(timer.history, worker.reservedAt); index >= 0 {
+			timer.history = slices.Delete(timer.history, index, index+1)
+		}
+	}
+
+	if timer.remaining(now) == 0 {
+		return timer.workers.stats.unavailable(worker.Pool, poolInactive, 0)
+	}
+
+	timer.record(now)
+	return nil
+}
+
+type responseTimes struct {
+	samples []time.Duration
+	total   float64
+	next    int
+	failed  bool
+	updated time.Time
+}
+
+func (worker Endpoint) staleLatency(now time.Time) bool {
+	return now.Sub(worker.latency.updated) >= time.Duration(worker.runtime.FastestRefresh)
+}
+
+func (workers *pool) recordResponse(worker Endpoint, elapsed time.Duration, success bool) {
+	times := worker.latency
+	if times == nil {
+		return
+	}
+
+	workers.mu.Lock()
+	defer workers.mu.Unlock()
+	now := workers.now()
+	if worker.staleLatency(now) {
+		*times = responseTimes{samples: times.samples[:0]}
+	}
+
+	times.updated = now
+	times.failed = !success
+	if !success {
+		return
+	}
+
+	if len(times.samples) < workers.runtime.FastestSamples {
+		times.samples = append(times.samples, elapsed)
+	} else {
+		times.total -= float64(times.samples[times.next])
+		times.samples[times.next] = elapsed
+		times.next = (times.next + 1) % len(times.samples)
+	}
+
+	times.total += float64(elapsed)
+}
+
+func (times *responseTimes) score() float64 {
+	if times.failed {
+		return math.Inf(1)
+	}
+
+	return times.total / float64(len(times.samples))
+}
+
+type slot struct {
+	worker   Endpoint
+	model    *modelState
+	active   int
+	cooldown *cooldown
+	schedule *schedule.Weekly
+}
+
+type modelState struct {
+	active   int
+	capacity int
+	groups   []*workerGroup
+	cooldown *cooldown
+	prefill  prefill
+}
+
+type prefill struct {
+	identity string
+	prefix   historyKey
+	recent   uint64
+}
+
+func (workers *pool) notePrefill(model, identity string, prefix historyKey) {
+	workers.mu.Lock()
+	defer workers.mu.Unlock()
+	workers.tick++
+	workers.models[model].prefill = prefill{identity: identity, prefix: prefix, recent: workers.tick}
+}
+
+func (cached prefill) rank(needs requirements) int {
+	switch {
+	case cached.identity == needs.identity && cached.prefix == needs.match:
+		return 3
+	case cached.identity == needs.identity:
+		return 2
+	case cached.identity == "":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (cached prefill) compare(other prefill, needs requirements) int {
+	if order := cmp.Compare(cached.rank(needs), other.rank(needs)); order != 0 {
+		return order
+	}
+
+	if cached.identity == needs.identity {
+		return cmp.Compare(cached.recent, other.recent)
+	}
+
+	return cmp.Compare(other.recent, cached.recent)
+}
+
+type workerGroup struct {
+	PoolConfig
+	slots    []slot
+	disabled []Member
+	waiters  []chan struct{}
+	next     int
+	active   int
+}
+
+type pool struct {
+	mu          sync.Mutex
+	stats       *statistics
+	runtime     Runtime
+	watchdog    ReasoningWatchdog
+	models      map[string]*modelState
+	tick        uint64
+	classifiers *workerGroup
+	planner     *workerGroup
+	ordinary    []*workerGroup
+	inactive    []*workerGroup
+	retry       *workerGroup
+	exceptional *workerGroup
+	rules       decisionRules
+	policy      ruleEngine
+	now         func() time.Time
+	escalated   map[[sha256.Size]byte]bool
+	loopRetries map[[sha256.Size]byte]time.Time
+}
+
+func (workers *pool) newCooldown(settings Settings) *cooldown {
+	if settings.Cooldown == 0 {
+		return nil
+	}
+
+	return &cooldown{workers: workers, interval: time.Duration(settings.Cooldown), limit: settings.cooldownLimit()}
+}
+
+func newPool(config Config) *pool {
+	config = config.WithPools()
+	rules, _ := config.Classification.rules()
+	policy, _ := config.Rules.withDefaults().compile()
+	workers := &pool{now: time.Now, rules: rules, policy: policy, runtime: config.Runtime.WithDefaults(), stats: &statistics{}}
+	workers.stats.configure(workers.runtime)
+	workers.watchdog = config.Watchdog.withDefaults()
+	states := make(map[string]*modelState)
+	workers.models = states
+	for _, model := range config.Models {
+		states[model.Name] = &modelState{capacity: model.Capacity, cooldown: workers.newCooldown(model.Settings)}
+	}
+
+	for _, definition := range config.Pools {
+		group := &workerGroup{PoolConfig: definition}
+		shared := workers.newCooldown(definition.Defaults)
+		for _, member := range definition.Members {
+			model := config.Model(member.Model)
+			worker := definition.endpoint(*model, member)
+			worker.runtime = &workers.runtime
+			worker.watchReasoning = definition.Name != plannerPool && definition.Name != classifierPool && definition.Name != exceptionalPool &&
+				slices.Contains(workers.watchdog.Models, worker.Name)
+			if worker.Disabled {
+				group.disabled = append(group.disabled, member)
+				continue
+			}
+
+			if worker.Remote && !config.AllowRemote {
+				continue
+			}
+
+			if group.Strategy == fastestStrategy {
+				worker.latency = &responseTimes{}
+			}
+
+			state := states[worker.Name]
+			state.groups = append(state.groups, group)
+			timer := shared
+			if member.Cooldown != 0 {
+				timer = workers.newCooldown(member.Settings)
+			} else if state.cooldown != nil {
+				timer = state.cooldown
+				worker.modelCooldown = timer
+			}
+
+			group.slots = append(group.slots, slot{worker: worker, model: state, cooldown: timer, schedule: worker.Schedule})
+		}
+
+		if len(group.slots) == 0 && len(group.disabled) > 0 && (definition.Name == plannerPool || definition.Name == exceptionalPool) {
+			workers.inactive = append(workers.inactive, group)
+		}
+
+		switch definition.Name {
+		case classifierPool:
+			workers.classifiers = group
+
+		case plannerPool:
+			if len(group.slots) > 0 {
+				workers.planner = group
+			}
+
+		case exceptionalPool:
+			if len(group.slots) > 0 {
+				workers.exceptional = group
+				workers.escalated = make(map[[sha256.Size]byte]bool)
+			}
+
+		default:
+			workers.ordinary = append(workers.ordinary, group)
+			if definition.Name == config.Classification.RetryPool {
+				workers.retry = group
+			}
+		}
+	}
+
+	slices.SortStableFunc(workers.ordinary, func(left, right *workerGroup) int {
+		return cmp.Compare(left.Priority, right.Priority)
+	})
+	return workers
+}
+
+func (workers *pool) acquirePlanner(ctx context.Context, api string, needs requirements) (Endpoint, func(), error) {
+	facts := requestFacts{API: api, Vision: needs.vision, Effort: needs.effort}
+	return workers.acquireQueued(ctx, workers.planner, facts, needs)
+}
+
+type reservationMode struct {
+	pinned bool
+	retry  bool
+}
+
+func (needs requirements) reservationMode() reservationMode {
+	return reservationMode{retry: needs.retry || needs.planRetry}
+}
+
+func (workers *pool) resumeComponent(ctx context.Context, groupName, model string, facts requestFacts, needs requirements) (Endpoint, func(), error) {
+	group := workers.exceptional
+	if groupName != exceptionalPool {
+		index := slices.IndexFunc(workers.ordinary, func(candidate *workerGroup) bool { return candidate.Name == groupName })
+		if index < 0 {
+			return Endpoint{}, nil, ErrUnsupported
+		}
+
+		group = workers.ordinary[index]
+	}
+
+	if group == nil {
+		return Endpoint{}, nil, ErrUnsupported
+	}
+
+	for index := range group.slots {
+		entry := &group.slots[index]
+		if entry.worker.Name != model || !entry.worker.supports(needs) {
+			continue
+		}
+
+		mode := reservationMode{pinned: true, retry: needs.planRetry}
+		return workers.waitForSlot(ctx, facts, mode, func(now time.Time) (*workerGroup, int, error) {
+			timer := entry.worker.modelCooldown
+			if !entry.schedule.Open(now) || timer.remaining(now) == 0 {
+				return group, -1, errInactive
+			}
+
+			if !entry.available(group) {
+				return group, -1, ErrBusy
+			}
+
+			return group, index, nil
+		})
+	}
+
+	return Endpoint{}, nil, ErrUnsupported
+}
+
+func (workers *pool) canEscalate(needs requirements) bool {
+	workers.mu.Lock()
+	defer workers.mu.Unlock()
+	_, err := workers.specialist(needs, workers.now())
+	return err == nil
+}
+
+func (workers *pool) specialist(needs requirements, now time.Time) (int, error) {
+	if workers.exceptional == nil {
+		return -1, ErrUnsupported
+	}
+
+	index, err := workers.exceptional.choose(ChatAPI, needs, now)
+	if err == nil && workers.escalated[needs.taskID] {
+		return -1, ErrBusy
+	}
+
+	return index, err
+}
+
+func (workers *pool) allowsOverflow(work Workload) bool {
+	return workers.exceptional != nil && slices.Contains(workers.exceptional.Classifications, work)
+}
+
+func (workers *pool) choose(work Workload, api string, needs requirements, now time.Time) (*workerGroup, int, error) {
+	if work == Classification || needs.retry {
+		group := workers.classifiers
+		if needs.retry {
+			group = workers.retry
+			needs.localOnly = true
+		}
+
+		index, err := group.choose(ChatAPI, needs, now)
+		return group, index, err
+	}
+
+	var unavailable *workerGroup
+	result := ErrUnsupported
+	for _, group := range workers.ordinary {
+		if !slices.Contains(group.Classifications, work) {
+			continue
+		}
+
+		index, err := group.choose(api, needs, now)
+		if err == nil {
+			return group, index, nil
+		}
+
+		if err != ErrUnsupported && (result == ErrUnsupported || err == ErrBusy && result != ErrBusy) {
+			unavailable = group
+			result = err
+		}
+	}
+
+	return unavailable, -1, result
+}
+
+func (workers *pool) acquireClassifier(ctx context.Context, facts requestFacts) (Endpoint, func(), error) {
+	return workers.acquireQueued(ctx, workers.classifiers, facts, requirements{})
+}
+
+func (workers *pool) acquireQueued(ctx context.Context, group *workerGroup, facts requestFacts, needs requirements) (Endpoint, func(), error) {
+	return workers.waitForSlot(ctx, facts, needs.reservationMode(), func(now time.Time) (*workerGroup, int, error) {
+		index, err := group.choose(ChatAPI, needs, now)
+		return group, index, err
+	})
+}
+
+func (workers *pool) acquireWorker(ctx context.Context, work Workload, api string, facts requestFacts, needs requirements) (Endpoint, func(), error) {
+	return workers.waitForSlot(ctx, facts, needs.reservationMode(), func(now time.Time) (*workerGroup, int, error) {
+		return workers.pick(work, api, needs, now)
+	})
+}
+
+func (workers *pool) responseLimits(selected reservation, worker Endpoint) (LoopLimits, error) {
+	return workers.policy.responseLoop.Decide(responseFacts{selected.facts, string(selected.work), worker.Name, worker.Model})
+}
+
+type watchRetry struct {
+	group    *workerGroup
+	stalled  string
+	eligible map[string]bool
+}
+
+func (workers *pool) reselect(ctx context.Context, previous reservation, needs requirements) (reservation, error) {
+	needs.effort = previous.facts.Effort
+	facts := previous.facts
+	if previous.queueAPI != "" {
+		facts.API = previous.queueAPI
+	}
+
+	worker, release, err := workers.waitForSlot(ctx, facts, reservationMode{retry: true}, func(now time.Time) (*workerGroup, int, error) {
+		if retry := previous.watchRetry; retry != nil {
+			index, err := retry.group.selectWorker(previous.facts.API, needs, now, retry.stalled, retry.eligible)
+			return retry.group, index, err
+		}
+
+		switch previous.worker.Pool {
+		case plannerPool:
+			index, err := workers.planner.choose(ChatAPI, needs, now)
+			return workers.planner, index, err
+		case exceptionalPool:
+			index, err := workers.exceptional.choose(ChatAPI, needs, now)
+			return workers.exceptional, index, err
+		default:
+			return workers.choose(previous.work, previous.facts.API, needs, now)
+		}
+	})
+	if err != nil {
+		return reservation{}, err
+	}
+
+	previous.worker, previous.release = worker, release
+	return previous, nil
+}
+
+func (workers *pool) retryStalled(ctx context.Context, previous reservation, needs requirements, cause error) (reservation, error) {
+	for _, group := range workers.ordinary {
+		if group.Name != previous.worker.Pool {
+			continue
+		}
+
+		eligible := make(map[string]bool, len(group.slots))
+		for index := range group.slots {
+			entry := &group.slots[index]
+			if cause == errResponseLoop {
+				limits, err := workers.responseLimits(previous, entry.worker)
+				if err != nil {
+					return reservation{}, err
+				}
+
+				eligible[entry.worker.Name] = limits.MinRepeats > 0
+			} else {
+				eligible[entry.worker.Name] = entry.worker.watchReasoning
+			}
+		}
+
+		previous.watchRetry = &watchRetry{group: group, stalled: previous.worker.Name, eligible: eligible}
+		return workers.reselect(ctx, previous, needs)
+	}
+
+	return reservation{}, ErrUnsupported
+}
+
+func (workers *pool) updateQueue(policy ruleEngine) {
+	workers.mu.Lock()
+	defer workers.mu.Unlock()
+	workers.policy.queue = policy.queue
+}
+
+func (workers *pool) waitForSlot(ctx context.Context, facts requestFacts, mode reservationMode, pick func(time.Time) (*workerGroup, int, error)) (Endpoint, func(), error) {
+	workers.mu.Lock()
+	defer workers.mu.Unlock()
+	limits, err := workers.policy.queue.Decide(facts)
+	if err != nil {
+		return Endpoint{}, nil, err
+	}
+
+	var ready chan struct{}
+	var queued *workerGroup
+	var notified bool
+	var deadline time.Time
+	delay := time.Duration(limits.InitialBackoff)
+	maximum := time.Duration(limits.MaxBackoff)
+	factor := time.Duration(limits.BackoffFactor)
+	for {
+		if err := ctx.Err(); err != nil {
+			return Endpoint{}, nil, err
+		}
+
+		now := workers.now()
+		group, index, err := pick(now)
+		switch err {
+		case nil:
+			fifo := group == workers.classifiers || group == workers.planner
+			if mode.pinned || !fifo || len(group.waiters) == 0 || group.waiters[0] == ready {
+				return workers.reserve(group, index, now, mode)
+			}
+		case errInactive:
+			return Endpoint{}, nil, workers.stats.unavailable(group.Name, poolInactive, 0)
+		case ErrBusy:
+		default:
+			return Endpoint{}, nil, err
+		}
+
+		if ready == nil {
+			if limits.MaxWaiters == 0 {
+				return Endpoint{}, nil, workers.stats.unavailable(group.Name, queueDisabled, 0)
+			}
+
+			if len(group.waiters) >= limits.MaxWaiters {
+				return Endpoint{}, nil, workers.stats.unavailable(group.Name, queueFull, 0)
+			}
+
+			ready = make(chan struct{}, 1)
+			queued = group
+			group.waiters = append(group.waiters, ready)
+			defer group.dequeue(ready)
+
+			deadline = time.Now().Add(time.Duration(limits.Timeout))
+		} else if notified && queued != workers.classifiers && queued != workers.planner {
+			queued.notify(slices.Index(queued.waiters, ready) + 1)
+		}
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return Endpoint{}, nil, workers.stats.unavailable(group.Name, queueTimeout, time.Duration(limits.Timeout))
+		}
+
+		workers.mu.Unlock()
+		timer := time.NewTimer(min(delay, remaining))
+		notified = false
+		select {
+		case <-ready:
+			notified = true
+		case <-ctx.Done():
+		case <-timer.C:
+			if delay > maximum/factor {
+				delay = maximum
+			} else {
+				delay *= factor
+			}
+		}
+
+		timer.Stop()
+		workers.mu.Lock()
+	}
+}
+
+func (group *workerGroup) dequeue(ready chan struct{}) {
+	index := slices.Index(group.waiters, ready)
+	group.waiters = slices.Delete(group.waiters, index, index+1)
+	if index == 0 || (group.Name != classifierPool && group.Name != plannerPool) {
+		group.notify(index)
+	}
+}
+
+func (group *workerGroup) notify(index int) {
+	if index < len(group.waiters) {
+		select {
+		case group.waiters[index] <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (workers *pool) acquire(work Workload, api string, needs requirements) (Endpoint, func(), error) {
+	workers.mu.Lock()
+	defer workers.mu.Unlock()
+
+	now := workers.now()
+	group, best, err := workers.pick(work, api, needs, now)
+	if err == errInactive {
+		return Endpoint{}, nil, ErrBusy
+	}
+
+	if err != nil {
+		return Endpoint{}, nil, err
+	}
+
+	return workers.reserve(group, best, now, needs.reservationMode())
+}
+
+func (workers *pool) pick(work Workload, api string, needs requirements, now time.Time) (*workerGroup, int, error) {
+	group, best, err := workers.choose(work, api, needs, now)
+	var overflow bool
+	if api == ChatAPI && !needs.localOnly && !needs.retry && workers.allowsOverflow(work) && (err == ErrBusy || err == ErrUnsupported) {
+		overflow, _ = workers.policy.overflow.Decide(overflowFacts{
+			requestFacts: requestFacts{API: api, Vision: needs.vision, Effort: needs.effort},
+			Label:        string(work), Busy: err == ErrBusy, Unsupported: err == ErrUnsupported,
+		})
+	}
+	if work != Classification && !needs.retry && !needs.localOnly && api == ChatAPI && (needs.escalation != "" || overflow) {
+		if index, specialErr := workers.specialist(needs, now); specialErr == nil {
+			group, best, err = workers.exceptional, index, nil
+			workers.escalated[needs.taskID] = true
+			delete(workers.loopRetries, needs.loopKey)
+		} else if err == ErrUnsupported || (needs.loopRetry && needs.escalation != "") {
+			group, err = workers.exceptional, specialErr
+		}
+	}
+
+	return group, best, err
+}
+
+func (workers *pool) reserve(group *workerGroup, best int, now time.Time, mode reservationMode) (Endpoint, func(), error) {
+	selected := &group.slots[best]
+	worker := selected.worker
+	if !mode.pinned {
+		group.next = (best + 1) % len(group.slots)
+		if selected.cooldown != nil {
+			worker.reservedAt = selected.cooldown.record(now)
+		}
+	}
+
+	workers.stats.reserved(worker, mode)
+	group.active++
+	selected.active++
+	selected.model.active++
+	release := func() {
+		workers.mu.Lock()
+		defer workers.mu.Unlock()
+		group.active--
+		selected.active--
+		selected.model.active--
+		for _, shared := range selected.model.groups {
+			shared.notify(0)
+		}
+	}
+
+	return worker, release, nil
+}
+
+func (entry *slot) allowance(now time.Time) int {
+	if !entry.schedule.Open(now) {
+		return 0
+	}
+
+	return entry.cooldown.remaining(now)
+}
+
+func (entry *slot) remaining(group *workerGroup) int {
+	free := min(entry.worker.Capacity-entry.active, entry.model.capacity-entry.model.active)
+	if group.Capacity > 0 {
+		free = min(free, group.Capacity-group.active)
+	}
+
+	return max(0, free)
+}
+
+func (entry *slot) available(group *workerGroup) bool {
+	return entry.remaining(group) > 0
+}
+
+func (group *workerGroup) choose(api string, needs requirements, now time.Time) (int, error) {
+	return group.selectWorker(api, needs, now, "", nil)
+}
+
+func (group *workerGroup) selectWorker(api string, needs requirements, now time.Time, previous string, eligible map[string]bool) (int, error) {
+	best := -1
+	fallback := -1
+	firstHealthy := -1
+	result := ErrUnsupported
+	affinity := needs.identity != "" && !needs.retry && group.Name != exceptionalPool && group.Name != classifierPool
+	for offset := range len(group.slots) {
+		index := (group.next + offset) % len(group.slots)
+		entry := &group.slots[index]
+		candidate := entry.worker
+		if needs.contextRetry != nil && needs.contextRetry.rejected[candidate.Name] {
+			continue
+		}
+
+		if eligible != nil && !eligible[candidate.Name] {
+			continue
+		}
+
+		if (group.Name != plannerPool && !slices.Contains(candidate.APIs, api)) || !candidate.supports(needs) {
+			continue
+		}
+
+		if entry.allowance(now) == 0 {
+			if result == ErrUnsupported {
+				result = errInactive
+			}
+
+			continue
+		}
+
+		if !entry.available(group) {
+			result = ErrBusy
+			continue
+		}
+
+		if previous != "" && candidate.Name == previous {
+			fallback = index
+			continue
+		}
+
+		if group.Strategy == roundRobinStrategy {
+			return index, nil
+		}
+
+		if group.Strategy == fastestStrategy && !needs.retry {
+			stale := candidate.staleLatency(now)
+			if stale || !candidate.latency.failed {
+				if firstHealthy < 0 {
+					firstHealthy = index
+				}
+
+				if stale || len(candidate.latency.samples) < candidate.runtime.FastestSamples {
+					return firstHealthy, nil
+				}
+			}
+
+			if best >= 0 {
+				if order := cmp.Compare(candidate.latency.score(), group.slots[best].worker.latency.score()); order != 0 {
+					if order < 0 {
+						best = index
+					}
+
+					continue
+				}
+			}
+		} else if best >= 0 && affinity {
+			order := entry.model.prefill.compare(group.slots[best].model.prefill, needs)
+			if order < 0 {
+				continue
+			}
+
+			if order > 0 {
+				best = index
+				continue
+			}
+		}
+
+		if best < 0 || group.prefer(index, best, group.Strategy, needs.specialty) {
+			best = index
+		}
+	}
+
+	if best < 0 {
+		best = fallback
+	}
+
+	if best < 0 {
+		return -1, result
+	}
+
+	return best, nil
+}
+
+func (group *workerGroup) prefer(index, best int, strategy, specialty string) bool {
+	candidate, current := group.slots[index].worker, group.slots[best].worker
+	if strategy == specializationStrategy && specialty != "" {
+		match := slices.Contains(candidate.Specialties, specialty)
+		if match != slices.Contains(current.Specialties, specialty) {
+			return match
+		}
+	}
+
+	if candidate.Priority != current.Priority {
+		return candidate.Priority < current.Priority
+	}
+
+	if candidate.Remote != current.Remote {
+		return !candidate.Remote
+	}
+
+	left, right := group.slots[index].model, group.slots[best].model
+	return left.active*right.capacity < right.active*left.capacity
+}

@@ -1,0 +1,17 @@
+{
+  "name": "llmgw-console-assets",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.js"
+  },
+  "dependencies": {
+    "@fontsource-variable/manrope": "^5.2.5",
+    "chart.js": "^4.6.4",
+    "eventsource-parser": "^3.0.6",
+    "lucide": "^0.562.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.27.2"
+  }
+}

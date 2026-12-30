@@ -1,0 +1,43 @@
+version: 2
+project_name: llmgw
+
+before:
+  hooks:
+    - go run -mod=readonly ./build/notices
+
+builds:
+  - main: .
+    binary: llmgw
+    env:
+      - CGO_ENABLED=0
+    goos: [windows, linux, darwin]
+    goarch: [amd64, arm64]
+    flags: [-trimpath, -mod=readonly]
+    ldflags:
+      - -s -w -X github.com/heucuva/go-llmgw/internal/cmd.version={{ .Version }}
+
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - README.md
+      - docs/*.md
+      - internal/gateway/rules.yaml
+      - examples/qwen4/README.md
+      - examples/qwen4/Modelfile
+      - examples/qwen4/Measure-Qwen.ps1
+      - examples/qwen4/pool.json
+      - build/CMakeLists.txt
+      - internal/console/assets/notices.txt
+      - src: build/out/go-notices.txt
+        strip_parent: true
+      - '{{ if and (eq .Os "windows") (eq .Arch "amd64") }}install-ollama.ps1{{ end }}'
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+release:
+  prerelease: auto

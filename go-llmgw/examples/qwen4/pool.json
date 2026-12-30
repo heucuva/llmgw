@@ -1,0 +1,104 @@
+{
+  "listen": "127.0.0.1:8080",
+  "allow_remote": false,
+  "planner_cache": {"quota_bytes": "256 MiB", "lru_percent": 80, "idle_ttl": "1h"},
+  "classification": {"retry_pool": "standard"},
+  "models": [
+    {
+      "name": "local",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "model": "llmgw-qwen4:262k",
+      "remote": false,
+      "priority": 10,
+      "capacity": 1,
+      "vision": true,
+      "reasoning_efforts": ["low", "high", "xhigh"],
+      "apis": ["chat/completions", "responses"]
+    },
+    {
+      "name": "qwen-lan",
+      "base_url": "https://qwen-lan.example.invalid/v1",
+      "model": "qwen/qwen4-35b-a3b",
+      "key_env": "LLMGW_LAN_TOKEN",
+      "remote": true,
+      "priority": 20,
+      "capacity": 1,
+      "vision": true,
+      "reasoning_efforts": ["low", "high", "xhigh"],
+      "apis": ["chat/completions"]
+    },
+    {
+      "name": "astra",
+      "base_url": "https://api.openai.com/v1",
+      "model": "gpt-6.3-astra",
+      "key_env": "LLMGW_ASTRA_API_KEY",
+      "remote": true,
+      "disabled": true,
+      "priority": 100,
+      "capacity": 1,
+      "apis": ["chat/completions"],
+      "planning_api": "responses",
+      "vision": true,
+      "reasoning_efforts": ["low", "high", "xhigh"],
+      "reasoning_effort": "xhigh",
+      "context_tokens": 272000,
+      "max_output_tokens": 16384
+    },
+    {
+      "name": "classifier",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "model": "qwen2.5:0.5b",
+      "remote": false,
+      "priority": 10,
+      "capacity": 1,
+      "apis": ["chat/completions"]
+    }
+  ],
+  "pools": [
+    {
+      "name": "planner",
+      "disabled": true,
+      "classifications": [],
+      "reasoning_effort_map": {"off": "low", "none": "low", "minimal": "low", "medium": "high", "max": "xhigh"},
+      "members": [{"model": "astra"}]
+    },
+    {
+      "name": "classification",
+      "classifications": ["classification"],
+      "members": [{"model": "classifier"}]
+    },
+    {
+      "name": "simple",
+      "classifications": ["simple"],
+      "members": [{"model": "local"}]
+    },
+    {
+      "name": "standard",
+      "classifications": ["standard"],
+      "members": [{"model": "local"}]
+    },
+    {
+      "name": "complex",
+      "classifications": ["complex"],
+      "members": [{"model": "local"}]
+    },
+    {
+      "name": "lan-overflow",
+      "priority": 10,
+      "classifications": ["standard", "complex"],
+      "members": [{"model": "qwen-lan"}]
+    },
+    {
+      "name": "paid-overflow",
+      "priority": 20,
+      "classifications": ["complex"],
+      "members": [{"model": "astra"}]
+    },
+    {
+      "name": "exceptional",
+      "classifications": ["complex"],
+      "strategy": "priority",
+      "defaults": {"cooldown": "15m"}
+    }
+  ]
+}

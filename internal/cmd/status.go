@@ -57,7 +57,7 @@ func (application *app) status() *cobra.Command {
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Print the selected snapshot as JSON")
 	cmd.Flags().BoolVar(&costs, "costs", false, "Show estimated costs by model and line item")
 	if application.chat == nil {
-		cmd.Flags().String("api-key-file", "", "Read the listener token from a private text file instead of prompting")
+		clientTokenFlags(cmd)
 		cmd.Flags().DurationVar(&watch, "watch", 0, "Repeat in the shell at this interval (e.g. 5s)")
 	}
 

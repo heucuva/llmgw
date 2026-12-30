@@ -547,6 +547,8 @@ func TestAuthenticatedCLI(t *testing.T) {
 		t.Fatalf("in-memory authentication failed: %v", err)
 	}
 
+	const tokenEnv = "LLMGW_TEST_STATUS_TOKEN"
+	t.Setenv(tokenEnv, string(token))
 	checkAttached := func() {
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 		server := newRoot()
@@ -567,6 +569,15 @@ func TestAuthenticatedCLI(t *testing.T) {
 		}()
 		if line, err := bufio.NewReader(reader).ReadString('\n'); err != nil || !strings.HasPrefix(line, "Serving ") {
 			t.Fatal("service did not start")
+		}
+
+		status := newRoot()
+		status.SetArgs([]string{"status", "--watch", "0s", "-c", path, "--api-key-env", tokenEnv, "--json"})
+		var snapshot strings.Builder
+		status.SetOut(&snapshot)
+		status.SetErr(&snapshot)
+		if err := status.ExecuteContext(ctx); err != nil || !strings.Contains(snapshot.String(), `"completed"`) || strings.Contains(snapshot.String(), string(token)) {
+			t.Fatalf("environment-authenticated status failed: %v", err)
 		}
 
 		if answer, err := chat(); err != nil || answer != "ok\n" {

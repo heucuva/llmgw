@@ -77,11 +77,17 @@ func (application *app) cli() *cobra.Command {
 		},
 	}
 	classifierFlags(cmd)
-	cmd.Flags().String("api-key-file", "", "Read the listener token from a private text file instead of prompting")
+	clientTokenFlags(cmd)
 	cmd.Flags().Bool("passphrase", false, "Prompt for the vault passphrase when hosting a gateway")
 	cmd.Flags().BoolVar(&responses, "responses", false, "use the stateless Responses API instead of Chat Completions")
 	cmd.Flags().BoolVar(&showRoute, "show-route", false, "print classification, category, pool and selected worker to stderr")
 	return cmd
+}
+
+func clientTokenFlags(cmd *cobra.Command) {
+	cmd.Flags().String("api-key-file", "", "Read the listener token from a private text file instead of prompting")
+	cmd.Flags().String("api-key-env", "", "Read the listener token from the named environment variable instead of prompting")
+	cmd.MarkFlagsMutuallyExclusive("api-key-file", "api-key-env")
 }
 
 func clientToken(cmd *cobra.Command) (*memguard.Enclave, error) {
@@ -91,12 +97,29 @@ func clientToken(cmd *cobra.Command) (*memguard.Enclave, error) {
 	}
 
 	var value []byte
-	if path != "" {
+	switch {
+	case cmd.Flags().Changed("api-key-env"):
+		name, err := cmd.Flags().GetString("api-key-env")
+		if err != nil {
+			return nil, err
+		}
+
+		if strings.TrimSpace(name) == "" {
+			return nil, errors.New("--api-key-env requires an environment variable name")
+		}
+
+		secret, ok := os.LookupEnv(name)
+		if !ok || strings.TrimSpace(secret) == "" {
+			return nil, errors.New("the environment variable specified by --api-key-env is unset or empty")
+		}
+
+		value = []byte(secret)
+	case path != "":
 		value, err = os.ReadFile(path)
-	} else {
+	default:
 		input, ok := cmd.InOrStdin().(*os.File)
 		if !ok || !term.IsTerminal(int(input.Fd())) {
-			return nil, errors.New("use --api-key-file when piping a prompt")
+			return nil, errors.New("use --api-key-file or --api-key-env when piping a prompt")
 		}
 
 		cmd.PrintErr("Listener API key: ")

@@ -162,7 +162,7 @@ func (application *app) cache() *cobra.Command {
 	cmd.Flags().StringVar(&contents, "contents", "", "Show a document transcript or cached file text by unique reference or prefix")
 	cmd.MarkFlagsMutuallyExclusive("documents", "view", "contents")
 	if application.chat == nil {
-		cmd.Flags().String("api-key-file", "", "Read the listener token from a private text file instead of prompting")
+		clientTokenFlags(cmd)
 	}
 
 	return cmd

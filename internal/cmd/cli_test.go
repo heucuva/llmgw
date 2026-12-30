@@ -236,6 +236,60 @@ func TestCostCommands(t *testing.T) {
 	}
 }
 
+func TestClientTokenEnv(t *testing.T) {
+	const name = "LLMGW_TEST_LISTENER_TOKEN"
+	for _, test := range []struct {
+		name, variable, value, wantError string
+	}{
+		{"valid", name, " test-token\n", ""},
+		{"empty_name", "", "test-token", "requires an environment variable name"},
+		{"empty_value", name, "  ", "unset or empty"},
+		{"invalid_value", name, "test-token other", "expected one listener API key"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv(name, test.value)
+			cmd := (&app{}).status()
+			if err := cmd.ParseFlags([]string{"--watch", "5s", "--api-key-env", test.variable}); err != nil {
+				t.Fatal(err)
+			}
+
+			token, err := clientToken(cmd)
+			if test.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantError) || strings.Contains(err.Error(), "test-token") {
+					t.Fatal("expected a safe listener token error")
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			secret, err := token.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer secret.Destroy()
+			if string(secret.Bytes()) != "test-token" {
+				t.Fatal("incorrect listener token")
+			}
+		})
+	}
+}
+
+func TestClientTokenFlagsExclusive(t *testing.T) {
+	for _, command := range []string{"status", "cli", "cache"} {
+		root := newRoot()
+		root.SetArgs([]string{command, "--api-key-env", "LLMGW_TEST_LISTENER_TOKEN", "--api-key-file", "unused"})
+		root.SetOut(io.Discard)
+		root.SetErr(io.Discard)
+		if err := root.ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), "api-key-env") || !strings.Contains(err.Error(), "api-key-file") {
+			t.Errorf("%s did not reject conflicting token sources: %v", command, err)
+		}
+	}
+}
+
 func TestStatusCommand(t *testing.T) {
 	config := gateway.DefaultConfig()
 	config.Runtime.StatusJSON = new(true)

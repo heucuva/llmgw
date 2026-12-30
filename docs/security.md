@@ -8,7 +8,7 @@ you configure `api_keys`.
 
 | Connection | Credential | Where it belongs |
 | --- | --- | --- |
-| Editor, SDK or CLI to the inference listener | Listener API key | Client secret storage, prompt or `--api-key-file` |
+| Editor, SDK or CLI to the inference listener | Listener API key | Client secret storage, prompt, `--api-key-file` or `--api-key-env` |
 | Administrator to the console or local commands | Configured `admin` sign-in | Administrator's browser, prompt or private file |
 | Gateway to a remote model | Provider token | Gateway process environment; put only its variable name in `key_env` |
 | Gateway to an encrypted vault | Unlock file or recovery passphrase | Private storage separate from the vault and its backups |
@@ -209,9 +209,13 @@ rekeying changes how the service unlocks the vault.
 ```
 
 Changes apply to the next request, not an already running stream. Expired keys
-remain listed until deleted. Missing or corrupt vaults fail closed. The built-in
-`cli` prompts privately or reads `--api-key-file PATH` (one UTF-8 token, not the
-vault unlock file). An attached CLI needs only the token. An in-memory gateway
+remain listed until deleted. Missing or corrupt vaults fail closed. The shell
+commands `cli`, `status` and `cache` prompt privately or read one listener
+token from `--api-key-file PATH` (a UTF-8 file, not the vault unlock file) or
+`--api-key-env NAME`. The flags are mutually exclusive. Pass the variable's
+name, never its value. An unset or empty variable fails without prompting.
+Child processes can inherit environment variables, so scope them narrowly.
+An attached CLI needs only the token. An in-memory gateway
 also needs local access to unlock the vault, using the configured unlock file
 or `cli --passphrase`. Keep client credentials in a secret manager or protected
 file. The standalone `npu` adapter is separate from this listener.

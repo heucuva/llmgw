@@ -12,10 +12,14 @@ the default profile. For a custom profile add `-c PATH` before the command.
 .\llmgw.exe status
 .\llmgw.exe status --watch 5s
 .\llmgw.exe status --json
+.\llmgw.exe status --watch 5s -c "$env:APPDATA\llmgw\openai.yaml" --api-key-env VSCODE_LLMGW_KEY
 ```
 
 `status` queries the running listener, never a fallback instance. For a keyed
-profile use the hidden prompt or `--api-key-file`. `--watch` is shell-only;
+profile use the hidden prompt, `--api-key-file PATH` or `--api-key-env NAME`.
+Pass the variable name, not `$env:VSCODE_LLMGW_KEY`, so PowerShell does not
+put the key on the command line. The watcher reads the key once at startup.
+`--watch` is shell-only;
 combine it with `--json` for one snapshot per line. `GET /v1/status` uses
 the same authentication as inference. All authorized callers see gateway-wide
 counts and registration and pool names, not prompts, users, keys or provider
@@ -294,7 +298,7 @@ $pool = Join-Path $env:APPDATA 'llmgw\config.yaml'
 .\llmgw.exe -c $pool cache --contents REF
 ```
 
-Use the listener key prompt or `--api-key-file`. Replace `REF` with a `doc-`
+Use the listener key prompt, `--api-key-file` or `--api-key-env`. Replace `REF` with a `doc-`
 label, a file range reference, or a unique prefix. `files` is an alias for `cache`.
 `--contents` prints plain text; add `--json` for a JSON response with a `text`
 field. As with other CLI snapshots, `runtime.event_bytes` limits the response size.

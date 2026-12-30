@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/heucuva/llmgw/internal/codec"
 	"github.com/heucuva/llmgw/internal/decision"
@@ -48,6 +49,7 @@ func (rules RuleSet) withDefaults() RuleSet {
 	primary := defaultRuleSet.Classify[len(defaultRuleSet.Classify)-1].Then
 	for index := range classify {
 		limits := &classify[index].Then
+		limits.SampleSeparator = cmp.Or(limits.SampleSeparator, sampleSeparator)
 		limits.WatchNPU = cmp.Or(limits.WatchNPU, primary.WatchNPU)
 		limits.NPURetries = cmp.Or(limits.NPURetries, primary.NPURetries)
 	}
@@ -147,6 +149,8 @@ type QueueLimits struct {
 type ClassifierLimits struct {
 	Timeout          units.Duration `json:"timeout"`
 	SampleRunes      units.Count    `json:"sample_runes"`
+	SampleSeparator  string         `json:"sample_separator,omitempty"`
+	Temperature      float64        `json:"temperature"`
 	MaxTokens        units.Count    `json:"max_tokens"`
 	MaxResponseBytes units.ByteSize `json:"max_response_bytes"`
 	WatchNPU         *bool          `json:"watch_npu,omitempty"`
@@ -159,8 +163,12 @@ func (limits ClassifierLimits) validate() error {
 		return errors.New("expected a positive timeout")
 	}
 
-	if int(limits.SampleRunes) < len(sampleSeparator)+2 {
+	if int(limits.SampleRunes) < utf8.RuneCountInString(cmp.Or(limits.SampleSeparator, sampleSeparator))+2 {
 		return errors.New("sample_runes must fit both ends of the sample")
+	}
+
+	if math.IsNaN(limits.Temperature) || limits.Temperature < 0 || limits.Temperature > 2 {
+		return errors.New("temperature must be between 0 and 2")
 	}
 
 	if limits.MaxTokens <= 0 || limits.MaxResponseBytes <= 0 {

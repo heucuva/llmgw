@@ -101,6 +101,31 @@ func (settings Settings) explicit() map[string]any {
 	}
 }
 
+func (policy PlannerPolicy) explicit() any {
+	var expanded struct {
+		PlannerPolicy
+		Compaction struct {
+			CompactionPolicy
+			Specialist struct {
+				SpecialistEscalation
+				AllowedSourcePools      []string `json:"allowed_source_pools"`
+				DeniedSourcePools       []string `json:"denied_source_pools"`
+				AllowedDestinationPools []string `json:"allowed_destination_pools"`
+				DeniedDestinationPools  []string `json:"denied_destination_pools"`
+			} `json:"specialist_escalation"`
+		} `json:"compaction"`
+	}
+	expanded.PlannerPolicy = policy.withDefaults()
+	expanded.Compaction.CompactionPolicy = expanded.PlannerPolicy.Compaction
+	specialist := &expanded.Compaction.Specialist
+	specialist.SpecialistEscalation = expanded.PlannerPolicy.Compaction.SpecialistEscalation
+	specialist.AllowedSourcePools = specialist.SpecialistEscalation.AllowedSourcePools
+	specialist.DeniedSourcePools = specialist.SpecialistEscalation.DeniedSourcePools
+	specialist.AllowedDestinationPools = specialist.SpecialistEscalation.AllowedDestinationPools
+	specialist.DeniedDestinationPools = specialist.SpecialistEscalation.DeniedDestinationPools
+	return expanded
+}
+
 func (config Config) fileSettings() any {
 	if !config.ExplicitDefaults {
 		return config.compactSettings()
@@ -117,10 +142,10 @@ func (config Config) fileSettings() any {
 		limits.ToolBytes = cmp.Or(limits.ToolBytes, maxToolBytes)
 	}
 
-	config.Planner = config.Planner.withDefaults()
 	config.ReadLoop = config.ReadLoop.withDefaults()
 	config.Watchdog = config.Watchdog.withDefaults()
 	config.Runtime = config.Runtime.WithDefaults()
+	config.Costs = config.Costs.withDefaults()
 	config.PlannerCache = config.PlannerCache.WithDefaults()
 	if config.Admin != nil {
 		config.Admin = new(config.Admin.WithDefaults())
@@ -130,11 +155,7 @@ func (config Config) fileSettings() any {
 		config.APIKeys = new(config.APIKeys.WithDefaults())
 	}
 
-	policy := config.Classification
-	if policy.Prompt == "" && len(policy.Labels) == 0 {
-		policy = explicitClassification()
-		policy.RetryPool = config.Classification.RetryPool
-	}
+	policy := config.Classification.withDefaults()
 
 	labels := make(map[Workload]any)
 	for name, label := range policy.Labels {
@@ -192,17 +213,21 @@ func (config Config) fileSettings() any {
 
 	return struct {
 		Config
+		Planner        any              `json:"planner"`
 		Classification map[string]any   `json:"classification"`
 		Templates      modelTemplates   `json:"model_templates,omitempty"`
 		Models         []any            `json:"models"`
 		Pools          []map[string]any `json:"pools"`
 	}{
 		Config:    config,
+		Planner:   config.Planner.explicit(),
 		Templates: config.templates,
 		Classification: map[string]any{
-			"prompt":     policy.Prompt,
-			"labels":     labels,
-			"retry_pool": policy.RetryPool,
+			"media_placeholder": policy.MediaPlaceholder,
+			"tool_placeholder":  policy.ToolPlaceholder,
+			"prompt":            policy.Prompt,
+			"labels":            labels,
+			"retry_pool":        policy.RetryPool,
 		},
 		Models: models,
 		Pools:  pools,
@@ -212,6 +237,14 @@ func (config Config) fileSettings() any {
 func (config Config) yamlOverrides() Config {
 	defaults := (Config{}).WithPools()
 	policy := explicitClassification()
+	if config.Classification.MediaPlaceholder == policy.MediaPlaceholder {
+		config.Classification.MediaPlaceholder = ""
+	}
+
+	if config.Classification.ToolPlaceholder == policy.ToolPlaceholder {
+		config.Classification.ToolPlaceholder = ""
+	}
+
 	if config.Classification.Prompt == policy.Prompt && reflect.DeepEqual(config.Classification.Labels, policy.Labels) {
 		config.Classification.Prompt = ""
 		config.Classification.Labels = nil
@@ -493,6 +526,7 @@ func (config Config) WithPools() Config {
 
 func (config Config) mixedProfile() error {
 	if (config.Endpoints != nil || config.Escalation != nil) && (config.templates != nil || config.Models != nil || config.Pools != nil ||
+		config.Classification.MediaPlaceholder != "" || config.Classification.ToolPlaceholder != "" ||
 		config.Classification.Prompt != "" || config.Classification.Labels != nil || config.Classification.RetryPool != "") {
 		return errors.New("cannot mix legacy endpoints or escalation with models, pools or classification")
 	}
@@ -526,7 +560,7 @@ func (settings Settings) validate(specialties map[string]bool) error {
 	return nil
 }
 
-func (group PoolConfig) validate(policy ClassificationPolicy, labels []Workload, specialties map[string]bool) error {
+func (group PoolConfig) validate(policy ClassificationPolicy, labels []Workload, specialties map[string]bool, compactor bool) error {
 	if !routeName.MatchString(group.Name) || group.Priority < 0 || group.Capacity < 0 {
 		return fmt.Errorf("invalid pool name, priority or capacity for %q", group.Name)
 	}
@@ -575,7 +609,7 @@ func (group PoolConfig) validate(policy ClassificationPolicy, labels []Workload,
 		return nil
 	}
 
-	if len(group.Classifications) == 0 && group.Name != exceptionalPool && group.Name != policy.RetryPool {
+	if len(group.Classifications) == 0 && group.Name != exceptionalPool && group.Name != policy.RetryPool && !compactor {
 		return fmt.Errorf("pool %q has no classifications", group.Name)
 	}
 
@@ -661,7 +695,8 @@ func (config Config) validatePools(port string) error {
 		}
 
 		groups[group.Name] = true
-		if err := group.validate(config.Classification, rules.labels, specialties); err != nil {
+		compactor := slices.Contains(config.Planner.Compaction.SpecialistEscalation.Pools, group.Name)
+		if err := group.validate(config.Classification, rules.labels, specialties, compactor); err != nil {
 			return err
 		}
 
@@ -714,7 +749,7 @@ func (config Config) validatePools(port string) error {
 					plannerEnabled = true
 				} else if worker.IsClassifier() {
 					classifierEnabled = true
-				} else {
+				} else if !compactor || len(group.Classifications) != 0 || group.Name == exceptionalPool || group.Name == retry {
 					enabled = true
 					if !group.Disabled && group.Name != exceptionalPool {
 						for _, label := range group.Classifications {
@@ -724,6 +759,10 @@ func (config Config) validatePools(port string) error {
 				}
 			}
 		}
+	}
+
+	if err := config.Planner.Compaction.SpecialistEscalation.validatePools(groups); err != nil {
+		return err
 	}
 
 	for role, label := range config.Planner.RoleRoutes {

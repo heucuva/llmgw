@@ -145,13 +145,13 @@ nav a[aria-current] { color: var(--accent); background: var(--tint); border-bott
 .heading { margin-bottom: 18px }
 #workspace h1 { font-size: 22px; margin: 0 }
 #workspace h2 { font-size: 17px }
-:is(#overview, #models, #pools, #cache, #telemetry, #administration) :is(.section-title, .heading) {
+:is(#overview, #live-requests, #models, #pools, #cache, #costs, #telemetry, #administration) :is(.section-title, .heading) {
   justify-content: flex-start; padding-bottom: 9px; margin-bottom: 14px; border-bottom: 1px solid var(--border);
 }
 .heading .actions, .server-controls .actions { flex-wrap: wrap }
 .section-title { margin-block: 23px 12px }
 dialog .section-title { margin-top: 0 }
-.more, .section-title .search, #models .heading .actions, #time-window { margin-left: auto }
+.more, .section-title .search, #live-requests .search, #models .heading .actions, #time-window { margin-left: auto }
 .more, .inventory a { color: var(--accent); font-weight: 720 }
 .more { font-size: 13px; gap: 5px }
 .more:hover, .inventory a:hover { text-decoration: underline }
@@ -170,17 +170,33 @@ dialog .section-title { margin-top: 0 }
 .figures b { color: var(--ink); font-size: 18px; font-weight: 720 }
 .figures span:first-child b { font-size: 26px; font-weight: 790 }
 #requests, #success { color: var(--accent) }
-#live-requests .scroll { max-height: 40vh }
+#progress-summary { flex: 1; min-width: 0 }
+#live-requests .scroll { max-height: max(320px, calc(100dvh - 230px)) }
 #live-requests th { position: sticky; top: 0 }
 #live-requests :is(th, td):nth-child(4) { text-align: left; white-space: normal; min-width: 170px }
+#live-requests :is(th, td):nth-child(5) { min-width: 118px }
+#progress-rows td:nth-last-child(-n+2) { font-variant-numeric: tabular-nums }
+#progress-rows .mono { display: block; font-size: 12px; user-select: all }
 #progress-rows td:first-child > small { padding-left: 18px }
 #progress-rows .pill { display: inline-block; font-weight: 720 }
 #progress-rows .pill::first-letter { text-transform: uppercase }
+#progress-rows .reasoning { color: var(--secondary); background: color-mix(in srgb, var(--secondary) 12%, transparent) }
 #progress-rows .waiting { color: var(--ink); background: var(--warning-tint) }
 .metrics { gap: 14px; margin-top: 14px }
 .metrics a { border: 1px solid var(--rule); background: var(--surface); border-radius: 6px; padding: 13px 18px 8px }
 .metrics a:hover { border-color: var(--accent) }
 .metrics h2 svg { margin-left: auto; color: var(--muted) }
+.metrics:has(#cost-summary:not([hidden])) { grid-template-columns: repeat(4, minmax(0, 1fr)) }
+.spend-total { display: flex; gap: 4px 12px; align-items: baseline; flex-wrap: wrap; color: var(--muted); font-size: 13px }
+#cost-spent { font-size: 26px; font-weight: 780; overflow-wrap: anywhere; color: var(--accent) }
+#cost-meter { width: 100%; margin: 8px 0 0; height: 10px }
+#cost-coverage { margin-top: 12px }
+#cost-report.over-budget :is(#cost-spent, #cost-coverage dd:first-of-type), #cost-total.over-budget { color: var(--danger) }
+#cost-report.over-budget #cost-meter { accent-color: var(--danger) }
+#costs .inventory :is(td,th):first-child { white-space: normal; overflow-wrap: anywhere; min-width: 118px }
+#costs .inventory :is(td,th):nth-child(2) { min-width: 0; white-space: nowrap }
+#cost-rows td:last-child:not(.empty) { font-weight: 720 }
+#cost-rows progress { vertical-align: middle; width: 84px }
 .trend { display: flex; gap: 12px; align-items: center; margin: 7px 0 10px }
 .trend strong { font-size: 25px; font-weight: 780; overflow-wrap: anywhere }
 .trend > div { position: relative; height: 40px; flex: 1; min-width: 50px }
@@ -329,8 +345,14 @@ article strong { display: block; margin-bottom: 6px; color: var(--accent); font-
 #workflows details p { white-space: pre-wrap; margin-bottom: 8px }
 #workflows pre { font: 13px/1.6 var(--mono); white-space: pre-wrap; overflow: auto; max-height: 46vh; padding: 12px; background: var(--subtle); border-radius: 5px }
 #workflow-config pre { font-size: 12px }
-@media(max-width: 1320px) {
-  nav:has(#workflow-link:not([hidden])) a { padding-inline: 10px; gap: 6px }
+@media(max-width: 1580px) {
+  nav:has(:is(#live-link, #workflow-link):not([hidden])) a { padding-inline: 8px; gap: 6px }
+}
+@media(max-width: 1380px) {
+  nav:has(#live-link:not([hidden])):has(#workflow-link:not([hidden])) svg { display: none }
+}
+@media(max-width: 1160px) {
+  .metrics:has(#cost-summary:not([hidden])) { grid-template-columns: repeat(2, minmax(0, 1fr)) }
 }
 @media(max-width: 1100px) {
   .activity-strip > div { padding-inline: 12px }
@@ -358,6 +380,14 @@ article strong { display: block; margin-bottom: 6px; color: var(--accent); font-
   .graphs { gap: 20px }
 }
 @media(max-width: 740px) {
+  .metrics:has(#cost-summary:not([hidden])) { grid-template-columns: minmax(0, 1fr) }
+  #costs .section-title .search { flex-basis: 100% }
+  #costs .inventory :is(th,td):last-child:not(:first-child) { position: sticky; right: 0; background: var(--surface); box-shadow: -1px 0 var(--rule) }
+  #costs .inventory th:last-child { background: var(--subtle) }
+  #cost-rows progress { display: none }
+  #progress-summary { order: 1; flex-basis: 100% }
+  #live-requests .search { width: 100% }
+  #live-requests .scroll { max-height: none }
   #live-requests table, #progress-rows { display: block }
   #live-requests thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
   #progress-rows tr {
@@ -365,8 +395,12 @@ article strong { display: block; margin-bottom: 6px; color: var(--accent); font-
     gap: 4px 8px; padding: 9px 12px; border-bottom: 1px solid var(--rule);
   }
   #live-requests #progress-rows td { min-width: 0; white-space: normal; overflow-wrap: anywhere; padding: 0; border: 0 }
-  #progress-rows td:nth-child(5) { grid-area: 1 / 2 }
-  #progress-rows td:nth-child(4) { grid-area: 3 / 1 / auto / -1; color: var(--muted) }
+  #progress-rows .empty { grid-column: 1 / -1 }
+  #progress-rows td:nth-child(6) { grid-area: 1 / 2 }
+  #progress-rows td:nth-child(5) { grid-area: 3 / 2 }
+  #progress-rows td:nth-child(5):not(:empty)::after { content: ' received'; color: var(--muted) }
+  #progress-rows td:nth-child(4) { grid-area: 3 / 1; color: var(--muted) }
+  #progress-rows td:nth-child(4):has(+ td:empty) { grid-column: 1 / -1 }
   #progress-rows td:first-child > small { padding-left: 8px }
   .workflow-layout { grid-template-columns: minmax(0, 1fr); gap: 12px }
   #workflow-inspector { border: none; padding: 0 }

@@ -110,10 +110,12 @@ func (model WorkflowModel) Query(ctx context.Context, prompt string) (WorkflowRe
 
 	var result struct {
 		Usage struct {
-			Prompt     *int `json:"prompt_tokens"`
-			Completion *int `json:"completion_tokens"`
-			Input      *int `json:"input_tokens"`
-			Output     *int `json:"output_tokens"`
+			Prompt        *int          `json:"prompt_tokens"`
+			Completion    *int          `json:"completion_tokens"`
+			Input         *int          `json:"input_tokens"`
+			Output        *int          `json:"output_tokens"`
+			PromptDetails *inputDetails `json:"prompt_tokens_details"`
+			InputDetails  *inputDetails `json:"input_tokens_details"`
 		}
 		Status  string
 		Choices []struct {
@@ -150,7 +152,11 @@ func (model WorkflowModel) Query(ctx context.Context, prompt string) (WorkflowRe
 
 	if input != nil && output != nil && *input >= 0 && *output >= 0 {
 		reply.Input, reply.Output, reply.Usage = *input, *output, true
-		usage = &tokenUsage{InputTokens: *input, OutputTokens: *output}
+		usage = &tokenUsage{
+			InputTokens:  *input,
+			OutputTokens: *output,
+			InputDetails: cmp.Or(result.Usage.PromptDetails, result.Usage.InputDetails),
+		}
 	}
 
 	if model.api == ResponsesAPI && result.Status == "completed" {

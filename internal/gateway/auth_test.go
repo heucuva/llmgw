@@ -271,6 +271,105 @@ func TestProgressStream(t *testing.T) {
 	})
 }
 
+func TestProgressBytes(t *testing.T) {
+	var task progressTask
+	task.report(progressStage{Stage: "planning", Round: 2, Phase: "coordinator"})
+	task.report(progressStage{Stage: "generating", Pool: plannerPool})
+	body := &progressBody{ReadCloser: io.NopCloser(strings.NewReader("sample")), task: &task}
+	if _, err := io.CopyN(io.Discard, body, 2); err != nil {
+		t.Fatal(err)
+	}
+
+	if stage := task.snapshot(); stage.ReceivedBytes != 2 || stage.Round != 2 || stage.Phase != "coordinator" {
+		t.Fatalf("partial read lost planner progress: %+v", stage)
+	}
+
+	if _, err := io.Copy(io.Discard, body); err != nil || task.snapshot().ReceivedBytes != 6 {
+		t.Fatal("response bytes were not accumulated", err)
+	}
+
+	task.report(progressStage{Stage: "generating", Pool: plannerPool})
+	if task.snapshot().ReceivedBytes != 0 {
+		t.Fatal("next generation inherited prior response bytes")
+	}
+}
+
+func TestProgressOutput(t *testing.T) {
+	var task progressTask
+	activity := requestLog{progress: &task, start: time.Now()}
+	var pending bool
+	for _, test := range []struct{ event, want string }{
+		{`{"type":"response.in_progress"}`, ""},
+		{`{"type":"response.output_item.added","item":{"type":"reasoning"}}`, "reasoning"},
+		{`{"type":"response.output_text.delta","delta":"private text"}`, "response"},
+		{`{"type":"response.function_call_arguments.delta","delta":"private arguments"}`, "tool_call"},
+		{`{"choices":[{"delta":{"reasoning_content":"private reasoning"}}]}`, "reasoning"},
+		{`{"choices":[{"delta":{"content":"private answer"}}]}`, "response"},
+		{`{"choices":[{"delta":{"function_call":{"arguments":"private arguments"}}}]}`, "tool_call"},
+		{`{"choices":[{"delta":{"reasoning":"private reasoning"}}]}`, "reasoning"},
+		{`{"choices":[{"delta":{"tool_calls":[{}]}}]}`, "tool_call"},
+		{`{"choices":[],"usage":{"completion_tokens":1}}`, "tool_call"},
+	} {
+		activity.observe([]byte(test.event), &pending)
+		stage := task.snapshot()
+		if stage.OutputKind != test.want || strings.Contains(string(planJSON(stage)), "private") {
+			t.Fatalf("unexpected progress after %s: %+v", test.event, stage)
+		}
+	}
+
+	task.report(progressStage{Stage: "generating"})
+	if task.snapshot().OutputKind != "" {
+		t.Fatal("new generation inherited previous output kind")
+	}
+}
+
+func TestPlannerStreamProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var task progressTask
+		task.report(progressStage{Stage: "generating", Pool: plannerPool, Round: 2, Phase: "coordinator"})
+		reader, writer := io.Pipe()
+		defer writer.Close()
+		response := &http.Response{
+			Header: http.Header{"Content-Type": {"text/event-stream"}},
+			Body:   &progressBody{ReadCloser: reader, task: &task},
+		}
+		const terminal = `{"status":"completed","output":[],"usage":{"output_tokens":27}}`
+		go func() {
+			defer reader.Close()
+			reply := watchedReply{progress: &task}
+			data, err := reply.read(response, ResponsesAPI, false, Runtime{}.WithDefaults())
+			if err != nil || string(data) != terminal {
+				t.Errorf("unexpected terminal response: %s %v",
+					data,
+					err)
+			}
+		}()
+
+		var received int64
+		for _, test := range []struct{ event, kind string }{
+			{"response.reasoning_summary_text.delta", "reasoning"},
+			{"response.output_text.delta", "response"},
+			{"response.function_call_arguments.delta", "tool_call"},
+		} {
+			count, err := fmt.Fprintf(writer, "data: {\"type\":%q,\"delta\":\"private\"}\n\n", test.event)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			received += int64(count)
+			synctest.Wait()
+			stage := task.snapshot()
+			if stage.ReceivedBytes != received || stage.OutputKind != test.kind || stage.Phase != "coordinator" || stage.Round != 2 {
+				t.Fatalf("wrong in-flight progress: %+v", stage)
+			}
+		}
+
+		if _, err := io.WriteString(writer, `data: {"type":"response.completed","response":`+terminal+`}`+"\n\n"); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestRequestProgress(t *testing.T) {
 	for _, api := range []string{ChatAPI, ResponsesAPI} {
 		t.Run(api, func(t *testing.T) {

@@ -7,7 +7,7 @@ const byID = id => document.getElementById(id);
 const show = (id, visible) => { byID(id).hidden = !visible; };
 const text = (id, value) => { byID(id).textContent = value; };
 const date = value => value ? new Date(value).toLocaleDateString() : 'Never';
-const pages = ['overview', 'models', 'pools', 'cache', 'telemetry', 'chat', 'workflows', 'profile', 'keys', 'administration'];
+const pages = ['overview', 'live-requests', 'models', 'pools', 'cache', 'telemetry', 'costs', 'chat', 'workflows', 'profile', 'keys', 'administration'];
 const workflows = workflowView({ api, byID, show, text, element });
 let adminKey = '';
 let snapshot;
@@ -78,10 +78,13 @@ async function refresh() {
     connection(paused ? 'Paused' : running ? 'Live' : label, paused ? '' : running ? 'live' : 'lost');
     document.querySelectorAll('.profile-name').forEach(node => { node.textContent = snapshot.profile; });
     text('identity', `${status.profile} / ${status.listen}`);
-    show('listener-field', running && snapshot.keyed);
+    const monitored = running && status.keyed;
+    show('listener-field', monitored);
+    show('live-link', monitored);
+    show('live-summary', monitored);
     show('workflow-link', running && status.workflows);
-    if (currentPage === 'workflows' && byID('workflow-link').hidden) navigate();
-    byID('listener').required = running && snapshot.keyed;
+    if (currentPage && document.querySelector('nav [aria-current]')?.hidden) navigate();
+    byID('listener').required = monitored;
     byID('send').disabled = byID('message').disabled = !running;
     byID('message').placeholder = running ? 'Message llmgw' : 'Chat unavailable while the gateway is offline';
     if (!running) {
@@ -107,7 +110,15 @@ async function refresh() {
 function redraw() {
   if (snapshot && currentPage) dashboard(snapshot, currentPage, controlling);
 }
-for (const id of ['model-filter', 'pool-filter', 'model-pool', 'time-window']) byID(id).oninput = redraw;
+for (const id of ['model-filter', 'pool-filter', 'progress-filter', 'cost-filter', 'model-pool', 'time-window']) byID(id).oninput = redraw;
+for (const id of ['cost-items', 'cost-models']) {
+  byID(id).onclick = () => {
+    byID('cost-items').setAttribute('aria-pressed', String(id === 'cost-items'));
+    byID('cost-models').setAttribute('aria-pressed', String(id === 'cost-models'));
+    byID('cost-filter').value = '';
+    redraw();
+  };
+}
 window.addEventListener('themechange', () => { resetGraphs(); redraw(); });
 
 const viewer = byID('file-dialog');
@@ -348,7 +359,8 @@ async function loadKeys() {
     text('key-empty', 'The running gateway has API key authentication disabled.');
     return;
   }
-  const { version, writable, keys } = await (await api('keys')).json();
+  const { version, writable, keys, default_duration } = await (await api('keys')).json();
+  byID('duration').defaultValue = default_duration;
   text('vault', `Vault v${version} / ${keys.length} keys${writable ? '' : ' / Read-only'}`);
   text('key-empty', keys.length ? '' : 'No API keys');
   byID('create').disabled = !writable;
@@ -506,9 +518,16 @@ function navigate() {
     clearCacheView('');
     byID('file-filter').value = '';
   }
+  if (currentPage === 'live-requests') {
+    byID('progress-rows').replaceChildren();
+    byID('progress-filter').value = '';
+  }
   const [target] = location.hash.slice(1).split('?');
   currentPage = pages.includes(target) ? target : 'overview';
-  if (currentPage === 'workflows' && byID('workflow-link').hidden) currentPage = 'overview';
+  if (document.querySelector(`nav a[href="#${currentPage}"]`).hidden) {
+    currentPage = 'overview';
+    window.history.replaceState(null, '', '#overview');
+  }
   for (const page of pages) {
     show(page, currentPage === page);
     const link = document.querySelector(`nav a[href="#${page}"]`);

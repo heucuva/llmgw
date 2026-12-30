@@ -116,7 +116,6 @@ func (gateway *router) complete(ctx context.Context, selected *reservation, body
 
 	defer selected.release()
 	worker := selected.worker
-	api, body := request.api, request.body
 	if history.Worker != "" && history.Worker != worker.Name {
 		*history = responseHistory{}
 	}
@@ -130,6 +129,17 @@ func (gateway *router) complete(ctx context.Context, selected *reservation, body
 		selected.limits = limits
 	}
 
+	turn, status, err := gateway.generateTurn(ctx, *selected, request, *needs, activity)
+	if err == nil {
+		gateway.workers.notePrefill(worker.Name, needs.identity, selected.prefix)
+	}
+
+	return turn, status, err
+}
+
+func (gateway *router) generateTurn(ctx context.Context, selected reservation, request generationRequest, needs requirements, activity *requestLog) (planTurn, int, error) {
+	worker := selected.worker
+	api, body := request.api, request.body
 	var metrics struct {
 		Usage   *tokenUsage
 		Timings *modelTimings
@@ -137,7 +147,7 @@ func (gateway *router) complete(ctx context.Context, selected *reservation, body
 	var upstreamStatus int
 	completed := false
 	start := time.Now()
-	response, err := gateway.postGeneration(ctx, *selected, api, body, request.budget.limit, activity)
+	response, err := gateway.postGeneration(ctx, selected, api, body, request.budget.limit, activity)
 	if errors.Is(err, ErrBusy) {
 		return planTurn{}, http.StatusServiceUnavailable, err
 	}
@@ -149,7 +159,7 @@ func (gateway *router) complete(ctx context.Context, selected *reservation, body
 		}
 
 		gateway.workers.stats.generation(worker.Name, worker.Pool, start, metrics.Usage)
-		activity.generation(worker, upstreamStatus, elapsed, metrics.Usage, metrics.Timings)
+		activity.generation(selected, upstreamStatus, elapsed, metrics.Usage, metrics.Timings)
 	}()
 
 	if err == errReasoningStalled || err == errResponseLoop {
@@ -181,8 +191,12 @@ func (gateway *router) complete(ctx context.Context, selected *reservation, body
 	} else {
 		var result struct {
 			Choices []struct {
-				Message planTurn `json:"message"`
-				Finish  string   `json:"finish_reason"`
+				Message struct {
+					planTurn
+					FunctionCall json.RawMessage `json:"function_call"`
+					Refusal      json.RawMessage `json:"refusal"`
+				} `json:"message"`
+				Finish string `json:"finish_reason"`
 			}
 		}
 		if json.Unmarshal(data, &result) != nil || len(result.Choices) != 1 {
@@ -193,11 +207,17 @@ func (gateway *router) complete(ctx context.Context, selected *reservation, body
 			err = errCompletionLimit
 		}
 
-		turn = result.Choices[0].Message
+		message := result.Choices[0].Message
+		turn = message.planTurn
+		if selected.compacting && (len(turn.ToolCalls) != 0 || result.Choices[0].Finish != "stop" ||
+			message.FunctionCall != nil && string(message.FunctionCall) != "null" || message.Refusal != nil && string(message.Refusal) != "null" ||
+			metrics.Usage != nil && metrics.Usage.CompletionTokens > request.budget.limit) {
+			return planTurn{}, http.StatusBadGateway, planFailure("expected a complete text summary")
+		}
 	}
 
 	if errors.Is(err, errCompletionLimit) {
-		return planTurn{}, http.StatusBadRequest, request.budget.exhausted(worker, *needs, data)
+		return planTurn{}, http.StatusBadRequest, request.budget.exhausted(worker, needs, data)
 	}
 
 	if err != nil {
@@ -232,7 +252,6 @@ func (gateway *router) complete(ctx context.Context, selected *reservation, body
 	}
 
 	completed = true
-	gateway.workers.notePrefill(worker.Name, needs.identity, selected.prefix)
 	return turn, 0, nil
 }
 
@@ -255,7 +274,7 @@ func (gateway *router) runComponent(ctx context.Context, owner string, plan *pla
 		delete(body, "tool_choice")
 	}
 
-	task, needs, err := inspectTask(ChatAPI, body)
+	task, needs, err := gateway.workers.rules.inspectTask(ChatAPI, body)
 	if err != nil {
 		return http.StatusBadRequest, err
 	}

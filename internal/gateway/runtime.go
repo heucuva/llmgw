@@ -6,14 +6,31 @@ import (
 	"math"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/heucuva/llmgw/internal/npu"
 	"github.com/heucuva/llmgw/internal/openai"
 	"github.com/heucuva/llmgw/internal/profile"
 	"github.com/heucuva/llmgw/internal/units"
 )
 
 type Runtime struct {
+	Quiet                 *bool          `json:"quiet,omitempty"`
+	RequestUsage          *bool          `json:"request_usage,omitempty"`
+	CLIResponses          *bool          `json:"cli_responses,omitempty"`
+	CLIShowRoute          *bool          `json:"cli_show_route,omitempty"`
+	StatusJSON            *bool          `json:"status_json,omitempty"`
+	StatusCosts           *bool          `json:"status_costs,omitempty"`
+	StatusWatch           units.Duration `json:"status_watch,omitempty"`
+	CacheJSON             *bool          `json:"cache_json,omitempty"`
+	CacheDocuments        *bool          `json:"cache_documents,omitempty"`
+	WorkflowDirectory     string         `json:"workflow_directory,omitempty"`
+	WorkflowTeam          string         `json:"workflow_team,omitempty"`
+	WorkflowOutput        string         `json:"workflow_output,omitempty"`
+	WorkflowDebug         *bool          `json:"workflow_debug,omitempty"`
+	NPUTokens             units.Count    `json:"npu_tokens,omitempty"`
+	NPUPort               uint16         `json:"npu_port,omitempty"`
 	ProfileIndent         int            `json:"profile_indent,omitempty"`
 	ProfileInterval       units.Duration `json:"profile_interval,omitempty"`
 	HeaderBytes           units.ByteSize `json:"header_bytes,omitempty"`
@@ -78,6 +95,18 @@ func (settings Runtime) WithDefaults() Runtime {
 		defaultOllamaStartup       = units.Duration(30 * time.Second)
 		defaultOllamaInterval      = units.Duration(200 * time.Millisecond)
 	)
+	settings.Quiet = cmp.Or(settings.Quiet, new(false))
+	settings.RequestUsage = cmp.Or(settings.RequestUsage, new(false))
+	settings.CLIResponses = cmp.Or(settings.CLIResponses, new(false))
+	settings.CLIShowRoute = cmp.Or(settings.CLIShowRoute, new(false))
+	settings.StatusJSON = cmp.Or(settings.StatusJSON, new(false))
+	settings.StatusCosts = cmp.Or(settings.StatusCosts, new(false))
+	settings.CacheJSON = cmp.Or(settings.CacheJSON, new(false))
+	settings.CacheDocuments = cmp.Or(settings.CacheDocuments, new(false))
+	settings.WorkflowOutput = cmp.Or(settings.WorkflowOutput, "console")
+	settings.WorkflowDebug = cmp.Or(settings.WorkflowDebug, new(false))
+	settings.NPUTokens = cmp.Or(settings.NPUTokens, npu.DefaultTokens)
+	settings.NPUPort = cmp.Or(settings.NPUPort, npu.DefaultPort)
 	settings.ProfileIndent = cmp.Or(settings.ProfileIndent, profile.DefaultIndent)
 	settings.ProfileInterval = cmp.Or(settings.ProfileInterval, units.Duration(time.Second))
 	settings.HeaderBytes = cmp.Or(settings.HeaderBytes, http.DefaultMaxHeaderBytes)
@@ -136,6 +165,32 @@ func (settings Runtime) WithDefaults() Runtime {
 
 func (settings Runtime) Validate() error {
 	settings = settings.WithDefaults()
+	if *settings.Quiet && *settings.RequestUsage {
+		return errors.New("runtime.quiet and runtime.request_usage are mutually exclusive")
+	}
+
+	if settings.StatusWatch < 0 {
+		return errors.New("runtime.status_watch cannot be negative")
+	}
+
+	if settings.WorkflowDirectory != "" && !filepath.IsAbs(settings.WorkflowDirectory) {
+		return errors.New("runtime.workflow_directory must be an absolute path")
+	}
+
+	if strings.TrimSpace(settings.WorkflowTeam) != settings.WorkflowTeam || strings.ContainsAny(settings.WorkflowTeam, "\r\n") {
+		return errors.New("runtime.workflow_team must be a single trimmed name")
+	}
+
+	switch settings.WorkflowOutput {
+	case "console", "json", "quiet":
+	default:
+		return errors.New("runtime.workflow_output must be console, json or quiet")
+	}
+
+	if settings.NPUTokens < 1 {
+		return errors.New("runtime.npu_tokens must be positive")
+	}
+
 	if settings.BusyStatus != http.StatusServiceUnavailable && settings.BusyStatus != http.StatusTooManyRequests {
 		return errors.New("runtime.busy_status must be 503 or 429")
 	}

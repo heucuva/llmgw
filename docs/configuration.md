@@ -1,6 +1,6 @@
 # Configuration
 
-[Home](../README.md) | [Profiles](#profile-files) | [Pools](#pools-and-overrides) | [Templates](#model-templates) | [Cooldowns](#cooldowns-and-schedules) | [Token budgets](#token-budgets) | [Runtime](#runtime-overrides)
+[Home](../README.md) | [Profiles](#profile-files) | [Pools](#pools-and-overrides) | [Templates](#model-templates) | [Cooldowns](#cooldowns-and-schedules) | [Token budgets](#token-budgets) | [Costs](#cost-estimates) | [Runtime](#runtime-overrides)
 
 A **model** describes one upstream registration. A **pool** groups models
 that can handle a workload. A **member** connects a registration to a pool
@@ -74,12 +74,82 @@ To update your separate copy and run it on a free loopback port:
 Use the same `-c` path with `cli` and `status`. When editing a running
 gateway, check which changes [require approval or restart](operations.md#reloading-profiles).
 
+## Cost estimates
+
+Tracking is off by default. Add a top-level `costs` section to the profile
+or replace the entire section with `setup --costs JSON`. Use your provider's
+prices **per million tokens**, not the total charges on a bill. Keep only
+registered model names or upstream `model` IDs used by your profile.
+
+The [OpenAI Standard example](../examples/openai/costs.json) contains the
+value of `costs` for GPT-6 Luna, GPT-6.1 Terra, GPT-6.2 Sol and GPT-6.3 Astra.
+It uses [OpenAI's published rates](https://developers.openai.com/api/docs/pricing#text-tokens)
+as of 2026-12-30 and an example $100 budget. Rates are not fetched at runtime.
+Review them for your service tier and any provider discounts or premiums.
+For a profile with just Astra, the equivalent YAML is:
+
+```yaml
+costs:
+  enabled: true
+  currency: USD
+  monthly_budget: 100
+  per_million:
+    gpt-6.3-astra:
+      input: 8.00
+      cached_input: 0.40
+      cache_write: 10.00
+      cache_write_12h: 20.00
+      output: 40.00
+  long_context:
+    above_input_tokens: 272000
+    per_million:
+      gpt-6.3-astra:
+        input: 16.00
+        cached_input: 0.80
+        cache_write: 20.00
+        cache_write_12h: 40.00
+        output: 60.00
+```
+
+- `currency` defaults to `USD`. Use one three-letter uppercase code for all
+  rates and the budget. There is no currency conversion. `monthly_budget`
+  defaults to zero (no budget) and never blocks requests.
+- An upstream ID can price several registrations. A registration's own rate
+  card replaces the upstream card in full within each table. A zero rate means
+  free. Tokens with an omitted rate appear as **unpriced** and do not contribute
+  to the estimate.
+- Optional `long_context` selects a different card when total reported input,
+  including cache reads and writes, exceeds `above_input_tokens`. At exactly
+  272,000 input tokens the example uses the base rates. At 272,001 it uses the
+  long rates for **all** input and output in that call. Models without a long
+  card keep their base rates. This setting does not change input limits.
+- Chat and Responses use reported prompt/input and completion/output totals.
+  In `prompt_tokens_details` or `input_tokens_details`, `cached_tokens` are
+  reads. OpenAI's [cache write breakdown](https://developers.openai.com/api/docs/guides/prompt-caching#monitor-cache-performance)
+  splits `cache_write_tokens` into `cache_write_tokens_details.ttl_30m_tokens`
+  and `ttl_12h_tokens`. These use `cache_write` and `cache_write_12h`
+  respectively. The split must sum to the write total, which is not charged
+  again. Without the split, `cache_write_tokens` uses `cache_write` and the
+  optional separate `cache_write_tokens_12h` uses `cache_write_12h`.
+  Only remaining input uses `input`. Reported output includes reasoning once.
+- Without these details all reported input uses `input`. A provider that
+  reports cache writes differently, bills tools separately or applies discounts
+  may produce a different invoice. For streaming Chat workers that support it,
+  `runtime.request_usage: true` requests usage in the stream.
+
+See [tracking period and coverage](operations.md#estimated-costs) before
+comparing a partial month with a provider bill.
+
 ## Runtime overrides
 
 The optional `runtime` and `planner` mappings accept partial overrides. Use
 `setup --runtime JSON` and `setup --planner JSON` to update them. Generate a
 separate profile with `setup --explicit-defaults --output PATH` for commented
 defaults in YAML or expanded values in JSON. See [reloading profiles](operations.md#reloading-profiles).
+An explicit command flag wins over its profile default, including explicit
+`false` for boolean flags. A partial `--planner` update preserves omitted
+compaction settings, including nested pool restrictions. A supplied list
+replaces that list in full.
 
 ```yaml
 runtime:
@@ -94,6 +164,13 @@ planner:
 
 | Runtime settings | Defaults and use |
 | --- | --- |
+| `quiet`, `request_usage` | Both `false`. Suppress serve request logs or request usage from streaming Chat workers. Mutually exclusive. |
+| `cli_responses`, `cli_show_route` | Both `false`. Use Responses instead of Chat or show routing details in `cli`. |
+| `status_json`, `status_costs`, `status_watch` | Full text status and a single snapshot. Set `status_json: true` for JSON, `status_costs: true` for costs only, and a positive interval such as `status_watch: 5s` for shell polling. Omit the interval to disable polling. |
+| `cache_json`, `cache_documents` | Both `false`. Default to JSON output or a document inventory instead of file ranges. Explicit `--view` and `--contents` select one entry. |
+| `workflow_directory`, `workflow_team` | Optional absolute CLI project directory and default team. The team also applies to enabled console workflows. These settings do not enable console execution or grant project trust. |
+| `workflow_output`, `workflow_debug` | `console` (also `json` or `quiet`) and `false` for [workflow commands](workflows.md). |
+| `npu_tokens`, `npu_port` | `128` and `11435` for [standalone NPU commands](npu.md#standalone-prompts-and-http) with an explicit `--config`. |
 | `request_timeout`, `probe_timeout`, `retry_after` | 15m inference and CLI deadline, 3s CLI probe/status deadline, 1s busy response hint (rounded up to HTTP seconds). Nested deadlines cannot extend their parent. |
 | `progress_interval` | `5s` between [agent progress](clients.md#agent-progress) events, minimum `1s`. Applies to new subscriptions. Each connection lasts at most `request_timeout`. |
 | `busy_status` | HTTP `503` for unavailable gateway capacity. Set to `429` only for clients that require it. |
@@ -113,6 +190,11 @@ planner:
 | `help_width`, `profile_indent` | 80 columns when terminal sizing is unavailable, 2 spaces when setup writes JSON/YAML. |
 | `ollama_port`, `ollama_binary` | Loopback port 11434; optional absolute executable path instead of portable installation/PATH detection. Set the managed model URLs to the matching port. |
 | `ollama_startup`, `ollama_interval`, `ollama_timeout` | 30s startup window, 200ms polling interval, 1s probe timeout. |
+
+`api_keys.default_duration` sets the [new listener key lifetime](security.md#manage-keys-and-unlock-slots)
+(`30d`). `admin.workflow_approval_timeout` sets the console's single-use
+workflow approval lifetime (`5m`). These belong to their respective sections,
+not `runtime`.
 
 On Windows, `api_keys.retry_window` (2s), `first_delay` (10ms) and `max_delay`
 (160ms) control retries for sharing failures during atomic replacement. These
@@ -504,8 +586,13 @@ pools:
 ```
 
 Each pool looks up the original Chat `reasoning_effort` or Responses
-`reasoning.effort` once. Unmapped inputs pass through. Use `default` as an
-input key for omitted or null effort; otherwise existing worker defaults apply.
+`reasoning.effort` once. For compatibility, `/v1/responses` also accepts
+top-level `reasoning_effort`. The gateway moves it into `reasoning.effort`
+before routing and token counting, preserving options such as `reasoning.summary`.
+If both fields have non-null values, they must agree or the gateway returns HTTP 400.
+
+Unmapped inputs pass through. Use `default` as an input key for omitted or
+null effort; otherwise existing worker defaults apply.
 The accepted levels are `none`, `off`, `minimal`, `low`, `medium`, `high`,
 `xhigh`, and `max`. Use the exact output names the provider accepts and
 advertise them in the model's `reasoning_efforts`. For example, a provider
@@ -587,6 +674,26 @@ separate check. Leave room for [client-side estimation differences](clients.md#v
   pass. Set `planner.compaction.on_input_overflow`
   to `false` to keep full history on every attempt.
 
+  `planner.compaction.specialist_escalation.enabled: true` authorizes potentially
+  billable [specialist edits](planning.md#specialist-summaries) to an encrypted
+  temporary context file after local compaction fails. It is off by default.
+  Within `specialist_escalation`, `pools` defaults to `[exceptional]` and
+  sets the complete destination order. `allowed_source_pools` and
+  `denied_source_pools` filter requesting pools. `allowed_destination_pools`
+  and `denied_destination_pools` filter receiving pools. An empty allowlist
+  blocks all; `null` leaves the filter unset. `local_only` excludes remote
+  editors. `max_edits` (16) limits replacements across the session.
+  `max_edits_per_round` limits replacements in one reply and defaults to
+  `max_edits`. `max_edit_rounds` (4) limits calls, including read-only rounds.
+  Override `summary_prompt`, `omission` and `overflow_message`
+  directly under `compaction`; `edit_protocol`, `summary_label` and
+  `summary_marker` belong under `specialist_escalation`.
+  Older profiles with flat `escalate`,
+  `max_edits` and `max_edit_rounds` still load, but cannot mix those keys
+  with the nested block. Saving a profile writes the nested form.
+  A finished copy adds a recount on the original worker before any switch,
+  even with `retry_context: false`.
+
   If the request still cannot fit, `runtime.retry_context` lets llmgw release
   the slot and try the **original history** on another eligible worker for
   the same workload, using its own counter, reserves, effort mapping and limits.
@@ -596,7 +703,7 @@ separate check. Leave room for [client-side estimation differences](clients.md#v
   be verified in advance. Its output cap still applies.
 
   Ordinary work follows the configured pool order and selection strategies.
-  A context rejection alone never promotes work to the exceptional pool.
+  A context rejection never promotes the original generation to the exceptional pool.
   Planner and exceptional turns stay in their respective pools. A resumed
   component can move if its updated history no longer fits; provider-specific
   replay stays with the original model. Watchdog retries stay restricted to

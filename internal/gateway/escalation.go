@@ -18,7 +18,7 @@ func (workers *pool) evaluateEscalation(ctx context.Context, classifier Endpoint
 		return err
 	}
 
-	facts, answer := needs.inspectEscalation(raw, text, int(limits.SampleRunes))
+	facts, answer := needs.inspectEscalation(raw, text, limits)
 	facts.requestFacts, facts.Label = judge.requestFacts, string(work)
 	if workers.policy.responseLoop.Enabled() {
 		var compact bytes.Buffer
@@ -89,10 +89,10 @@ func (needs *requirements) scopedDigest(data []byte) [sha256.Size]byte {
 	return result
 }
 
-func (needs *requirements) inspectEscalation(raw json.RawMessage, text string, limit int) (routingFacts, string) {
+func (needs *requirements) inspectEscalation(raw json.RawMessage, text string, limits ClassifierLimits) (routingFacts, string) {
 	task := userRequest(text)
 	needs.taskID = needs.scopedDigest([]byte(task))
-	facts := routingFacts{Text: sample(task, limit)}
+	facts := routingFacts{Text: limits.sample(task)}
 	facts.Runes = utf8.RuneCountInString(facts.Text)
 	var messages []openai.ChatMessage
 	if json.Unmarshal(raw, &messages) != nil || len(messages) == 0 {

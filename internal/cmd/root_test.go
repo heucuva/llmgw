@@ -26,12 +26,12 @@ import (
 )
 
 func TestKeyDurationUnits(t *testing.T) {
-	if duration, err := keyDuration("2 DAYS 1 hour"); err != nil || duration != 49*time.Hour {
+	if duration, err := apikey.ParseLifetime("2 DAYS 1 hour"); err != nil || duration != 49*time.Hour {
 		t.Fatalf("key duration: %v, %v", duration, err)
 	}
 
 	for _, invalid := range []string{"never", "0 days", "1.5d", "999 ms", "1 month"} {
-		if _, err := keyDuration(invalid); err == nil {
+		if _, err := apikey.ParseLifetime(invalid); err == nil {
 			t.Errorf("accepted invalid key duration %q", invalid)
 		}
 	}
@@ -41,6 +41,7 @@ func TestWorkflowCommands(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "profile.json")
 	config := gateway.DefaultConfig()
+	config.Runtime.WorkflowDirectory, config.Runtime.WorkflowOutput = dir, "json"
 	if err := config.Save(path); err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +50,7 @@ func TestWorkflowCommands(t *testing.T) {
 		root := newRoot()
 		var result strings.Builder
 		root.SetOut(&result)
-		root.SetArgs(append([]string{"-c", path}, append(args, "--dir", dir, "--output", "json")...))
+		root.SetArgs(append([]string{"-c", path}, args...))
 		err := root.ExecuteContext(t.Context())
 		return result.String(), err
 	}
@@ -66,6 +67,10 @@ func TestWorkflowCommands(t *testing.T) {
 		t.Fatalf("dry run: %s %v", text, err)
 	}
 
+	if text, err := invoke("workflows", "--output", "quiet"); err != nil || text != "" {
+		t.Fatalf("explicit workflow output did not override the profile: %q, %v", text, err)
+	}
+
 	if _, err := invoke("runs", "list"); err == nil {
 		t.Fatal("expected keyless history error")
 	}
@@ -74,7 +79,7 @@ func TestWorkflowCommands(t *testing.T) {
 func TestKeyCommands(t *testing.T) {
 	dir := t.TempDir()
 	config := gateway.DefaultConfig()
-	config.APIKeys = &apikey.Config{Vault: filepath.Join(dir, "keys"), UnlockFile: filepath.Join(dir, "secret")}
+	config.APIKeys = &apikey.Config{Vault: filepath.Join(dir, "keys"), UnlockFile: filepath.Join(dir, "secret"), DefaultDuration: "11d"}
 	config.ExplicitDefaults = true
 	path := filepath.Join(dir, "profile.yaml")
 	if err := config.Save(path); err != nil {
@@ -102,7 +107,7 @@ func TestKeyCommands(t *testing.T) {
 		t.Fatalf("unexpected upgrade result: %s", result)
 	}
 
-	if _, err := keyDuration("never"); err == nil {
+	if _, err := apikey.ParseLifetime("never"); err == nil {
 		t.Fatal("never should not be accepted as a duration")
 	}
 
@@ -129,7 +134,7 @@ func TestKeyCommands(t *testing.T) {
 	run("create", "laptop", "--user", "alice")
 	owned := run("list", "--user", "alice")
 	if !strings.Contains(owned, "USERNAME") || strings.Count(owned, "alice") != 2 || strings.Contains(owned, "bob") ||
-		!strings.Contains(owned, "7d") || !strings.Contains(owned, "laptop") || strings.Contains(owned, client) {
+		!strings.Contains(owned, "7d") || !strings.Contains(owned, "11d") || !strings.Contains(owned, "laptop") || strings.Contains(owned, client) {
 		t.Fatal("incorrect filtered admin key list")
 	}
 
@@ -265,7 +270,12 @@ func testServeLifecycle(t *testing.T, mode string) {
 	defer reader.Close()
 	root.SetIn(strings.NewReader(""))
 	root.SetErr(writer)
-	root.SetArgs([]string{"--config", path, "serve", mode, "--web-port", "0"})
+	args := []string{"--config", path, "serve", mode, "--web-port", "0"}
+	if mode == "--web" {
+		args = append(args, "--workflow-dir", dir)
+	}
+
+	root.SetArgs(args)
 	done := make(chan error, 1)
 	go func() {
 		done <- root.ExecuteContext(ctx)
@@ -332,6 +342,24 @@ func testServeLifecycle(t *testing.T, mode string) {
 				rejected.Body.Close()
 				if rejected.StatusCode != http.StatusConflict {
 					t.Fatal("accepted a restart without a readable profile")
+				}
+
+				if mode == "--web" {
+					changed := config
+					changed.Runtime.WorkflowTeam = "another-team"
+					if err := changed.Save(path); err != nil {
+						t.Fatal(err)
+					}
+
+					rejected, err = http.DefaultClient.Do(check)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					rejected.Body.Close()
+					if rejected.StatusCode != http.StatusConflict {
+						t.Fatal("accepted an inference-only restart with a changed console team")
+					}
 				}
 
 				if err := os.Rename(path+".offline", path); err != nil {
@@ -844,6 +872,10 @@ func TestSetupPlanner(t *testing.T) {
 	path := filepath.Join(dir, "profile.yaml")
 	config := gateway.DefaultConfig()
 	config.ExplicitDefaults = true
+	config.Planner.Compaction.SpecialistEscalation = gateway.SpecialistEscalation{
+		Enabled: new(true), Pools: []string{"standard", "exceptional"}, MaxEditsPerRound: 2,
+		DeniedSourcePools: []string{"simple"}, AllowedDestinationPools: []string{},
+	}
 	config.APIKeys = &apikey.Config{Vault: filepath.Join(dir, "vault"), UnlockFile: filepath.Join(dir, "unlock")}
 	if err := config.Save(path); err != nil {
 		t.Fatal(err)
@@ -851,7 +883,7 @@ func TestSetupPlanner(t *testing.T) {
 
 	root := newRoot()
 	root.SetArgs([]string{"-c", path, "setup", "--pool", `{"name":"planner","members":[{"model":"local"}]}`,
-		"--planner", `{"mode":"adaptive","workflows":{"standard":"parallel"},"role_routes":{"research":"simple"}}`,
+		"--planner", `{"mode":"adaptive","workflows":{"standard":"parallel"},"role_routes":{"research":"simple"},"compaction":{"specialist_escalation":{"max_edits":5}}}`,
 		"--planner-cache", `{"quota_bytes":"1 mib","lru_percent":75,"idle_ttl":"10 minutes","snapshots_per_plan":"full"}`})
 	root.SetOut(io.Discard)
 	if err := root.ExecuteContext(t.Context()); err != nil {
@@ -873,6 +905,12 @@ func TestSetupPlanner(t *testing.T) {
 
 	if updated.Planner.Mode != "adaptive" || updated.Planner.Workflows[gateway.Standard] != "parallel" || updated.Planner.RoleRoutes["research"] != gateway.Simple {
 		t.Fatal("adaptive planner settings did not survive setup")
+	}
+
+	want := config.Planner.Compaction.SpecialistEscalation
+	want.MaxEdits = 5
+	if !reflect.DeepEqual(updated.Planner.Compaction.SpecialistEscalation, want) {
+		t.Fatal("setup --planner changed the specialist pool order, restrictions or per-round limit")
 	}
 
 	updated.PlannerCache.LRUPercent = 101
@@ -934,7 +972,7 @@ func TestAdminSetup(t *testing.T) {
 	path := filepath.Join(dir, "config.yaml")
 	keyPath := filepath.Join(dir, "admin.key")
 	settings, err := json.Marshal(map[string]any{
-		"mode": "vault", "session_ttl": "9m", "web_port": 0,
+		"mode": "vault", "session_ttl": "9m", "web_port": 0, "workflow_approval_timeout": "8m",
 		"vault": apikey.Config{Vault: filepath.Join(dir, "admin.vault"), UnlockFile: filepath.Join(dir, "admin.unlock")},
 	})
 	if err != nil {
@@ -969,6 +1007,16 @@ func TestAdminSetup(t *testing.T) {
 	config, err := gateway.Load(path)
 	if err != nil || config.Admin == nil || time.Duration(config.Admin.SessionTTL) != 9*time.Minute || *config.Admin.WebPort != 0 {
 		t.Fatalf("admin settings did not round trip: %v", err)
+	}
+
+	if time.Duration(config.Admin.WorkflowApprovalTimeout) != 8*time.Minute {
+		t.Fatal("workflow approval timeout did not survive setup")
+	}
+
+	invalid := *config.Admin
+	invalid.WorkflowApprovalTimeout = -1
+	if invalid.Validate(nil) == nil {
+		t.Fatal("accepted a negative approval timeout")
 	}
 
 	config.APIKeys = &apikey.Config{Vault: filepath.Join(dir, "client.vault"), UnlockFile: filepath.Join(dir, "client.unlock")}

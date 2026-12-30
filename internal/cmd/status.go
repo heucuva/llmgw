@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -16,11 +17,11 @@ import (
 )
 
 func (application *app) status() *cobra.Command {
-	var asJSON bool
+	var asJSON, costs bool
 	var watch time.Duration
 	cmd := &cobra.Command{
 		Use:   "status",
-		Short: "Show gateway traffic, latency, tokens and capacity",
+		Short: "Show gateway traffic, latency, tokens, costs and capacity",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if watch < 0 {
@@ -32,20 +33,29 @@ func (application *app) status() *cobra.Command {
 				return err
 			}
 
+			settings := chat.settings.WithDefaults()
+			interval := watch
+			if application.chat == nil && !cmd.Flags().Changed("watch") {
+				interval = time.Duration(settings.StatusWatch)
+			}
+
+			jsonOutput := asJSON || !cmd.Flags().Changed("json") && *settings.StatusJSON
+			costsOnly := costs || !cmd.Flags().Changed("costs") && *settings.StatusCosts
 			for {
-				if err := chat.readStatus(cmd.Context(), cmd.OutOrStdout(), asJSON); err != nil || watch == 0 {
+				if err := chat.readStatus(cmd.Context(), cmd.OutOrStdout(), jsonOutput, costsOnly); err != nil || interval == 0 {
 					return err
 				}
 
 				select {
 				case <-cmd.Context().Done():
 					return nil
-				case <-time.After(watch):
+				case <-time.After(interval):
 				}
 			}
 		},
 	}
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Print the full snapshot as JSON")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Print the selected snapshot as JSON")
+	cmd.Flags().BoolVar(&costs, "costs", false, "Show estimated costs by model and line item")
 	if application.chat == nil {
 		cmd.Flags().String("api-key-file", "", "Read the listener token from a private text file instead of prompting")
 		cmd.Flags().DurationVar(&watch, "watch", 0, "Repeat in the shell at this interval (e.g. 5s)")
@@ -99,7 +109,7 @@ func (chat *conversation) readSnapshot(ctx context.Context, path string, result 
 	return nil
 }
 
-func (chat *conversation) readStatus(ctx context.Context, out io.Writer, asJSON bool) error {
+func (chat *conversation) readStatus(ctx context.Context, out io.Writer, asJSON, costs bool) error {
 	var status gateway.Status
 	if err := chat.readSnapshot(ctx, "status", &status); err != nil {
 		return err
@@ -109,11 +119,85 @@ func (chat *conversation) readStatus(ctx context.Context, out io.Writer, asJSON 
 		return errors.New("invalid gateway status response")
 	}
 
+	if costs {
+		if asJSON {
+			return json.NewEncoder(out).Encode(status.Costs)
+		}
+
+		return writeCosts(out, status.Costs)
+	}
+
 	if asJSON {
 		return json.NewEncoder(out).Encode(status)
 	}
 
 	return writeStatus(out, status)
+}
+
+func costAmount(amount float64, tokens, unpriced, missing int64) string {
+	if tokens == 0 && missing > 0 {
+		return "unavailable"
+	}
+
+	if tokens > 0 && tokens == unpriced {
+		return "unpriced"
+	}
+
+	if amount > 0 && amount < 0.01 {
+		return strconv.FormatFloat(amount, 'g', 4, 64)
+	}
+
+	return fmt.Sprintf("%.2f", amount)
+}
+
+func costSummary(report *gateway.CostReport) string {
+	summary := fmt.Sprintf("Estimated cost (%s) since %s: %s",
+		cleanText(report.Currency),
+		time.Unix(report.Since, 0).UTC().Format("2006-01-02 15:04 UTC"),
+		costAmount(report.Estimated, report.Tokens, report.UnpricedTokens, report.MissingUsage))
+	if report.MonthlyBudget > 0 {
+		summary += fmt.Sprintf(" / %.2f monthly budget", report.MonthlyBudget)
+	}
+
+	if report.UnpricedTokens > 0 || report.MissingUsage > 0 {
+		summary += fmt.Sprintf(" | %d unpriced tokens | %d calls without usage", report.UnpricedTokens, report.MissingUsage)
+	}
+
+	return summary
+}
+
+func writeCosts(out io.Writer, report *gateway.CostReport) error {
+	if report == nil {
+		_, err := fmt.Fprintln(out, "Cost tracking is disabled. Set costs.enabled and costs.per_million in the gateway profile.")
+		return err
+	}
+
+	fmt.Fprintln(out, costSummary(report))
+	table := tabwriter.NewWriter(out, 0, 0, 3, ' ', 0)
+	fmt.Fprintln(table, "MODEL\tCALLS\tNO USAGE\tTOKENS\tUNPRICED\tESTIMATE")
+	for _, model := range report.Models {
+		fmt.Fprintf(table, "%s\t%d\t%d\t%d\t%d\t%s\n",
+			cleanText(model.Name),
+			model.Calls,
+			model.MissingUsage,
+			model.Tokens,
+			model.UnpricedTokens,
+			costAmount(model.Estimated, model.Tokens, model.UnpricedTokens, model.MissingUsage))
+	}
+
+	fmt.Fprintln(table, "\nMODEL\tLINE ITEM\tTOKENS\tUNPRICED\tESTIMATE")
+	for _, model := range report.Models {
+		for _, line := range model.Lines {
+			fmt.Fprintf(table, "%s\t%s\t%d\t%d\t%s\n",
+				cleanText(model.Name),
+				cleanText(strings.ReplaceAll(line.Item, "_", " ")),
+				line.Tokens,
+				line.UnpricedTokens,
+				costAmount(line.Estimated, line.Tokens, line.UnpricedTokens, 0))
+		}
+	}
+
+	return table.Flush()
 }
 
 func writeStatus(out io.Writer, status gateway.Status) error {
@@ -138,6 +222,10 @@ func writeStatus(out io.Writer, status gateway.Status) error {
 		status.InputTokens,
 		status.OutputTokens,
 		status.OutputRate)
+	if status.Costs != nil {
+		fmt.Fprintln(out, costSummary(status.Costs))
+	}
+
 	fmt.Fprintf(out, "Capacity: %d busy responses | %d planner recoveries\n",
 		status.GatewayBusy,
 		status.CapacityRecoveries)

@@ -1,0 +1,311 @@
+package gateway
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"time"
+)
+
+const (
+	defaultCurrency = "USD"
+	priceUnit       = 1_000_000
+)
+
+type CostPolicy struct {
+	Enabled       bool                  `json:"enabled"`
+	Currency      string                `json:"currency"`
+	MonthlyBudget float64               `json:"monthly_budget"`
+	PerMillion    map[string]TokenRates `json:"per_million"`
+	LongContext   *LongContextRates     `json:"long_context,omitempty"`
+}
+
+type LongContextRates struct {
+	AboveInputTokens int64                 `json:"above_input_tokens"`
+	PerMillion       map[string]TokenRates `json:"per_million"`
+}
+
+type TokenRates struct {
+	Input         *float64 `json:"input,omitempty"`
+	CachedInput   *float64 `json:"cached_input,omitempty"`
+	CacheWrite    *float64 `json:"cache_write,omitempty"`
+	CacheWrite12h *float64 `json:"cache_write_12h,omitempty"`
+	Output        *float64 `json:"output,omitempty"`
+}
+
+func (policy CostPolicy) withDefaults() CostPolicy {
+	policy.Currency = cmp.Or(policy.Currency, defaultCurrency)
+	if policy.PerMillion == nil {
+		policy.PerMillion = make(map[string]TokenRates)
+	}
+
+	return policy
+}
+
+func (policy CostPolicy) validate(models []Model) error {
+	if len(policy.Currency) != 3 || strings.Trim(policy.Currency, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" {
+		return errors.New("costs.currency must be a three-letter uppercase currency code")
+	}
+
+	if policy.MonthlyBudget < 0 || math.IsNaN(policy.MonthlyBudget) || math.IsInf(policy.MonthlyBudget, 0) {
+		return errors.New("costs.monthly_budget must be finite and nonnegative")
+	}
+
+	known := make(map[string]bool)
+	for _, model := range models {
+		known[model.Name], known[model.Model] = true, true
+	}
+
+	if err := validateRates("costs.per_million", policy.PerMillion, known); err != nil {
+		return err
+	}
+
+	if long := policy.LongContext; long != nil {
+		if long.AboveInputTokens <= 0 || len(long.PerMillion) == 0 {
+			return errors.New("costs.long_context requires a positive above_input_tokens and at least one per_million rate card")
+		}
+
+		return validateRates("costs.long_context.per_million", long.PerMillion, known)
+	}
+
+	return nil
+}
+
+func validateRates(field string, cards map[string]TokenRates, known map[string]bool) error {
+	for name, rates := range cards {
+		if name == "" || !known[name] {
+			return fmt.Errorf("%s: unknown model %q", field, name)
+		}
+
+		for _, price := range []*float64{rates.Input, rates.CachedInput, rates.CacheWrite, rates.CacheWrite12h, rates.Output} {
+			if price != nil && (*price < 0 || math.IsNaN(*price) || *price > math.MaxFloat64/math.MaxInt64) {
+				return fmt.Errorf("%s.%s: rates must be finite, nonnegative and fit the token range", field, name)
+			}
+		}
+	}
+
+	return nil
+}
+
+type costTokens struct {
+	input, cached, writes, writes12h, output int64
+}
+
+func (usage *tokenUsage) billableTokens() (costTokens, bool) {
+	if usage == nil {
+		return costTokens{}, false
+	}
+
+	tokens := costTokens{
+		input:  int64(cmp.Or(usage.PromptTokens, usage.InputTokens)),
+		output: int64(cmp.Or(usage.CompletionTokens, usage.OutputTokens)),
+	}
+	if tokens.input < 0 || tokens.output < 0 || tokens == (costTokens{}) {
+		return costTokens{}, false
+	}
+
+	if details := cmp.Or(usage.PromptDetails, usage.InputDetails); details != nil {
+		tokens.cached, tokens.writes, tokens.writes12h = details.CachedTokens, details.CacheWriteTokens, details.CacheWriteTokens12h
+		if split := details.CacheWriteDetails; split != nil {
+			if split.TTL30mTokens < 0 || split.TTL30mTokens > tokens.writes || tokens.writes-split.TTL30mTokens != split.TTL12hTokens {
+				return costTokens{}, false
+			}
+
+			tokens.writes, tokens.writes12h = split.TTL30mTokens, split.TTL12hTokens
+		}
+
+		for _, count := range []int64{tokens.cached, tokens.writes, tokens.writes12h} {
+			if count < 0 || count > tokens.input {
+				return costTokens{}, false
+			}
+
+			tokens.input -= count
+		}
+	}
+
+	return tokens, true
+}
+
+type CostTotals struct {
+	Calls          int64   `json:"calls"`
+	MissingUsage   int64   `json:"missing_usage"`
+	Tokens         int64   `json:"tokens"`
+	UnpricedTokens int64   `json:"unpriced_tokens"`
+	Estimated      float64 `json:"estimated"`
+}
+
+type CostLine struct {
+	Item           string  `json:"item"`
+	Tokens         int64   `json:"tokens"`
+	UnpricedTokens int64   `json:"unpriced_tokens"`
+	Estimated      float64 `json:"estimated"`
+}
+
+type ModelCost struct {
+	CostTotals
+	Name  string     `json:"name"`
+	Lines []CostLine `json:"lines"`
+}
+
+type CostReport struct {
+	CostTotals
+	Currency      string      `json:"currency"`
+	MonthlyBudget float64     `json:"monthly_budget"`
+	Since         int64       `json:"since"`
+	Models        []ModelCost `json:"models"`
+}
+
+type costLedger struct {
+	currency    string
+	budget      float64
+	registered  []string
+	rates       map[string]TokenRates
+	longContext *LongContextRates
+	since       time.Time
+	models      map[string]*ModelCost
+}
+
+func newCostLedger(config Config) *costLedger {
+	if !config.Costs.Enabled {
+		return nil
+	}
+
+	policy := config.Costs.withDefaults()
+	resolve := func(cards map[string]TokenRates) map[string]TokenRates {
+		rates := make(map[string]TokenRates, len(config.Models))
+		for _, model := range config.Models {
+			if price, ok := cards[model.Name]; ok {
+				rates[model.Name] = price
+			} else if price, ok := cards[model.Model]; ok {
+				rates[model.Name] = price
+			}
+		}
+
+		return rates
+	}
+
+	ledger := &costLedger{
+		currency: policy.Currency, budget: policy.MonthlyBudget, rates: resolve(policy.PerMillion),
+		since: time.Now().UTC(), models: make(map[string]*ModelCost),
+	}
+	for _, model := range config.Models {
+		ledger.registered = append(ledger.registered, model.Name)
+	}
+
+	if long := policy.LongContext; long != nil {
+		ledger.longContext = &LongContextRates{AboveInputTokens: long.AboveInputTokens, PerMillion: resolve(long.PerMillion)}
+	}
+
+	return ledger
+}
+
+func (stats *statistics) inheritCosts(previous *statistics, next *costLedger) {
+	previous.mu.Lock()
+	defer previous.mu.Unlock()
+	if prior := previous.costs; prior != nil && next != nil && prior.currency == next.currency {
+		next.since, next.models = prior.since, prior.models
+		previous.costs = nil
+	} else if stats == previous && prior != nil {
+		for index := range stats.minutes {
+			stats.minutes[index].Cost = 0
+		}
+	}
+
+	stats.costs = next
+}
+
+func (ledger *costLedger) rollMonth(now time.Time) {
+	now = now.UTC()
+	if now.Month() != ledger.since.Month() || now.Year() != ledger.since.Year() {
+		ledger.since = time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+		clear(ledger.models)
+	}
+}
+
+func (ledger *costLedger) record(name string, usage *tokenUsage, bin *Minute) {
+	ledger.rollMonth(time.Unix(bin.Time, 0))
+	model := ledger.models[name]
+	if model == nil {
+		model = &ModelCost{Name: name}
+		ledger.models[name] = model
+	}
+
+	model.Calls++
+	tokens, ok := usage.billableTokens()
+	if !ok {
+		model.MissingUsage++
+		return
+	}
+
+	add := func(item string, count int64, rate *float64) {
+		if count == 0 {
+			return
+		}
+
+		index := slices.IndexFunc(model.Lines, func(line CostLine) bool { return line.Item == item })
+		if index < 0 {
+			index = len(model.Lines)
+			model.Lines = append(model.Lines, CostLine{Item: item})
+		}
+
+		line := &model.Lines[index]
+		model.Tokens += count
+		line.Tokens += count
+		if rate == nil {
+			line.UnpricedTokens += count
+			model.UnpricedTokens += count
+			return
+		}
+
+		amount := float64(count) * *rate / priceUnit
+		line.Estimated += amount
+		model.Estimated += amount
+		bin.Cost += amount
+	}
+
+	rates := ledger.rates[name]
+	if long := ledger.longContext; long != nil && int64(cmp.Or(usage.PromptTokens, usage.InputTokens)) > long.AboveInputTokens {
+		if card, ok := long.PerMillion[name]; ok {
+			rates = card
+		}
+	}
+
+	add("input", tokens.input, rates.Input)
+	add("cached_input", tokens.cached, rates.CachedInput)
+	add("cache_write", tokens.writes, rates.CacheWrite)
+	add("cache_write_12h", tokens.writes12h, rates.CacheWrite12h)
+	add("output", tokens.output, rates.Output)
+}
+
+func (ledger *costLedger) snapshot(now time.Time) *CostReport {
+	if ledger == nil {
+		return nil
+	}
+
+	ledger.rollMonth(now)
+	report := &CostReport{Currency: ledger.currency, MonthlyBudget: ledger.budget, Since: ledger.since.Unix(), Models: make([]ModelCost, 0, len(ledger.registered))}
+	for _, name := range ledger.registered {
+		if ledger.models[name] == nil {
+			report.Models = append(report.Models, ModelCost{Name: name})
+		}
+	}
+
+	for _, totals := range ledger.models {
+		model := *totals
+		model.Lines = slices.Clone(model.Lines)
+		report.Models = append(report.Models, model)
+		report.Estimated += model.Estimated
+		report.Calls += model.Calls
+		report.MissingUsage += model.MissingUsage
+		report.Tokens += model.Tokens
+		report.UnpricedTokens += model.UnpricedTokens
+	}
+
+	slices.SortFunc(report.Models, func(left, right ModelCost) int {
+		return cmp.Or(cmp.Compare(right.Estimated, left.Estimated), cmp.Compare(left.Name, right.Name))
+	})
+	return report
+}

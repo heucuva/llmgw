@@ -53,8 +53,8 @@ func (application *app) cli() *cobra.Command {
 				chat.api = gateway.ChatAPI
 				chat.out = cmd.OutOrStdout()
 				chat.status = cmd.ErrOrStderr()
-				chat.showRoute = showRoute
-				if responses {
+				chat.showRoute = showRoute || !cmd.Flags().Changed("show-route") && *chat.settings.CLIShowRoute
+				if responses || !cmd.Flags().Changed("responses") && *chat.settings.CLIResponses {
 					chat.api = gateway.ResponsesAPI
 				}
 

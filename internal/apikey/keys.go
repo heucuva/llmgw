@@ -12,11 +12,31 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/heucuva/llmgw/internal/units"
 )
 
 const prefix = "llmgw_"
+const DefaultDuration = "30d"
 
 var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$`)
+
+func ParseLifetime(text string) (time.Duration, error) {
+	if text == "forever" {
+		return 0, nil
+	}
+
+	lifetime, err := units.ParseDuration(text)
+	if err != nil || lifetime < time.Second {
+		return 0, errors.New("use a duration of at least 1s (e.g. 12h or 30d), or forever")
+	}
+
+	return lifetime, nil
+}
+
+func (store *Store) DefaultDuration() string {
+	return store.config.WithDefaults().DefaultDuration
+}
 
 type Entry struct {
 	Username string    `json:"username,omitempty"`

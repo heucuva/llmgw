@@ -94,41 +94,67 @@ function poolLink(name) {
   return link;
 }
 
-function renderProgress(requests) {
-  byID('live-requests').hidden = !requests.length;
-  if (!requests.length) {
-    byID('progress-rows').replaceChildren();
-    return;
-  }
+const elapsed = ms => ms < 60000 ? duration(ms) : `${Math.floor(ms / 60000)}m ${Math.floor(ms / 1000) % 60}s`;
 
-  const elapsed = ms => ms < 60000 ? duration(ms) : `${Math.floor(ms / 60000)}m ${Math.floor(ms / 1000) % 60}s`;
+function summarizeProgress(requests) {
+  if (!requests.length) return text('progress-summary', 'None in flight');
+  const stages = new Map();
+  let longest = 0;
+  for (const request of requests) {
+    stages.set(request.stage, (stages.get(request.stage) || 0) + 1);
+    longest = Math.max(longest, request.elapsed_ms);
+  }
+  const parts = [...stages.keys()].sort().map(stage => `${number(stages.get(stage))} ${stage.replaceAll('_', ' ')}`);
+  parts.push(`Longest ${elapsed(longest)}`);
+  text('progress-summary', parts.join(' / '));
+}
+
+function renderProgress(requests) {
   const rows = [];
+  const outputLabels = {reasoning: 'Reasoning', response: 'Writing response', tool_call: 'Tool call'};
+  let visible = 0;
+  function matchesTask(task) {
+    return matches('progress-filter', [task.id, task.api, task.stage.replaceAll('_', ' '), outputLabels[task.output_kind], task.pool, task.phase, task.reason]) ||
+      (task.workers || []).some(matchesTask);
+  }
   function addTask(label, task) {
-    const stage = node('span', task.stage.replaceAll('_', ' '));
+    const output = outputLabels[task.output_kind];
+    const stage = node('span', task.stage === 'generating' && output ? output : task.stage.replaceAll('_', ' '));
     stage.className = task.stage === 'queued' ? 'pill waiting' : 'pill';
+    if (task.output_kind === 'reasoning') stage.classList.add('reasoning');
     const details = [];
     if (task.round) details.push(`Round ${number(task.round)}`);
     if (task.phase) details.push(task.phase);
     if (task.pass) details.push(`Pass ${number(task.pass)}`);
+    if (task.reason === 'summary') details.push('Specialist summary');
+    if (output && task.stage !== 'generating') details.push(output);
     if (task.stage === 'queued') {
       details.push(`#${number(task.position)} in queue`, `Waiting ${elapsed(task.queued_ms || 0)}`);
       if (task.reason === 'cooldown') details.push(task.cooldown_ms ? `Cooldown ${elapsed(task.cooldown_ms)}` : 'Cooldown');
       if (task.reason === 'schedule') details.push('Outside schedule');
       if (task.reason === 'capacity') details.push('At capacity');
     }
-    rows.push([label, stage, task.pool ? poolLink(task.pool) : '', details.join(' / '),
+    let received = '';
+    if (task.stage === 'generating' || task.reason === 'summary' || task.received_bytes) {
+      const count = task.received_bytes || 0;
+      received = node('span', `${number(count)} B`);
+      received.title = count ? `${bytes(count)} received from the model in this call` : 'Waiting for the first upstream byte';
+    }
+    rows.push([label, stage, task.pool ? poolLink(task.pool) : '', details.join(' / '), received,
       task.elapsed_ms == null ? '' : elapsed(task.elapsed_ms)]);
     for (const [index, worker] of (task.workers || []).entries()) addTask(node('small', `Worker ${index + 1}`), worker);
   }
   for (const request of requests.toSorted((left, right) => right.elapsed_ms - left.elapsed_ms || left.id.localeCompare(right.id))) {
+    if (!matchesTask(request)) continue;
+    visible++;
     const label = node('span', request.api === 'responses' ? 'Responses' : 'Chat');
-    const id = node('small', request.id.slice(0, 8));
+    const id = node('small', request.id);
     id.className = 'mono';
-    id.title = request.id;
     label.append(' ', id);
     addTask(label, request);
   }
-  table('progress-rows', rows);
+  text('progress-count', visible === requests.length ? `${number(visible)} in flight` : `${number(visible)} of ${number(requests.length)}`);
+  table('progress-rows', rows, requests.length ? 'No matching requests' : 'No live requests');
 }
 
 function renderPoolSummary(pools) {
@@ -261,6 +287,7 @@ function renderDistribution(id, selected) {
 
 function graph(canvas, bins, fields, spark = false) {
   const style = getComputedStyle(canvas);
+  const spending = fields[0][0] === 'cost';
   const color = name => style.getPropertyValue(name).trim();
   const labels = bins.map(bin => clock.format(bin.time * 1000));
   const datasets = fields.map(([field, label, variable = '--accent']) => {
@@ -286,11 +313,12 @@ function graph(canvas, bins, fields, spark = false) {
       interaction: { mode: 'index', intersect: false },
       scales: {
         x: { display: !spark, grid: {display: false}, ticks: {...tick, maxRotation: 0, maxTicksLimit: 6} },
-        y: { display: !spark, beginAtZero: true, suggestedMax: 1, border: {display: false}, grid: { color: color('--rule') },
-          ticks: { ...tick, precision: measured.has(fields[0][0]) ? undefined : 0, maxTicksLimit: 5, callback: value => compact.format(value) } },
+        y: { display: !spark, beginAtZero: true, suggestedMax: spending ? undefined : 1, border: {display: false}, grid: { color: color('--rule') },
+          ticks: { ...tick, precision: spending || measured.has(fields[0][0]) ? undefined : 0, maxTicksLimit: 5,
+            callback: value => spending ? costNumber.format(value) : compact.format(value) } },
       },
       plugins: {
-        tooltip: { enabled: !spark, callbacks: { label: point => `${point.dataset.label}: ${number(+point.parsed.y.toFixed(2))}` } },
+        tooltip: { enabled: !spark, callbacks: { label: point => `${point.dataset.label}: ${spending ? costNumber.format(point.parsed.y) : number(+point.parsed.y.toFixed(2))}` } },
         legend: { display: !spark, position: 'bottom', align: 'start', labels: {
           color: color('--muted'), usePointStyle: true, pointStyle: 'line', boxWidth: 16, font: { family: 'Manrope', size: 12 },
         } },
@@ -435,6 +463,76 @@ export function cacheDetails(file, summary) {
     ['Document lookups', number(summary.lookups)], ['Current file ranges', number(file.ranges)]]);
 }
 
+const costNumber = new Intl.NumberFormat([], {maximumSignificantDigits: 5});
+const costLabels = {input: 'Input', cached_input: 'Cached input', cache_write: 'Cache writes', cache_write_12h: 'Cache writes (12h)', output: 'Output'};
+
+function renderCosts(report, history, home) {
+  if (home) byID('cost-summary').hidden = !report;
+  else byID('cost-report').hidden = !report;
+  if (!report) return;
+
+  const {currency, estimated, monthly_budget: budget, models, unpriced_tokens: unpriced, missing_usage: missing} = report;
+  const normal = new Intl.NumberFormat([], {style: 'currency', currency, minimumFractionDigits: 2, maximumFractionDigits: 2});
+  const small = new Intl.NumberFormat([], {style: 'currency', currency, maximumSignificantDigits: 4});
+  const money = value => value > 0 && value < 0.01 ? small.format(value) : normal.format(value);
+  const amount = row => {
+    if (row.tokens && row.tokens === row.unpriced_tokens) return 'Unpriced';
+    if (!row.tokens && row.missing_usage) return 'Unavailable';
+    return money(row.estimated);
+  };
+  const since = new Date(report.since * 1000);
+  const bins = history.filter(bin => bin.time + 60 > report.since).map(bin => ({time: bin.time, cost: bin.cost || 0}));
+  const over = budget > 0 && estimated > budget;
+  const tracked = since.toLocaleString([], {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'UTC'}) + ' UTC';
+  graph(byID(home ? 'cost-trend' : 'cost-chart'), bins, [['cost', currency, over ? '--danger' : '--accent']], home);
+  if (home) {
+    text('cost-total', amount(report));
+    byID('cost-total').classList.toggle('over-budget', over);
+    byID('cost-partial').hidden = !unpriced && !missing;
+    details('cost-overview', [['Since', tracked], budget ? ['Monthly budget', money(budget)] : ['Priced tokens', number(report.tokens - unpriced)]]);
+    return;
+  }
+
+  text('cost-since', `Tracked since ${tracked}`);
+  text('cost-currency', currency);
+  text('cost-spent', amount(report));
+  text('cost-window', `Last ${number(bins.length)} min`);
+  text('cost-budget', budget ? `of ${money(budget)} monthly budget` : 'No monthly budget');
+  const meter = byID('cost-meter');
+  meter.hidden = !budget;
+  meter.max = budget || 1;
+  meter.value = estimated;
+  meter.setAttribute('aria-valuetext', `${money(estimated)} of ${money(budget)}`);
+  byID('cost-report').classList.toggle('over-budget', over);
+  const coverage = [['Priced tokens', number(report.tokens - unpriced)], ['Unpriced tokens', number(unpriced)],
+    ['Calls without usage', `${number(missing)} of ${number(report.calls)}`]];
+  if (budget) coverage.unshift([over ? 'Over budget' : 'Budget used', over ? money(estimated - budget) : percent(estimated, budget)]);
+  details('cost-coverage', coverage);
+
+  const byModel = byID('cost-models').getAttribute('aria-pressed') === 'true';
+  const columns = ['Model', ...(byModel ? ['Calls', 'No usage'] : ['Line item']), 'Tokens', 'Unpriced tokens', 'Share', 'Estimate'];
+  byID('cost-columns').replaceChildren(...columns.map(title => node('th', title)));
+  const entries = byModel ? models : models.flatMap(model => (model.lines || []).map(line => ({...line, name: model.name})))
+    .sort((left, right) => right.estimated - left.estimated || left.name.localeCompare(right.name));
+  const rows = [];
+  for (const entry of entries) {
+    const item = costLabels[entry.item];
+    if (!matches('cost-filter', [entry.name, item])) continue;
+    const share = node('span');
+    if (estimated && entry.tokens > entry.unpriced_tokens) {
+      const bar = node('progress');
+      bar.max = estimated;
+      bar.value = entry.estimated;
+      bar.setAttribute('aria-hidden', 'true');
+      share.append(bar, percent(entry.estimated, estimated));
+    } else share.append('N/A');
+    rows.push([entry.name, ...(byModel ? [number(entry.calls), number(entry.missing_usage)] : [item]),
+      number(entry.tokens), number(entry.unpriced_tokens), share, amount(entry)]);
+  }
+  text('cost-count', `${number(rows.length)} of ${number(entries.length)}`);
+  table('cost-rows', rows, entries.length ? 'No matching costs' : 'No reported usage');
+}
+
 let lastPage;
 export function resetGraphs() {
   for (const chart of graphs.values()) chart.destroy();
@@ -461,7 +559,7 @@ export function dashboard(status, page, controlling) {
     for (const key of ['completed', 'failed', 'canceled', 'active']) text(key, number(status[key]));
     text('queued', number(queued));
     text('slots', usedSlots({active: used, available}));
-    renderProgress(status.progress || []);
+    if (!byID('live-summary').hidden) summarizeProgress(status.progress || []);
     text('latency', completed ? duration(status.mean_ms) : 'N/A');
     text('percentile', completed ? duration(status.p95_ms) : 'N/A');
     text('first', status.first_output_ms ? duration(status.first_output_ms) : 'N/A');
@@ -476,6 +574,7 @@ export function dashboard(status, page, controlling) {
     graph(byID('latency-trend'), bins, [['mean_ms', 'Mean']], true);
     graph(byID('rate-trend'), bins, [['output_rate', 'Output rate', '--secondary']], true);
     graph(byID('calls-trend'), bins, [['calls', 'Calls', '--failed']], true);
+    renderCosts(status.costs, bins, true);
     renderPoolSummary(pools);
     byID('no-models').hidden = !!models.length;
     byID('model-means').replaceChildren(...models.map(model => {
@@ -484,6 +583,8 @@ export function dashboard(status, page, controlling) {
       return row;
     }));
     renderGraphs(byID('home-charts'), bins, series.slice(0, 2));
+  } else if (page === 'live-requests') {
+    renderProgress(status.progress || []);
   } else if (page === 'models') {
     renderModels(models);
   } else if (page === 'pools') {
@@ -500,6 +601,10 @@ export function dashboard(status, page, controlling) {
     graph(byID('cache-trend'), bins, [['reads_cached', 'Hits'], ['reads_missed', 'Misses', '--secondary']], true);
     details('cache-lookups', [['Hits', number(hits)], ['Misses', number(misses)],
       ['Native conversions', number(status.reads_native || 0)], ['Merged reads', number(status.reads_merged || 0)]]);
+  } else if (page === 'costs') {
+    text('cost-notice', status.costs ? '' : state === 'running' ? 'Cost tracking is disabled' : 'Gateway is not running');
+    if (!status.costs) text('cost-since', '');
+    renderCosts(status.costs, bins, false);
   } else if (page === 'telemetry') {
     const select = byID('time-window');
     const ranges = [5, 15, 30, 60].filter(minutes => minutes < bins.length).map(minutes => [String(minutes), `Last ${minutes} min`]);

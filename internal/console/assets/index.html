@@ -29,10 +29,12 @@
   </div>
     <nav class="wrap" hidden aria-label="Console">
       <a href="#overview"><i data-lucide="activity"></i>Home</a>
+      <a href="#live-requests" id="live-link" hidden><i data-lucide="monitor"></i>Live requests</a>
       <a href="#models"><i data-lucide="cpu"></i>Models</a>
       <a href="#pools"><i data-lucide="layers"></i>Pools</a>
       <a href="#cache"><i data-lucide="database"></i>Cache</a>
       <a href="#telemetry"><i data-lucide="chart-spline"></i>Telemetry</a>
+      <a href="#costs"><i data-lucide="clipboard"></i>Costs</a>
       <a href="#chat"><i data-lucide="message-square"></i>Chat</a>
       <a href="#workflows" id="workflow-link" hidden><i data-lucide="play"></i>Workflows</a>
       <a href="#profile"><i data-lucide="file-cog"></i>Configuration</a>
@@ -76,12 +78,9 @@
         <div><h2>Outcomes</h2><div class="figures"><span><b id="completed"></b>completed</span><span><b id="failed"></b>failed</span><span><b id="canceled"></b>canceled</span></div></div>
         <div><h2>Capacity</h2><div class="figures"><span><b id="active"></b>in flight</span><span><b id="queued"></b>queued</span><span><b id="slots"></b>slots used</span></div></div>
       </div>
-      <div id="live-requests" hidden>
-        <div class="section-title"><h2 id="progress-title">Live requests</h2></div>
-        <div class="scroll inventory"><table aria-labelledby="progress-title">
-          <thead><tr><th>Request</th><th>Stage</th><th>Pool</th><th>Details</th><th>Elapsed</th></tr></thead>
-          <tbody id="progress-rows"></tbody>
-        </table></div>
+      <div id="live-summary" class="section-title" hidden>
+        <h2>Live requests</h2><span id="progress-summary" class="muted"></span>
+        <a class="more" href="#live-requests">View all<i data-lucide="arrow-right"></i></a>
       </div>
       <div class="metrics">
         <a href="#telemetry"><h2>Latency<i data-lucide="activity"></i></h2>
@@ -95,6 +94,10 @@
         <a href="#models"><h2>Model calls<i data-lucide="cpu"></i></h2>
           <div class="trend"><strong id="calls"></strong><div><canvas id="calls-trend" role="img" aria-label="Generation calls trend"></canvas></div></div>
           <dl><dt>Reasoning warnings</dt><dd id="warnings"></dd><dt>Watchdog stops</dt><dd id="stops"></dd></dl>
+        </a>
+        <a href="#costs" id="cost-summary" hidden><h2>Estimated spend<small id="cost-partial" hidden>Partial</small><i data-lucide="arrow-right"></i></h2>
+          <div class="trend"><strong id="cost-total"></strong><div><canvas id="cost-trend" role="img" aria-label="Estimated spend trend"></canvas></div></div>
+          <dl id="cost-overview"></dl>
         </a>
       </div>
       <div class="section-title"><h2>Worker pools</h2><span class="muted" id="pool-count"></span>
@@ -115,6 +118,16 @@
       <p id="no-models" class="muted" hidden>No active models</p>
       <div class="section-title"><h2>Traffic</h2><span class="muted" id="traffic-window"></span><a class="more" href="#telemetry">All graphs<i data-lucide="arrow-right"></i></a></div>
       <div id="home-charts" class="graphs"></div>
+    </section>
+
+    <section id="live-requests" hidden>
+      <div class="heading"><h1 id="progress-title">Live requests</h1><span class="muted" id="progress-count"></span>
+        <label class="search"><i data-lucide="search"></i><input type="search" id="progress-filter" placeholder="Search requests" aria-label="Search requests"></label>
+      </div>
+      <div class="scroll inventory"><table aria-labelledby="progress-title">
+        <thead><tr><th>Request</th><th>Stage</th><th>Pool</th><th>Details</th><th>Received</th><th>Elapsed</th></tr></thead>
+        <tbody id="progress-rows"></tbody>
+      </table></div>
     </section>
 
     <section id="models" hidden>
@@ -192,6 +205,36 @@
         <select id="time-window" aria-label="Graph time range"></select>
       </div>
       <div id="charts" class="graphs"></div>
+    </section>
+
+    <section id="costs" hidden>
+      <div class="heading"><h1>Costs</h1><span class="muted" id="cost-since"></span>
+        <a class="more" href="#profile">Configuration<i data-lucide="arrow-right"></i></a>
+      </div>
+      <p class="muted" id="cost-notice"></p>
+      <div id="cost-report" hidden>
+        <div class="graphs">
+          <section class="details">
+            <h2>Estimated spend<small id="cost-currency"></small></h2>
+            <div class="spend-total"><strong id="cost-spent"></strong><span id="cost-budget"></span></div>
+            <progress id="cost-meter" aria-label="Monthly budget used" hidden></progress>
+            <dl id="cost-coverage"></dl>
+          </section>
+          <section>
+            <h2>Spend per minute<small id="cost-window"></small></h2>
+            <div class="chart"><canvas id="cost-chart" role="img" aria-label="Estimated spend per minute"></canvas></div>
+          </section>
+        </div>
+        <div class="section-title">
+          <div class="cache-views" role="group" aria-label="Cost breakdown">
+            <button type="button" id="cost-items" aria-pressed="true">Line items</button>
+            <button type="button" id="cost-models" aria-pressed="false">Models</button>
+          </div>
+          <span class="muted" id="cost-count"></span>
+          <label class="search"><i data-lucide="search"></i><input type="search" id="cost-filter" placeholder="Search costs" aria-label="Search costs"></label>
+        </div>
+        <div class="scroll inventory"><table aria-label="Estimated costs"><thead><tr id="cost-columns"></tr></thead><tbody id="cost-rows"></tbody></table></div>
+      </div>
     </section>
 
     <section id="administration" hidden>
@@ -301,7 +344,7 @@
       <div class="section-title"><h2 id="key-title">Create key</h2><button class="icon" id="close-dialog" type="button" title="Close" aria-label="Close"><i data-lucide="x"></i></button></div>
       <div id="fields"><label>Username<input id="username" maxlength="64" placeholder="Optional" spellcheck="false"></label>
         <label>Key name<input id="name" maxlength="64" required spellcheck="false"></label>
-        <label>Duration<input id="duration" list="durations" value="30d" required></label>
+        <label>Duration<input id="duration" list="durations" required></label>
         <datalist id="durations"><option>7d</option><option>30d</option><option>90d</option><option>forever</option></datalist>
       </div>
       <p id="warning"></p>

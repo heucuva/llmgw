@@ -12,26 +12,28 @@ import (
 )
 
 const (
-	Ephemeral = "ephemeral"
-	RSA       = "rsa"
-	Vault     = "vault"
-	WebPort   = 8081
+	Ephemeral              = "ephemeral"
+	RSA                    = "rsa"
+	Vault                  = "vault"
+	WebPort                = 8081
+	DefaultApprovalTimeout = 5 * time.Minute
 )
 
 type Config struct {
-	Mode         string         `json:"mode"`
-	Web          bool           `json:"web,omitempty"`
-	ConsoleOnly  bool           `json:"console_only,omitempty"`
-	CLIBrowser   bool           `json:"cli_browser,omitempty"`
-	WebPort      *uint16        `json:"web_port,omitempty"`
-	CLIPort      uint16         `json:"cli_port,omitempty"`
-	PublicKey    string         `json:"rsa_public_key,omitempty"`
-	Vault        *apikey.Config `json:"vault,omitempty"`
-	PasskeysFile string         `json:"passkeys_file,omitempty"`
-	OIDC         *Provider      `json:"oidc,omitempty"`
-	SessionTTL   units.Duration `json:"session_ttl,omitempty"`
-	ChallengeTTL units.Duration `json:"challenge_ttl,omitempty"`
-	MaxPending   int            `json:"max_pending,omitempty"`
+	Mode                    string         `json:"mode"`
+	Web                     bool           `json:"web,omitempty"`
+	ConsoleOnly             bool           `json:"console_only,omitempty"`
+	CLIBrowser              bool           `json:"cli_browser,omitempty"`
+	WebPort                 *uint16        `json:"web_port,omitempty"`
+	CLIPort                 uint16         `json:"cli_port,omitempty"`
+	PublicKey               string         `json:"rsa_public_key,omitempty"`
+	Vault                   *apikey.Config `json:"vault,omitempty"`
+	PasskeysFile            string         `json:"passkeys_file,omitempty"`
+	OIDC                    *Provider      `json:"oidc,omitempty"`
+	SessionTTL              units.Duration `json:"session_ttl,omitempty"`
+	ChallengeTTL            units.Duration `json:"challenge_ttl,omitempty"`
+	WorkflowApprovalTimeout units.Duration `json:"workflow_approval_timeout,omitempty"`
+	MaxPending              int            `json:"max_pending,omitempty"`
 }
 
 type Provider struct {
@@ -63,6 +65,10 @@ func (config Config) WithDefaults() Config {
 		config.ChallengeTTL = units.Duration(challengeTTL)
 	}
 
+	if config.WorkflowApprovalTimeout == 0 {
+		config.WorkflowApprovalTimeout = units.Duration(DefaultApprovalTimeout)
+	}
+
 	if config.MaxPending == 0 {
 		config.MaxPending = maxPending
 	}
@@ -71,7 +77,7 @@ func (config Config) WithDefaults() Config {
 }
 
 func (config Config) Validate(listener *apikey.Config) error {
-	if min(config.SessionTTL, config.ChallengeTTL) < 0 || config.MaxPending < 0 {
+	if min(config.SessionTTL, config.ChallengeTTL, config.WorkflowApprovalTimeout) < 0 || config.MaxPending < 0 {
 		return errors.New("admin timeouts and max_pending must be positive")
 	}
 

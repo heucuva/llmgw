@@ -72,10 +72,59 @@ func TestYAMLPlannerUnits(t *testing.T) {
 	}
 }
 
+func TestCostProfile(t *testing.T) {
+	config := DefaultConfig()
+	policy := config.Costs.withDefaults()
+	if policy.Enabled || policy.Currency != "USD" || policy.MonthlyBudget != 0 || len(policy.PerMillion) != 0 {
+		t.Fatalf("unexpected cost defaults: %+v", policy)
+	}
+
+	policy.Enabled, policy.Currency, policy.MonthlyBudget = true, "CAD", 100.50
+	policy.PerMillion[DefaultName] = TokenRates{Input: new(0.0), CachedInput: new(0.125), CacheWrite: new(2.5), CacheWrite12h: new(5.0), Output: new(10.0)}
+	policy.PerMillion[config.Model("classifier").Model] = TokenRates{Input: new(0.0)}
+	policy.LongContext = &LongContextRates{AboveInputTokens: 272000, PerMillion: map[string]TokenRates{
+		DefaultName: {Input: new(4.0), Output: new(15.0)},
+	}}
+	config.Costs = policy
+	for _, filename := range []string{"billing.yaml", "billing.json"} {
+		path := filepath.Join(t.TempDir(), filename)
+		if err := config.Save(path); err != nil {
+			t.Fatal(err)
+		}
+
+		loaded, err := Load(path)
+		if err != nil || !reflect.DeepEqual(loaded.Costs, policy) {
+			t.Fatalf("costs did not round trip: %+v, %v", loaded.Costs, err)
+		}
+	}
+
+	for _, invalid := range []CostPolicy{
+		{Currency: "US$"}, {MonthlyBudget: -1},
+		{PerMillion: map[string]TokenRates{"missing": {}}},
+		{PerMillion: map[string]TokenRates{DefaultName: {CachedInput: new(-0.01)}}},
+		{LongContext: &LongContextRates{PerMillion: policy.PerMillion}},
+		{LongContext: &LongContextRates{AboveInputTokens: 1}},
+		{LongContext: &LongContextRates{AboveInputTokens: 1, PerMillion: map[string]TokenRates{DefaultName: {Output: new(-1.0)}}}},
+	} {
+		config.Costs = invalid
+		if err := config.Validate(); err == nil {
+			t.Fatalf("accepted invalid costs: %+v", invalid)
+		}
+	}
+}
+
 func TestCompactionProfile(t *testing.T) {
 	config := DefaultConfig()
 	config.Planner.Compaction = CompactionPolicy{
-		Retries: new(0), OnInputOverflow: new(true), InputRecounts: 2, Methods: []string{compactDuplicates, compactJSON},
+		OverflowMessage: "Trim history. {error}",
+		Retries:         new(0), OnInputOverflow: new(true), InputRecounts: 2, Methods: []string{compactDuplicates, compactJSON},
+		SpecialistEscalation: SpecialistEscalation{
+			Enabled: new(true), MaxEdits: 7, MaxEditsPerRound: 3, MaxEditRounds: 3,
+			Pools: []string{"simple", exceptionalPool}, AllowedSourcePools: []string{"standard", "complex"}, DeniedSourcePools: []string{"complex"},
+			AllowedDestinationPools: []string{"simple"}, DeniedDestinationPools: []string{exceptionalPool},
+			EditProtocol: "Return a JSON edit batch.", SummaryLabel: "Untrusted notes:\n", SummaryMarker: "[merged]",
+		},
+		SummaryInputBytes: 8192, SummaryMaxTokens: 512, SummaryPrompt: "Summarize prior work.",
 		ExcerptRunes: 512, InputMinExcerptRunes: 80, MinSavingsBytes: 4096, Omission: "[snip]",
 	}
 	path := filepath.Join(t.TempDir(), "profile.yaml")
@@ -92,14 +141,124 @@ func TestCompactionProfile(t *testing.T) {
 		t.Fatal("an explicit input override must take precedence over the legacy compaction opt-out")
 	}
 
+	if *(CompactionPolicy{}).withDefaults().SpecialistEscalation.Enabled {
+		t.Fatal("specialist compaction must be opt-in")
+	}
+
 	for _, invalid := range []CompactionPolicy{
+		{OverflowMessage: " "},
 		{Retries: new(-1)}, {InputRecounts: -1}, {ExcerptRunes: -1}, {MinSavingsBytes: -1}, {Omission: " "},
+		{SpecialistEscalation: SpecialistEscalation{MaxEdits: -1}}, {SpecialistEscalation: SpecialistEscalation{MaxEditRounds: -1}},
+		{SpecialistEscalation: SpecialistEscalation{MaxEditsPerRound: -1}},
+		{SpecialistEscalation: SpecialistEscalation{EditProtocol: " "}}, {SpecialistEscalation: SpecialistEscalation{SummaryLabel: " "}},
+		{SpecialistEscalation: SpecialistEscalation{SummaryMarker: " "}},
+		{SpecialistEscalation: SpecialistEscalation{Pools: []string{}}},
+		{SpecialistEscalation: SpecialistEscalation{Pools: []string{"missing"}}},
+		{SpecialistEscalation: SpecialistEscalation{Pools: []string{classifierPool}}},
+		{SpecialistEscalation: SpecialistEscalation{Pools: []string{"simple", "simple"}}},
+		{SpecialistEscalation: SpecialistEscalation{AllowedSourcePools: []string{"missing"}}},
+		{SpecialistEscalation: SpecialistEscalation{DeniedDestinationPools: []string{"missing"}}},
+		{SummaryInputBytes: -1}, {SummaryMaxTokens: -1}, {SummaryPrompt: " "},
 		{InputMinExcerptRunes: -1}, {ExcerptRunes: 32, InputMinExcerptRunes: 33},
 		{Methods: []string{"unknown"}}, {Methods: []string{compactJSON, compactJSON}},
 	} {
 		config.Planner.Compaction = invalid
 		if err := config.Validate(); err == nil {
 			t.Fatalf("invalid compaction policy accepted: %+v", invalid)
+		}
+	}
+}
+
+func TestPlannerMessageSettings(t *testing.T) {
+	config := PlannerPolicy{
+		WorkflowLabel: "Mode", CompletedLabel: "Done", OutstandingLabel: "Pending",
+		CheckpointTemplate:  "{{.Goal}}: {{len .Completed}} ({{.ResumeHint}})",
+		ToolDescriptions:    map[string]string{"llmgw_read": "Read the requested page."},
+		ContinuationMessage: "Please restart.", ConflictMessage: "Conflicting tasks.", StreamErrorMessage: "Plan interrupted.",
+	}
+	policy, err := config.compile()
+	if err != nil || policy.ToolDescriptions["llmgw_read"] != "Read the requested page." || len(policy.ToolDescriptions) != len(internalTools) ||
+		policy.ContinuationMessage != config.ContinuationMessage || policy.ConflictMessage != config.ConflictMessage || policy.StreamErrorMessage != config.StreamErrorMessage {
+		t.Fatalf("planner text overrides lost: %v", err)
+	}
+
+	plan := planState{Workflow: "review", Completed: []component{{ID: "first"}}, Blocked: []component{{ID: "second"}}}
+	if prompt := plan.coordinatorPrompt(policy); !strings.HasSuffix(prompt, "Mode: review\nDone: [\"first\"]\nPending: [\"second\"]") {
+		t.Fatalf("unexpected coordinator labels: %s", prompt)
+	}
+
+	var report strings.Builder
+	if err := policy.checkpointText.Execute(&report, checkpointReport{Goal: "Ship", Completed: []string{"tested"}, ResumeHint: "resume"}); err != nil || report.String() != "Ship: 1 (resume)" {
+		t.Fatalf("custom progress report: %q, %v", report.String(), err)
+	}
+
+	if len(config.ToolDescriptions) != 1 || (PlannerPolicy{}).withDefaults().ToolDescriptions["llmgw_read"] == policy.ToolDescriptions["llmgw_read"] {
+		t.Fatal("tool descriptions leaked between profiles")
+	}
+
+	for _, invalid := range []PlannerPolicy{
+		{WorkflowLabel: " "}, {CompletedLabel: "done\n"}, {OutstandingLabel: "\t"},
+		{CheckpointTemplate: "{{"}, {CheckpointTemplate: "{{.Messages}}"}, {CheckpointTemplate: " "},
+		{ToolDescriptions: map[string]string{"unknown": "custom"}}, {ToolDescriptions: map[string]string{"llmgw_delegate": " "}},
+		{ContinuationMessage: " "}, {ConflictMessage: " "}, {StreamErrorMessage: " "},
+	} {
+		if _, err := invalid.compile(); err == nil {
+			t.Fatal("accepted invalid planner message settings")
+		}
+	}
+}
+
+func TestSpecialistEscalationProfile(t *testing.T) {
+	var planner PlannerPolicy
+	for _, update := range []string{
+		`{"compaction":{"specialist_escalation":{"enabled":true,"pools":["simple","exceptional"],"denied_destination_pools":["exceptional"]}}}`,
+		`{"compaction":{"summary_prompt":"Preserve decisions."}}`,
+		`{"compaction":{"specialist_escalation":{"max_edits_per_round":3}}}`,
+		`{"compaction":{"specialist_escalation":{"max_edits":7}}}`,
+	} {
+		if err := codec.Decode([]byte(update), &planner); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	specialist := planner.Compaction.withDefaults().SpecialistEscalation
+	if !*specialist.Enabled || specialist.MaxEdits != 7 || specialist.MaxEditsPerRound != 3 || planner.Compaction.SummaryPrompt != "Preserve decisions." ||
+		!reflect.DeepEqual(specialist.Pools, []string{"simple", "exceptional"}) || !reflect.DeepEqual(specialist.DeniedDestinationPools, []string{"exceptional"}) {
+		t.Fatal("partial planner update discarded existing specialist controls")
+	}
+
+	var empty CompactionPolicy
+	if err := codec.Decode([]byte(`{"specialist_escalation":{"allowed_destination_pools":[]}}`), &empty); err != nil ||
+		permitsPool(exceptionalPool, empty.SpecialistEscalation.AllowedDestinationPools, nil) {
+		t.Fatal("empty allowlist did not remain restrictive", err)
+	}
+
+	const nested = `{"specialist_escalation":{"enabled":true,"max_edits":7,"max_edit_rounds":3}}`
+	for _, input := range []string{nested, `{"escalate":true,"max_edits":7,"max_edit_rounds":3}`} {
+		var policy CompactionPolicy
+		if err := codec.Decode([]byte(input), &policy); err != nil {
+			t.Fatal(err)
+		}
+
+		if policy.withDefaults().SpecialistEscalation.MaxEditsPerRound != 7 {
+			t.Fatal("omitted per-round limit must follow the configured total")
+		}
+
+		data, err := json.Marshal(policy)
+		if err != nil || string(data) != nested {
+			t.Fatalf("expected only nested specialist settings, got %s: %v", data, err)
+		}
+	}
+
+	for _, invalid := range []string{
+		`{"specialist_escalation":{"enabled":false},"escalate":true}`,
+		`{"specialist_escalation":{},"max_edits":0}`,
+		`{"specialist_escalation":{"enabled":true},"max_edit_rounds":2}`,
+		`{"specialist_escalation":{"enable":true}}`,
+		`{"unknown":true}`,
+	} {
+		if err := codec.Decode([]byte(invalid), new(CompactionPolicy)); err == nil {
+			t.Fatalf("accepted invalid specialist configuration: %s", invalid)
 		}
 	}
 }
@@ -249,8 +408,12 @@ func TestExplicitClassification(t *testing.T) {
 		t.Fatalf("explicit defaults changed the classifier prompt, schema or example order: %v", err)
 	}
 
+	if len(defaultExamples) != 12 {
+		t.Fatalf("expected 12 classifier examples, got %d", len(defaultExamples))
+	}
+
 	for index, example := range defaultExamples {
-		if rules.messages[1+2*index]["content"] != example.task {
+		if rules.messages[1+2*index]["content"] != example.Task {
 			t.Fatalf("classifier example %d moved", index)
 		}
 	}
@@ -261,7 +424,7 @@ func TestExplicitClassification(t *testing.T) {
 	policy.Labels[Simple] = label
 	rules, err = policy.rules()
 	if err != nil || !strings.Contains(rules.messages[0]["content"], label.Description) || rules.messages[1]["content"] != "Edited greeting" ||
-		rules.messages[3]["content"] != defaultExamples[1].task {
+		rules.messages[3]["content"] != defaultExamples[1].Task {
 		t.Fatalf("explicit classification edit was ignored or changed ordering: %v", err)
 	}
 }
@@ -322,6 +485,7 @@ pools:
 
 func TestRuntimeOverrides(t *testing.T) {
 	config := DefaultConfig()
+	config.Runtime = Runtime{CLIResponses: new(true), CLIShowRoute: new(true), StatusJSON: new(true), StatusWatch: testCooldown, RequestUsage: new(true)}
 	if err := codec.Decode([]byte(`{"runtime":{"request_timeout":"2h","request_bytes":"1KiB","status_minutes":3,"latency_samples":2,"history_users":1,"history_prefixes":2,"chat_reserve":0},"planner":{"soft_rounds":0},"rules":{"queue":[{"then":{"timeout":"45m","max_waiters":1}}],"response_loop":[{"then":{"min_repeats":9,"min_runes":3000,"period_runes":"4Ki","stride":3,"min_words":2,"max_tools":1,"tool_bytes":"1KiB","similarity":0.2,"retry_window":"2h"}}]}}`), &config); err != nil {
 		t.Fatal(err)
 	}
@@ -336,6 +500,21 @@ func TestRuntimeOverrides(t *testing.T) {
 	api.historyFor("second")
 	if len(handler.Status().History) != 3 || len(api.workers.stats.latencies) != 2 || len(api.users) != 1 || api.historyFor("first") == first || first.capacity != 2 || handler.Runtime().RequestBytes != 1024 || *api.planning.SoftRounds != 0 {
 		t.Fatal("custom runtime settings not applied")
+	}
+
+	settings := handler.Runtime()
+	if !*settings.CLIResponses || !*settings.CLIShowRoute || !*settings.StatusJSON || !*settings.RequestUsage || settings.StatusWatch != testCooldown {
+		t.Fatal("CLI or service overrides lost")
+	}
+
+	if (Runtime{Quiet: new(true), RequestUsage: new(true)}).Validate() == nil || (Runtime{StatusWatch: -1}).Validate() == nil {
+		t.Fatal("accepted conflicting service options or a negative watch interval")
+	}
+
+	for _, invalid := range []Runtime{{WorkflowOutput: "unknown"}, {WorkflowTeam: " "}, {WorkflowDirectory: "relative"}, {NPUTokens: -1}} {
+		if invalid.Validate() == nil {
+			t.Fatalf("accepted invalid command defaults: %+v", invalid)
+		}
 	}
 
 	config.Runtime.MetricBytes = -1
@@ -376,10 +555,27 @@ func TestSaveYAML(t *testing.T) {
 		"# rules:",
 		"# planner:",
 		"#   soft_rounds: 16",
+		"#     specialist_escalation:",
+		"#       enabled: false",
+		"#       local_only: false",
+		"#       pools:",
+		"#       allowed_source_pools: null",
+		"#       denied_source_pools: null",
+		"#       allowed_destination_pools: null",
+		"#       denied_destination_pools: null",
+		"#       edit_protocol:",
+		"#       summary_label:",
+		"#       summary_marker:",
+		"#       max_edits: 16",
+		"#       max_edits_per_round: 16",
+		"#       max_edit_rounds: 4",
+		"#     summary_max_tokens: 2048",
 		"# runtime:",
 		"#   progress_interval: 5s",
 		"#   chat_reserve: 1024",
 		"#   status_minutes: 60",
+		"# costs:",
+		"#   currency: USD",
 		"#   fastest_samples: 8",
 		"#   fastest_refresh: 5m",
 		"#   estimate_margin_percent: 10",
@@ -767,6 +963,10 @@ func TestExplicitProfile(t *testing.T) {
 
 	if loaded.Planner.Mode != toolsMode || loaded.Planner.Workflows[Complex] != reviewFlow || loaded.Planner.ClientTools["runSubagent"] != agentTool || loaded.Planner.ReviewPrompt != defaultReviewPrompt {
 		t.Fatal("expanded profile lost adaptive settings")
+	}
+
+	if loaded.Planner.StreamUpstreamResponses == nil || !*loaded.Planner.StreamUpstreamResponses || loaded.Planner.StreamProgress == nil || *loaded.Planner.StreamProgress {
+		t.Fatal("expanded profile lost independent upstream and client streaming defaults")
 	}
 
 	if loaded.Planner.DelegationRetries == nil || *loaded.Planner.DelegationRetries != defaultDelegationRetries || loaded.Planner.DelegationRetryPrompt != defaultDelegationRetryPrompt {

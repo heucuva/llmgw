@@ -34,6 +34,75 @@ func testCipher(t *testing.T) cipher.AEAD {
 	return aead
 }
 
+func TestScratch(t *testing.T) {
+	config := &Config{Directory: t.TempDir(), Persistent: new(true), QuotaBytes: 4096, LRUPercent: 80, IdleTTL: units.Duration(time.Hour)}
+	cipher := testCipher(t)
+	cache, err := OpenPersistent(config, cipher, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+
+	file, err := cache.NewScratch("alice", []byte("private original"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(cache.dir, file.entry.id)
+	if _, err := cache.Get("alice", file.entry.id); err != ErrMissing || len(cache.Inventory("alice")) != 0 || cache.Usage().Documents != 1 {
+		t.Fatal("scratch file exposed as a transcript or not accounted for")
+	}
+
+	if err := file.Replace([]byte("private edit")); err != nil {
+		t.Fatal(err)
+	}
+
+	if raw, err := os.ReadFile(path); err != nil || bytes.Contains(raw, []byte("private")) {
+		t.Fatal("scratch data not encrypted on disk")
+	}
+
+	if err := file.Replace(make([]byte, config.QuotaBytes)); err != ErrQuota {
+		t.Fatal("scratch exceeded the quota")
+	}
+
+	if _, err := cache.Put("bob", strings.Repeat("x", 4050)); err != ErrQuota {
+		t.Fatal("accepted a checkpoint larger than the space left by the active file")
+	}
+
+	if data, err := file.Read(); err != nil || string(data) != "private edit" {
+		t.Fatal("failed to recover the edited document")
+	}
+
+	if err := file.Close(); err != nil || cache.Usage().Bytes != 0 || cache.Usage().Documents != 0 {
+		t.Fatal("scratch document still accounted for after cleanup")
+	}
+
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("temporary file retained")
+	}
+
+	if _, err := file.Read(); err != ErrMissing || file.Replace(nil) != ErrMissing {
+		t.Fatal("closed handle remained usable")
+	}
+
+	if err := cache.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(path, []byte("abandoned"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := OpenPersistent(config, cipher, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("abandoned temporary file survived reopening")
+	}
+}
+
 func TestPersistentCache(t *testing.T) {
 	config := &Config{Directory: t.TempDir(), Persistent: new(true), QuotaBytes: 4096, LRUPercent: 80, IdleTTL: units.Duration(time.Hour)}
 	config.SnapshotsPerPlan = &SnapshotRetention{Full: true}

@@ -35,11 +35,12 @@ const (
 )
 
 type Config struct {
-	Vault       string         `json:"vault"`
-	UnlockFile  string         `json:"unlock_file,omitempty"`
-	RetryWindow units.Duration `json:"retry_window,omitempty"`
-	FirstDelay  units.Duration `json:"first_delay,omitempty"`
-	MaxDelay    units.Duration `json:"max_delay,omitempty"`
+	Vault           string         `json:"vault"`
+	UnlockFile      string         `json:"unlock_file,omitempty"`
+	DefaultDuration string         `json:"default_duration,omitempty"`
+	RetryWindow     units.Duration `json:"retry_window,omitempty"`
+	FirstDelay      units.Duration `json:"first_delay,omitempty"`
+	MaxDelay        units.Duration `json:"max_delay,omitempty"`
 }
 
 func (config Config) WithDefaults() Config {
@@ -48,6 +49,7 @@ func (config Config) WithDefaults() Config {
 		firstDelay  = 10 * time.Millisecond
 		maxDelay    = 160 * time.Millisecond
 	)
+	config.DefaultDuration = cmp.Or(config.DefaultDuration, DefaultDuration)
 	config.RetryWindow = cmp.Or(config.RetryWindow, units.Duration(retryWindow))
 	config.FirstDelay = cmp.Or(config.FirstDelay, units.Duration(firstDelay))
 	config.MaxDelay = cmp.Or(config.MaxDelay, units.Duration(maxDelay))
@@ -70,6 +72,10 @@ type document struct {
 
 func (config Config) Validate() error {
 	config = config.WithDefaults()
+	if _, err := ParseLifetime(config.DefaultDuration); err != nil {
+		return fmt.Errorf("api_keys.default_duration: %w", err)
+	}
+
 	if min(config.RetryWindow, config.FirstDelay, config.MaxDelay) <= 0 || config.FirstDelay > config.MaxDelay {
 		return errors.New("api_keys replacement delays must be positive and first_delay <= max_delay")
 	}

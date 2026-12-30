@@ -102,6 +102,7 @@ type requestLog struct {
 	http.ResponseWriter
 	logger         *log.Logger
 	stats          *statistics
+	progress       *progressTask
 	metricBytes    int
 	username       string
 	keyName        string
@@ -290,13 +291,16 @@ func (activity *requestLog) finish(ctx context.Context) {
 		details)
 }
 
-func (activity *requestLog) generation(worker Endpoint, status int, elapsed time.Duration, usage *tokenUsage, timings *modelTimings) {
+func (activity *requestLog) generation(selected reservation, status int, elapsed time.Duration, usage *tokenUsage, timings *modelTimings) {
 	if activity.logger == nil {
 		return
 	}
 
+	worker := selected.worker
 	role := plannerPool
-	if activity.component {
+	if selected.compacting {
+		role = "compactor"
+	} else if activity.component {
 		role = "component"
 	}
 
@@ -343,10 +347,24 @@ func modelRates(usage *tokenUsage, timings *modelTimings, elapsed time.Duration)
 }
 
 type tokenUsage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	InputTokens      int `json:"input_tokens"`
-	OutputTokens     int `json:"output_tokens"`
+	PromptTokens     int           `json:"prompt_tokens"`
+	CompletionTokens int           `json:"completion_tokens"`
+	InputTokens      int           `json:"input_tokens"`
+	OutputTokens     int           `json:"output_tokens"`
+	PromptDetails    *inputDetails `json:"prompt_tokens_details,omitempty"`
+	InputDetails     *inputDetails `json:"input_tokens_details,omitempty"`
+}
+
+type inputDetails struct {
+	CachedTokens        int64              `json:"cached_tokens"`
+	CacheWriteTokens    int64              `json:"cache_write_tokens"`
+	CacheWriteTokens12h int64              `json:"cache_write_tokens_12h"`
+	CacheWriteDetails   *cacheWriteDetails `json:"cache_write_tokens_details"`
+}
+
+type cacheWriteDetails struct {
+	TTL30mTokens int64 `json:"ttl_30m_tokens"`
+	TTL12hTokens int64 `json:"ttl_12h_tokens"`
 }
 
 type modelTimings struct {
@@ -463,21 +481,26 @@ func (guard *directReads) relayStream(dest io.Writer, src io.Reader, activity *r
 
 func (activity *requestLog) observe(data []byte, pending *bool) {
 	var event struct {
-		Type     string
+		Type string
+		Item struct {
+			Type string
+		}
 		Status   string
 		Delta    string
 		Error    json.RawMessage
 		Usage    *tokenUsage
 		Timings  *modelTimings
-		Response struct{ Usage *tokenUsage }
-		Choices  []struct {
+		Response struct {
+			Usage *tokenUsage
+		}
+		Choices []struct {
 			FinishReason string `json:"finish_reason"`
 			Message      *struct{}
 			Delta        struct {
-				Content          string
-				Reasoning        string
-				ReasoningContent string            `json:"reasoning_content"`
-				ToolCalls        []json.RawMessage `json:"tool_calls"`
+				reasoningFields
+				Refusal      string
+				ToolCalls    []json.RawMessage `json:"tool_calls"`
+				FunctionCall *struct{}         `json:"function_call"`
 			}
 		}
 	}
@@ -525,8 +548,11 @@ func (activity *requestLog) observe(data []byte, pending *bool) {
 
 	if strings.HasPrefix(event.Type, "response.") {
 		*pending = event.Type != "response.completed"
+		activity.progress.responseOutput(event.Type, event.Item.Type)
 	} else if len(event.Choices) > 0 {
 		*pending = event.Choices[0].FinishReason == ""
+		delta := event.Choices[0].Delta
+		activity.progress.chatOutput(delta.reasoningFields, delta.Refusal, len(delta.ToolCalls) > 0 || delta.FunctionCall != nil)
 	}
 
 	if activity.firstOutput != 0 {

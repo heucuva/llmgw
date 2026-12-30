@@ -1,0 +1,1 @@
+A generation ran out of output tokens, including reasoning. Keep the next turn short. Use completed results, delegate a smaller task if necessary, and do not repeat completed tool actions. No partial output or tool calls from the interrupted generation were accepted.

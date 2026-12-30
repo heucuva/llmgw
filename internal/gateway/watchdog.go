@@ -38,7 +38,7 @@ func (policy ReasoningWatchdog) withDefaults() ReasoningWatchdog {
 	}
 
 	policy.MaxAttempts = cmp.Or(policy.MaxAttempts, 2)
-	policy.RescueMessage = cmp.Or(policy.RescueMessage, "This component failed because the worker stopped making progress. No partial answer or tool calls were accepted. Use completed work to answer, revise the task, or delegate a different approach.")
+	policy.RescueMessage = cmp.Or(policy.RescueMessage, defaultMessages.Watchdog.RescueMessage)
 	policy.WindowWords = cmp.Or(policy.WindowWords, 48)
 	policy.HistoryWindows = cmp.Or(policy.HistoryWindows, 6)
 	policy.SustainedWindows = cmp.Or(policy.SustainedWindows, 2)

@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,28 +16,6 @@ const (
 	agentTool    = "subagent"
 	progressTool = "progress"
 	reviewRole   = "review"
-)
-
-var (
-	//go:embed prompts/client.md
-	clientPromptDoc string
-	//go:embed prompts/task.md
-	taskPromptDoc string
-	//go:embed prompts/delegation-retry.md
-	delegationRetryPromptDoc string
-	//go:embed prompts/worker.md
-	workerPromptDoc string
-	//go:embed prompts/review.md
-	reviewPromptDoc string
-	//go:embed prompts/revision.md
-	revisionPromptDoc string
-
-	defaultClientPrompt          = strings.Trim(clientPromptDoc, "\r\n")
-	defaultTaskPrompt            = strings.Trim(taskPromptDoc, "\r\n")
-	defaultDelegationRetryPrompt = strings.Trim(delegationRetryPromptDoc, "\r\n")
-	defaultWorkerPrompt          = strings.Trim(workerPromptDoc, "\r\n")
-	defaultReviewPrompt          = strings.Trim(reviewPromptDoc, "\r\n")
-	defaultRevisionPrompt        = strings.Trim(revisionPromptDoc, "\r\n")
 )
 
 var taskRoles = []string{
@@ -69,7 +46,7 @@ func validRole(role string) bool {
 }
 
 func (plan *planState) coordinatorPrompt(policy planningPolicy) string {
-	prompt := policy.Prompt + "\n" + policy.TaskPrompt + "\nWorkflow: " + plan.Workflow
+	prompt := policy.Prompt + "\n" + policy.TaskPrompt + "\n" + policy.WorkflowLabel + ": " + plan.Workflow
 	available := make(map[string]string)
 	for _, tool := range plan.Tools {
 		if kind := policy.ClientTools[tool.Function.Name]; kind != "" {
@@ -94,8 +71,8 @@ func (plan *planState) coordinatorPrompt(policy planningPolicy) string {
 		}
 	}
 
-	appendIDs("Completed task IDs (prerequisites only)", plan.Completed)
-	appendIDs("Outstanding task IDs", plan.Blocked)
+	appendIDs(policy.CompletedLabel, plan.Completed)
+	appendIDs(policy.OutstandingLabel, plan.Blocked)
 	return prompt
 }
 

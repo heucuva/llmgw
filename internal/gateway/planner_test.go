@@ -1224,14 +1224,33 @@ func TestResponsesPlanner(t *testing.T) {
 				t.Error("missing required planner tools")
 			}
 
-			fmt.Fprint(out, `{"status":"completed","output":[{"type":"reasoning","id":"rs_test","summary":[],"encrypted_content":"opaque-test"},{"type":"function_call","id":"fc_lookup","call_id":"call_lookup","name":"llmgw_search","arguments":"{\"query\":\"test\"}"}]}`)
+			if string(body["stream"]) != "true" {
+				t.Error("expected tracked planner to stream upstream")
+			}
+
+			out.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(out, `data: {"type":"response.output_item.added","item":{"type":"reasoning"}}
+
+data: {"type":"response.reasoning_summary_text.delta","delta":"private planner reasoning"}
+
+data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","id":"rs_test","summary":[],"encrypted_content":"opaque-test"},{"type":"function_call","id":"fc_lookup","call_id":"call_lookup","name":"llmgw_search","arguments":"{\"query\":\"test\"}"}]}}
+
+`)
 		case 2:
+			if string(body["stream"]) != "false" {
+				t.Error("disabled upstream progress changed the buffered request")
+			}
+
 			if !strings.Contains(string(body["input"]), `"type":"function_call_output"`) || strings.Count(string(body["input"]), `"call_id":"call_lookup"`) != 2 || !strings.Contains(string(body["input"]), "opaque-test") {
 				t.Error("missing matching function call and output")
 			}
 
 			fmt.Fprint(out, `{"status":"completed","output":[{"type":"function_call","id":"fc_client","call_id":"call_client","name":"read","arguments":"{}"}]}`)
 		case 3:
+			if string(body["stream"]) != "true" {
+				t.Error("expected a streaming request for the JSON fallback")
+			}
+
 			if strings.Count(string(body["input"]), `"call_id":"call_client"`) != 2 || !strings.Contains(string(body["input"]), "opaque-test") || !strings.Contains(string(body["input"]), "client data") {
 				t.Error("client continuation lost provider history")
 			}
@@ -1290,10 +1309,11 @@ func TestResponsesPlanner(t *testing.T) {
 	out := httptest.NewRecorder()
 	handler.ServeHTTP(out, req)
 	handle := out.Header().Get(ResumeHeader)
-	if out.Code != http.StatusOK || calls.Load() != 1 || handle == "" || strings.Contains(out.Body.String(), "opaque-test") {
+	if out.Code != http.StatusOK || calls.Load() != 1 || handle == "" || strings.Contains(out.Body.String(), "opaque-test") || strings.Contains(out.Body.String(), "private planner reasoning") {
 		t.Fatal("native replay not checkpointed privately")
 	}
 
+	config.Planner.StreamUpstreamResponses = new(false)
 	restart := func() {
 		t.Helper()
 		if err := handler.Close(); err != nil {
@@ -1325,6 +1345,7 @@ func TestResponsesPlanner(t *testing.T) {
 
 	output := textTurn("tool", "client data")
 	output.ToolCallID = first.Choices[0].Message.ToolCalls[0].ID
+	config.Planner.StreamUpstreamResponses = nil
 	restart()
 	continuation := planJSON(map[string]any{"messages": []planTurn{textTurn("user", "look up test"), first.Choices[0].Message, output}})
 	req = httptest.NewRequest(http.MethodPost, "/v1/"+ChatAPI, strings.NewReader(string(continuation)))
@@ -1502,11 +1523,36 @@ func testStallHandoff(t *testing.T, loopFirst bool) {
 }
 
 func TestPlannedInputCompaction(t *testing.T) {
+	t.Run("local", func(t *testing.T) { checkPlannedInputCompaction(t, false) })
+	t.Run("escalated", func(t *testing.T) { checkPlannedInputCompaction(t, true) })
+}
+
+func checkPlannedInputCompaction(t *testing.T, escalate bool) {
+	t.Helper()
 	const marker = "[trimmed]"
+	const note = "read confirmed"
 	result := "head" + strings.Repeat(" private result", 8192) + "tail"
-	var generations atomic.Int32
+	want := "head" + marker + "tail"
+	var expectedSummaries int32
+	if escalate {
+		want = note
+		expectedSummaries = 2
+	}
+
+	var generations, summaries atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		var body map[string]json.RawMessage
+		if escalate && req.URL.Path == "/special/"+ChatAPI {
+			summaries.Add(1)
+			if json.NewDecoder(req.Body).Decode(&body) != nil || body["tools"] != nil || !strings.Contains(string(body["messages"]), "private result") ||
+				strings.Contains(string(body["messages"]), "private-replay") || strings.Contains(string(body["messages"]), "read-1") {
+				t.Error("unexpected specialist history")
+			}
+
+			fmt.Fprint(out, summaryReply(note))
+			return
+		}
+
 		if req.URL.Path != "/"+ResponsesAPI || json.NewDecoder(req.Body).Decode(&body) != nil {
 			t.Errorf("expected only local counting and a Responses generation, got %s", req.URL.Path)
 			return
@@ -1515,7 +1561,7 @@ func TestPlannedInputCompaction(t *testing.T) {
 		generations.Add(1)
 		input := string(body["input"])
 		if !strings.Contains(input, "private-replay") || strings.Count(input, `"call_id":"read-1"`) != 2 ||
-			!strings.Contains(input, "head"+marker+"tail") || !strings.Contains(input, "inspect") || string(body["max_output_tokens"]) != "127" {
+			!strings.Contains(input, want) || !strings.Contains(input, "inspect") || string(body["max_output_tokens"]) != "127" {
 			t.Error("compacted turn lost the tool relationship, replay, user request or output cap")
 		}
 
@@ -1529,7 +1575,23 @@ func TestPlannedInputCompaction(t *testing.T) {
 	worker.ContextTokens, worker.MaxOutputTokens, worker.TokenCounter = 8192, 512, openai.O200kCount
 	config.Pools = append(config.Pools, PoolConfig{Name: plannerPool, Members: []Member{{Model: DefaultName}}})
 	config.Planner.Compaction = CompactionPolicy{Omission: marker, ExcerptRunes: 8, Methods: []string{compactTools}}
+	if escalate {
+		const minimum = 64 * 1024
+		config.Planner.Compaction.SpecialistEscalation.Enabled = new(true)
+		config.Planner.Compaction.ExcerptRunes, config.Planner.Compaction.InputMinExcerptRunes = minimum, minimum
+		special := *worker
+		special.Name, special.BaseURL, special.ContextTokens = "special", server.URL+"/special", 131072
+		config.Models = append(config.Models, special)
+		config.Pool(exceptionalPool).Members = []Member{{Model: special.Name}}
+	}
+
 	gateway := router{workers: newPool(config), planning: planningPolicy{PlannerPolicy: config.Planner.withDefaults()}}
+	cache, err := gateway.openDocuments(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+	gateway.documents = cache
 	call := readLoopCall("read_file", string(planJSON(fileSpan{"/example", 1, 1})))
 	call.ID = "read-1"
 	turns := []planTurn{
@@ -1557,8 +1619,9 @@ func TestPlannedInputCompaction(t *testing.T) {
 		Pool: "simple", Worker: DefaultName, Work: Simple, Messages: turns,
 		Replay: responseHistory{Worker: DefaultName, Turns: map[int][]json.RawMessage{1: replay}},
 	}
+	gateway.workers.now = func() time.Time { return time.Now().Add(time.Hour) }
 	status, err = gateway.runComponent(t.Context(), "owner", &plan, &part, part.Messages, false, requestLog{})
-	if err != nil || generations.Load() != 2 || turnText(part.Messages[2]) != result || plan.Compactions != 0 || plan.OutputRecoveries != 0 {
+	if err != nil || generations.Load() != 2 || summaries.Load() != expectedSummaries || turnText(part.Messages[2]) != result || plan.Compactions != 0 || plan.OutputRecoveries != 0 {
 		t.Fatalf("component status=%d, error=%v, generations=%d",
 			status,
 			err,

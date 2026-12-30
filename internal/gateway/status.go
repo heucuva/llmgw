@@ -40,6 +40,7 @@ type Status struct {
 	CapacityStats
 	FileReadStats
 	Change        ProfileChange `json:"profile_change,omitzero"`
+	Costs         *CostReport   `json:"costs,omitempty"`
 	UptimeSeconds int64         `json:"uptime_seconds"`
 	Active        int           `json:"active"`
 	Completed     int64         `json:"completed"`
@@ -60,6 +61,7 @@ type Minute struct {
 	CapacityStats
 	FileReadStats
 	Time              int64   `json:"time"`
+	Cost              float64 `json:"cost,omitempty"`
 	Requests          int64   `json:"requests"`
 	Failed            int64   `json:"failed"`
 	Canceled          int64   `json:"canceled"`
@@ -131,6 +133,7 @@ type statistics struct {
 	outputTime   time.Duration
 	models       map[string]*modelTotals
 	queues       map[string]QueueStats
+	costs        *costLedger
 }
 
 func (stats *statistics) configure(settings Runtime) {
@@ -296,6 +299,10 @@ func (stats *statistics) generation(name, pool string, start time.Time, usage *t
 	defer stats.mu.Unlock()
 	bin := stats.currentMinute()
 	bin.Calls++
+	if stats.costs != nil {
+		stats.costs.record(name, usage, bin)
+	}
+
 	var input, output int64
 	if usage != nil {
 		input = int64(cmp.Or(usage.PromptTokens, usage.InputTokens))
@@ -333,6 +340,7 @@ func (stats *statistics) snapshot(pools ...PoolStatus) Status {
 	defer stats.mu.Unlock()
 	now := time.Now()
 	result := stats.totals
+	result.Costs = stats.costs.snapshot(now)
 	result.Pools = pools
 	for index := range result.Pools {
 		pool := &result.Pools[index]

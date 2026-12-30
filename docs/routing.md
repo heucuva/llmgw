@@ -86,7 +86,7 @@ the requested `effort`. The stages have these additional inputs and actions:
 | Stage | Additional facts | `then` |
 |---|---|---|
 | `queue` | None | `max_waiters` (zero disables waiting), `timeout`, and optional `wait_inactive`, `initial_backoff`, `max_backoff` and `backoff_factor`. |
-| `classify` | `classifier` (registry name), `mode` (`history`, `delta`, `replay`), `pass` (`primary`, `retry`, `judge`) | `timeout`, `sample_runes`, `max_tokens`, `max_response_bytes`, optional `effort_order` for local retries, and optional `watch_npu` and `npu_retries` for managed classifiers. |
+| `classify` | `classifier` (registry name), `mode` (`history`, `delta`, `replay`), `pass` (`primary`, `retry`, `judge`) | `timeout`, `sample_runes`, `sample_separator`, `temperature`, `max_tokens`, `max_response_bytes`, optional `effort_order` for local retries, and optional `watch_npu` and `npu_retries` for managed classifiers. |
 | `specialty` | Routing facts below | A specialty name. Under `specialization`, prefer exceptional members listing that name. |
 | `escalation` | Routing facts below | `{promote: reason}` or `{skip: true}`. Optional `deduplicate_by: answer` identifies repeats by the prior answer instead of the task. An optional `judge` requires a second local decision. |
 | `promoted_label` | Routing facts below | An enabled classification to report after successful promotion. No match keeps the original classification. |
@@ -166,7 +166,13 @@ changes which provider errors trigger a retry. Approve pending rule changes in `
 ## Classifier input
 
 By default the local classifier gets at most 2,000 characters of conversation text,
-keeping both ends of long samples. The route log shows `classify_input`:
+keeping both ends of long samples. Each `rules.classify` action can set
+`sample_separator` (default `"\n...\n"`, included in `sample_runes` with at
+least one character left on each side) and `temperature` (0 through 2, default
+0). `classification.media_placeholder` and `classification.tool_placeholder`
+set classifier text for media without accompanying text and empty tool results.
+They do not replace the user's instructions or modify the generation body.
+The route log shows `classify_input`:
 
 - `history`: No previously classified request matches the start of this
   conversation. Sample user, assistant and tool-result text together.
@@ -300,6 +306,21 @@ Repeat protection always spans the whole exceptional pool.
 Ordinary overflow tries all eligible normal pools first regardless of the
 specialists' priorities. A promotion reverses that order. A failed upstream
 request is not replayed on another provider.
+
+The optional [input compaction fallback](planning.md#specialist-summaries)
+has its own `planner.compaction.specialist_escalation` settings. `enabled`
+authorizes **internal editing only**, independently of `rules.escalation`
+and overflow classifications. `pools` defaults to `[exceptional]`; a custom
+order replaces that list. Separate source and destination filters apply
+before reservation. The first eligible pool uses its own member strategy,
+subject to Chat support, remote opt-in, locality, schedule, shared capacity,
+cooldown and per-key task repeat protection across all destinations.
+Each round consumes the
+usual allowance, even if the specialist's own budget check fails. The gateway
+reserves one specialist and rechecks its schedule and allowance before each
+additional round. Multiple edits in one reply cost one round. It never queues
+for a busy or inactive specialist while holding the original worker. The
+specialist never takes over the original generation.
 
 | Strategy | Selection among available, compatible specialists |
 |---|---|

@@ -184,7 +184,10 @@ $pool = "$env:APPDATA\llmgw\config.yaml"
 through a secure channel. Key names are unique within each username. Both names
 are case-sensitive. Each key keeps its own classification history, worker
 affinity and retry state, even when the owner is the same. Use `--user` for
-all operations on assigned keys. The default lifetime is 30 days. `--duration` accepts
+all operations on assigned keys. `api_keys.default_duration` defaults to `30d`
+and applies to new listener keys created in the CLI and console. An explicit
+duration wins. Changing the default does not change existing expirations,
+including during rotation. Both the setting and `--duration` accept
 [durations](configuration.md#sizes-and-times) of at least one second, or `forever` for a key that does
 not expire. `list` shows names, creation times, lifetimes, expirations and
 status, never tokens. Clients can list their own keys but cannot change them.

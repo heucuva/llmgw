@@ -110,6 +110,19 @@ func runWorkflowCommand(cmd *cobra.Command, args []string, options workflow.Opti
 		return err
 	}
 
+	settings := config.Runtime.WithDefaults()
+	if !cmd.Flags().Changed("output") {
+		format = settings.WorkflowOutput
+	}
+
+	if !cmd.Flags().Changed("dir") && settings.WorkflowDirectory != "" {
+		options.Directory = settings.WorkflowDirectory
+	}
+
+	if !cmd.Flags().Changed("team") {
+		options.Team = settings.WorkflowTeam
+	}
+
 	if cmd.Name() == "init" {
 		dir := filepath.Dir(path)
 		if project, _ := cmd.Flags().GetBool("project"); project {
@@ -117,8 +130,7 @@ func runWorkflowCommand(cmd *cobra.Command, args []string, options workflow.Opti
 		}
 
 		name := filepath.Join(dir, "workflows", "ask.yaml")
-		sample := workflow.Definition{Name: "ask", Steps: []workflow.Step{{Name: "answer", Type: "query", Prompt: "{{ args.question }}"}}}
-		if err := (profile.Document{Settings: sample}).Write(name, true); err != nil {
+		if err := (profile.Document{Settings: workflow.Starter()}).Write(name, true); err != nil {
 			return err
 		}
 
@@ -166,7 +178,7 @@ func runWorkflowCommand(cmd *cobra.Command, args []string, options workflow.Opti
 		return err
 	}
 
-	if debug, _ := cmd.Flags().GetBool("debug"); debug {
+	if debug, _ := cmd.Flags().GetBool("debug"); debug || !cmd.Flags().Changed("debug") && *settings.WorkflowDebug {
 		cmd.PrintErrf("project=%s team=%s ecosystem=%s history=%t\n", runner.Directory, runner.Team, runner.Ecosystem, history != nil)
 	}
 

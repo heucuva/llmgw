@@ -17,8 +17,6 @@ import (
 	"github.com/heucuva/llmgw/internal/workflow"
 )
 
-const DefaultApprovalTimeout = 5 * time.Minute
-
 type workflowControl struct {
 	options workflow.Options
 	root    os.FileInfo

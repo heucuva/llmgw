@@ -224,11 +224,20 @@ step may have produced side effects before the last checkpoint.
 
 ## Management console
 
+For workflow commands, `runtime.workflow_directory` (absolute path),
+`runtime.workflow_team`, `runtime.workflow_output` (`console`, `json` or
+`quiet`) and `runtime.workflow_debug` supply defaults for `--dir`, `--team`,
+`--output` and `--debug`. Resume uses the saved directory and team. These
+defaults never grant permission to run project-supplied workflows or backends.
+
 ```powershell
 llmgw serve --web --workflow-dir 'D:\projects\billing' --workflow-approval-timeout 5m
 ```
 
-Workflows are off in the console by default. Pin an absolute path when starting
+Workflows are off in the console by default. `runtime.workflow_team` supplies
+the console team unless `--team` is given. `admin.workflow_approval_timeout`
+defaults to `5m`; `--workflow-approval-timeout` overrides it. The console
+requires explicit `--workflow-dir` even with a CLI default. Pin an absolute path when starting
 `serve`; project trust flags are server options, not browser choices. Sign in and
 open **Workflows**. Choose a workflow and team, enter arguments, then select **Preview**.
 Review the commands, destinations and verification settings before **Approve and run**.

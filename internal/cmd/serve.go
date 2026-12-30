@@ -48,7 +48,7 @@ func (application *app) serve() *cobra.Command {
 	cmd.Flags().Bool("console-only", false, "Start the web console and wait for an administrator to start inference")
 	cmd.Flags().Uint16("web-port", adminauth.WebPort, "Loopback console port (0 selects a free port)")
 	cmd.Flags().String("workflow-dir", "", "Enable administrator workflows pinned to an absolute project directory")
-	cmd.Flags().Duration("workflow-approval-timeout", console.DefaultApprovalTimeout, "Lifetime of one workflow preview approval")
+	cmd.Flags().Duration("workflow-approval-timeout", adminauth.DefaultApprovalTimeout, "Lifetime of one workflow preview approval")
 	workflowFlags(cmd, new(workflow.Options))
 	cmd.Flags().Bool("request-usage", false, "Ask streaming Chat workers for usage if the client did not specify it")
 	cmd.MarkFlagsMutuallyExclusive("quiet", "request-usage")
@@ -137,13 +137,21 @@ func (application *app) run(cmd *cobra.Command, startChat func(*conversation) er
 		login = adminauth.NewLogin(policy, primary, host, int64(config.Runtime.WithDefaults().ConsoleBytes))
 	}
 
-	admin, key := console.NewManager(host, application.path, config, keyDuration, login)
+	admin, key := console.NewManager(host, application.path, config, apikey.ParseLifetime, login)
 	if workDir != "" {
 		options := workflow.Options{Directory: workDir}
 		options.Team, _ = cmd.Flags().GetString("team")
+		if !cmd.Flags().Changed("team") {
+			options.Team = config.Runtime.WorkflowTeam
+		}
+
 		options.ProjectWorkflows, _ = cmd.Flags().GetBool("allow-project-workflows")
 		options.ProjectBackends, _ = cmd.Flags().GetBool("allow-project-backends")
 		timeout, _ := cmd.Flags().GetDuration("workflow-approval-timeout")
+		if !cmd.Flags().Changed("workflow-approval-timeout") {
+			timeout = time.Duration(policy.WorkflowApprovalTimeout)
+		}
+
 		if err := admin.EnableWorkflows(options, timeout); err != nil {
 			return err
 		}
@@ -158,6 +166,10 @@ func (application *app) run(cmd *cobra.Command, startChat func(*conversation) er
 
 		if !reflect.DeepEqual(config.Admin, next.Admin) {
 			return errors.New("administration changes require a fresh serve command")
+		}
+
+		if workDir != "" && !cmd.Flags().Changed("team") && config.Runtime.WorkflowTeam != next.Runtime.WorkflowTeam {
+			return errors.New("console workflow team changes require a fresh serve command")
 		}
 
 		if next.APIKeys != nil && session.reload != nil {
@@ -273,6 +285,15 @@ func (application *app) runOnce(cmd *cobra.Command, startChat func(*conversation
 		options.RequestUsage, err = cmd.Flags().GetBool("request-usage")
 		if err != nil {
 			return err
+		}
+
+		settings := config.Runtime.WithDefaults()
+		if !cmd.Flags().Changed("quiet") && !options.RequestUsage {
+			quiet = *settings.Quiet
+		}
+
+		if !cmd.Flags().Changed("request-usage") && !quiet {
+			options.RequestUsage = *settings.RequestUsage
 		}
 
 		if !quiet {

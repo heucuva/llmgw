@@ -96,7 +96,12 @@ Profiles that only specify URLs continue to use those URLs by default.
 .\llmgw.exe npu xdna1 qwen2.5:0.5b --serve=11436 --bin-dir $env:LLMGW_NPU_BIN
 ```
 
-`--serve` alone binds `127.0.0.1:11435`. Use another port when an existing
+Standalone `npu` does not require a gateway profile. Pass `-c PATH` or
+`--config PATH` to use its `runtime.npu_tokens`, `runtime.npu_port` and
+HTTP settings. `--runtime JSON` overrides individual runtime fields. Explicit
+`--tokens` and `--serve=PORT` take precedence over both.
+
+By default `--serve` alone binds `127.0.0.1:11435`. Use another port when an existing
 WinNPU adapter is running. `-n` / `--tokens` defaults to 128 for prompts and
 Ollama generation. The adapter serves `/v1/models`, `/v1/chat/completions`
 and `/chat/completions`, plus Ollama `/api/version`, `/api/tags`, `/api/ps`,

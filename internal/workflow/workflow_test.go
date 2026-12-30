@@ -122,6 +122,11 @@ steps:
 	if err != nil || len(preview.Steps) != 3 || !strings.Contains(preview.Steps[0].Run, "diff") || preview.Steps[1].Execution != parallel {
 		t.Fatalf("review: %v %v", preview, err)
 	}
+
+	if !strings.HasSuffix(preview.Steps[1].Prompt, "\n{{ steps.diff.output }}") ||
+		!strings.HasSuffix(preview.Steps[2].Prompt, "\nDiff: {{ steps.diff.output }}\nFindings: {{ steps.reviews.output }}") {
+		t.Fatal("review preview lost the diff or findings placeholders")
+	}
 }
 
 func TestApply(t *testing.T) {

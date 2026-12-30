@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/heucuva/llmgw/internal/codec"
 	"github.com/heucuva/llmgw/internal/decision"
 	"github.com/heucuva/llmgw/internal/npu"
 	"github.com/heucuva/llmgw/internal/openai"
@@ -96,6 +98,145 @@ func TestStatusTimings(t *testing.T) {
 		after := stats.snapshot()
 		if after.History[statusMinutes-1].Requests != 0 || after.Completed != 20 || after.History[statusMinutes-1].CapacityStats != (CapacityStats{}) || after.CapacityStats != want {
 			t.Error("history should expire independently of lifetime totals")
+		}
+	})
+}
+
+func TestCacheWritePricing(t *testing.T) {
+	const responseUsage = `{"input_tokens":12000,"input_tokens_details":{
+		"cached_tokens":4000,"cache_write_tokens":7000,
+		"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}}}`
+	var usage tokenUsage
+	if err := json.Unmarshal([]byte(responseUsage), &usage); err != nil {
+		t.Fatal(err)
+	}
+
+	want := costTokens{input: 1000, cached: 4000, writes: 3000, writes12h: 4000}
+	if got, ok := usage.billableTokens(); !ok || got != want {
+		t.Fatalf("cache write split: got %+v, want %+v", got, want)
+	}
+
+	usage.InputDetails.CacheWriteTokens++
+	if _, ok := usage.billableTokens(); ok {
+		t.Fatal("accepted a write total inconsistent with the lifetime breakdown")
+	}
+}
+
+func TestLongContextPricing(t *testing.T) {
+	data, err := os.ReadFile("../../examples/openai/costs.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	config := DefaultConfig()
+	if err := codec.Decode(data, &config.Costs); err != nil {
+		t.Fatal(err)
+	}
+
+	for alias, id := range map[string]string{
+		"luna": "gpt-6-luna", "terra": "gpt-6.1-terra", "sol": "gpt-6.2-sol",
+		"astra": "gpt-6.3-astra", "astra-exceptional": "gpt-6.3-astra",
+	} {
+		var model Model
+		model.Name, model.Model = alias, id
+		config.Models = append(config.Models, model)
+	}
+
+	if err := config.Costs.validate(config.Models); err != nil {
+		t.Fatal(err)
+	}
+
+	config.Costs.PerMillion["classifier"] = TokenRates{Input: new(1.0)}
+	ledger := newCostLedger(config)
+	details := &inputDetails{CachedTokens: 200000, CacheWriteTokens: 60000, CacheWriteDetails: &cacheWriteDetails{TTL30mTokens: 50000, TTL12hTokens: 10000}}
+	for _, test := range []struct {
+		name  string
+		usage tokenUsage
+		want  float64
+	}{
+		{"astra", tokenUsage{PromptTokens: 272000, CompletionTokens: 10000, PromptDetails: details}, 1.276},
+		{"astra-exceptional", tokenUsage{InputTokens: 272001, OutputTokens: 10000, InputDetails: details}, 2.352016},
+		{"luna", tokenUsage{InputTokens: 100000, OutputTokens: 10000}, 0.015},
+		{"terra", tokenUsage{InputTokens: 300000, OutputTokens: 10000}, 0.675},
+		{"sol", tokenUsage{InputTokens: 100000, OutputTokens: 10000}, 0.30},
+		{"classifier", tokenUsage{InputTokens: 300000}, 0.30},
+	} {
+		bin := Minute{Time: time.Now().Unix()}
+		ledger.record(test.name, &test.usage, &bin)
+		if delta := bin.Cost - test.want; delta < -1e-10 || delta > 1e-10 {
+			t.Errorf("%s cost = %v, want %v", test.name, bin.Cost, test.want)
+		}
+	}
+}
+
+func TestCostStatus(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := DefaultConfig()
+		workers := newPool(config)
+		if workers.stats.snapshot().Costs != nil {
+			t.Fatal("costs must be opt-in")
+		}
+
+		config.Costs = CostPolicy{Enabled: true, MonthlyBudget: 100, PerMillion: map[string]TokenRates{
+			config.Model(DefaultName).Model: {Input: new(2.0), CachedInput: new(0.5), CacheWrite: new(4.0), CacheWrite12h: new(8.0), Output: new(10.0)},
+			"classifier":                    {Input: new(0.0)},
+		}}
+		priced := newPool(config)
+		priced.inherit(workers)
+		stats := priced.stats
+		idle := []ModelCost{{Name: "classifier"}, {Name: DefaultName}}
+		if initial := stats.snapshot().Costs; initial.CostTotals != (CostTotals{}) || !reflect.DeepEqual(initial.Models, idle) {
+			t.Fatalf("expected idle registrations before the first call: %+v", initial)
+		}
+
+		stats.generation(DefaultName, "standard", time.Now(), &tokenUsage{InputTokens: 1000000, OutputTokens: 100000,
+			InputDetails: &inputDetails{CachedTokens: 500000, CacheWriteTokens: 125000, CacheWriteTokens12h: 125000}})
+		stats.generation("classifier", classifierPool, time.Now(), &tokenUsage{PromptTokens: 10, CompletionTokens: 3})
+		stats.generation(DefaultName, "simple", time.Now(), nil)
+		snapshot := stats.snapshot()
+		report := snapshot.Costs
+		if report == nil || report.Currency != "USD" || report.MonthlyBudget != 100 || report.Estimated != 3.25 ||
+			report.Calls != 3 || report.MissingUsage != 1 || report.UnpricedTokens != 3 || report.Tokens != 1100013 ||
+			len(report.Models) != 2 || report.Models[0].Name != DefaultName || len(report.Models[0].Lines) != 5 || snapshot.History[statusMinutes-1].Cost != 3.25 {
+			t.Fatalf("wrong cost breakdown: %+v", report)
+		}
+
+		config.Costs.PerMillion[DefaultName] = TokenRates{Input: new(1.0)}
+		updated := newPool(config)
+		updated.inherit(priced)
+		updated.stats.generation(DefaultName, "standard", time.Now(), &tokenUsage{InputTokens: 1000000})
+		if updated.stats.snapshot().Costs.Estimated != 4.25 || report.Models[0].Lines[0].Tokens != 250000 {
+			t.Fatal("reloading prices changed past charges or an earlier snapshot")
+		}
+
+		time.Sleep(time.Minute)
+		config.Runtime.StatusMinutes = 5
+		resized := newPool(config)
+		resized.inherit(updated)
+		after := resized.stats.snapshot()
+		if len(after.History) != 5 || after.Costs.Estimated != 4.25 || after.Costs.Since != report.Since {
+			t.Fatal("resizing the statistics window reset the monthly estimate")
+		}
+
+		time.Sleep(32 * 24 * time.Hour)
+		if next := resized.stats.snapshot().Costs; next.CostTotals != (CostTotals{}) || !reflect.DeepEqual(next.Models, idle) {
+			t.Fatalf("expected idle registrations after the UTC month boundary: %+v", next)
+		}
+
+		resized.stats.generation(DefaultName, "standard", time.Now(), &tokenUsage{InputTokens: 1000000})
+		config.Costs.Currency = "EUR"
+		changed := newPool(config)
+		changed.inherit(resized)
+		if fresh := changed.stats.snapshot(); fresh.Costs.Currency != "EUR" || fresh.Costs.Calls != 0 || fresh.History[4].Cost != 0 {
+			t.Fatal("currency change retained previous charges")
+		}
+
+		changed.stats.generation(DefaultName, "standard", time.Now(), &tokenUsage{InputTokens: 1000000})
+		config.Costs.Enabled = false
+		disabled := newPool(config)
+		disabled.inherit(changed)
+		if off := disabled.stats.snapshot(); off.Costs != nil || off.History[4].Cost != 0 {
+			t.Fatal("disabled tracking still shows costs")
 		}
 	})
 }
@@ -1219,11 +1360,25 @@ func TestPoolReasoningForwarding(t *testing.T) {
 		{"chat functions", ChatAPI, `{"messages":[{"role":"user","content":"test"}],"functions":[{"name":"read_file"}]}`, "none"},
 		{"responses tools", ResponsesAPI, `{"input":"test","reasoning":{"effort":"medium"},"tools":[{"type":"function","name":"read_file"}]}`, "low"},
 		{"responses", ResponsesAPI, `{"input":"test","reasoning":{"effort":"low","summary":"auto"}}`, "none"},
+		{"responses effort alias", ResponsesAPI, `{"input":"test","reasoning_effort":"high"}`, "high"},
+		{"responses alias and summary", ResponsesAPI, `{"input":"test","reasoning_effort":"low","reasoning":{"summary":"auto"}}`, "none"},
+		{"responses matching efforts", ResponsesAPI, `{"input":"test","reasoning_effort":"l\u006fw","reasoning":{"effort":"low"}}`, "none"},
+		{"responses null alias", ResponsesAPI, `{"input":"test","reasoning_effort":null,"reasoning":{"effort":"high"}}`, "high"},
+		{"responses null native", ResponsesAPI, `{"input":"test","reasoning_effort":"low","reasoning":{"effort":null}}`, "none"},
+		{"responses conflicting efforts", ResponsesAPI, `{"input":"test","reasoning_effort":"low","reasoning":{"effort":"high"}}`, ""},
+		{"responses invalid alias", ResponsesAPI, `{"input":"test","reasoning_effort":"unknown"}`, ""},
+		{"responses invalid reasoning", ResponsesAPI, `{"input":"test","reasoning_effort":"low","reasoning":true}`, ""},
 		{"unmapped", ChatAPI, `{"messages":[{"role":"user","content":"test"}],"reasoning_effort":"high"}`, "high"},
 		{"omitted", ResponsesAPI, `{"input":"test"}`, "low"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			var counts atomic.Int32
 			upstream := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+				if test.want == "" {
+					t.Error("invalid effort reached an upstream")
+					return
+				}
+
 				var body map[string]json.RawMessage
 				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 					t.Error(err)
@@ -1246,8 +1401,18 @@ func TestPoolReasoningForwarding(t *testing.T) {
 						err)
 				}
 
-				if test.name == "responses" && string(body["reasoning"]) != `{"effort":"none","summary":"auto"}` {
+				if test.api == ResponsesAPI && body["reasoning_effort"] != nil {
+					t.Error("Chat effort field leaked into Responses")
+				}
+
+				if (test.name == "responses" || test.name == "responses alias and summary") && string(body["reasoning"]) != `{"effort":"none","summary":"auto"}` {
 					t.Error("mapping changed other reasoning settings")
+				}
+
+				if req.URL.Path == "/"+openai.CountAPI {
+					counts.Add(1)
+					io.WriteString(out, `{"input_tokens":20}`)
+					return
 				}
 
 				io.WriteString(out, `{}`)
@@ -1261,6 +1426,10 @@ func TestPoolReasoningForwarding(t *testing.T) {
 			answer.ReasoningEfforts = []string{"none", "low", "high", "xhigh"}
 			answer.ReasoningEffort = "xhigh"
 			answer.ChatToolReasoningEffort = "none"
+			if test.api == ResponsesAPI {
+				answer.ContextTokens, answer.MaxInputTokens, answer.MaxOutputTokens = 1050000, 272000, 128000
+			}
+
 			config.Pool("standard").ReasoningEffortMap = map[string]string{"default": "low", "medium": "low", "low": "none"}
 			var logs strings.Builder
 			handler, err := NewWithOptions(config, Options{Logger: log.New(&logs, "", 0)})
@@ -1270,6 +1439,18 @@ func TestPoolReasoningForwarding(t *testing.T) {
 
 			out := httptest.NewRecorder()
 			handler.ServeHTTP(out, httptest.NewRequest(http.MethodPost, "/v1/"+test.api, strings.NewReader(test.input)))
+			if test.want == "" {
+				if out.Code != http.StatusBadRequest || !strings.Contains(out.Body.String(), "reasoning") {
+					t.Fatalf("expected reasoning validation error, got HTTP %d: %s", out.Code, out.Body.String())
+				}
+
+				return
+			}
+
+			if test.api == ResponsesAPI && counts.Load() != 1 {
+				t.Errorf("expected one Responses input count, got %d", counts.Load())
+			}
+
 			if out.Code != http.StatusOK || !strings.Contains(logs.String(), "effort="+test.want+" ") {
 				t.Fatalf("HTTP %d: %s",
 					out.Code,
@@ -1610,6 +1791,7 @@ func TestContextRetryLimits(t *testing.T) {
 		{"counter failed", http.StatusBadGateway, 1, DefaultName},
 		{"unsupported vision", http.StatusRequestEntityTooLarge, 1, DefaultName},
 		{"compaction then larger worker", http.StatusOK, 3, "large"},
+		{"compaction summary then larger worker", http.StatusOK, 4, "large"},
 		{"compaction still too large", http.StatusRequestEntityTooLarge, 2, DefaultName},
 		{"compaction recount budget", http.StatusRequestEntityTooLarge, 3, DefaultName},
 		{"compaction recount failed", http.StatusBadGateway, 2, DefaultName},
@@ -1618,6 +1800,7 @@ func TestContextRetryLimits(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			withHistory := strings.HasPrefix(test.name, "compaction ")
+			escalate := test.name == "compaction summary then larger worker"
 			history := strings.Repeat("private history ", 300)
 			var counts, generations atomic.Int32
 			upstream := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
@@ -1637,6 +1820,10 @@ func TestContextRetryLimits(t *testing.T) {
 						if err != nil || strings.Contains(string(data), history) != original {
 							t.Error("only the same-worker recount should use shorter history")
 						}
+
+						if escalate && strings.Contains(string(data), "specialist note") != (counts.Load() == 3) {
+							t.Error("summary should be counted only on the first worker")
+						}
 					}
 
 					if test.name == "compaction recount budget" {
@@ -1650,6 +1837,12 @@ func TestContextRetryLimits(t *testing.T) {
 					}
 
 					io.WriteString(out, `{"input_tokens":112866}`)
+				case "/special/" + ChatAPI:
+					if !escalate || counts.Load() != 2 {
+						t.Error("unexpected exceptional generation")
+					}
+
+					io.WriteString(out, summaryReply("specialist note"))
 				case "/large/" + ChatAPI:
 					generations.Add(1)
 					if withHistory {
@@ -1696,6 +1889,11 @@ func TestContextRetryLimits(t *testing.T) {
 			special := large
 			special.Name, special.BaseURL = "special", upstream.URL+"/special"
 			special.APIs = []string{ChatAPI}
+			if escalate {
+				config.Planner.Compaction.SpecialistEscalation.Enabled = new(true)
+				special.TokenCounter = openai.O200kCount
+			}
+
 			if test.name == "cooling alternative" {
 				small.ContextTokens, small.MaxInputTokens = 262144, 115072
 				large.Cooldown, large.TokenCounter = testCooldown, openai.O200kCount
@@ -1913,7 +2111,17 @@ func TestInputCompaction(t *testing.T) {
 }
 
 func TestInputCompactionManyShortResults(t *testing.T) {
-	const reported = 289220
+	checkToolResultBudget(t, 289220, strings.Repeat(" x", 800), "", 0)
+}
+
+func TestInputCompactionResidualOverflow(t *testing.T) {
+	const original = 399122
+	const residual = 285569
+	checkToolResultBudget(t, original, strings.Repeat(" x", 410), strings.Repeat(" z", 1630), residual)
+}
+
+func checkToolResultBudget(t *testing.T, reported int, output, firstExtra string, residual int) {
+	t.Helper()
 	const ceiling = 272000
 	const margin = 10
 	config := DefaultConfig()
@@ -1924,9 +2132,14 @@ func TestInputCompactionManyShortResults(t *testing.T) {
 	items := []map[string]string{{"role": "user", "content": "inspect"}}
 	for index := range 300 {
 		id := fmt.Sprintf("call_%d", index)
+		result := id + output
+		if index == 0 {
+			result += firstExtra
+		}
+
 		items = append(items,
 			map[string]string{"type": "function_call", "call_id": id, "name": "read", "arguments": "{}"},
-			map[string]string{"type": "function_call_output", "call_id": id, "output": id + strings.Repeat(" x", 800)})
+			map[string]string{"type": "function_call_output", "call_id": id, "output": result})
 	}
 
 	items = append(items, map[string]string{"role": "user", "content": "current question"})
@@ -1947,22 +2160,38 @@ func TestInputCompactionManyShortResults(t *testing.T) {
 			err)
 	}
 
+	if residual > 0 {
+		policy := gateway.planning.Compaction
+		gateway.planning.Compaction.InputMinExcerptRunes = 128
+		_, status, err := gateway.preflight(t.Context(), &selected, &requirements{}, body, nil, &requestLog{})
+		if status != http.StatusRequestEntityTooLarge || err == nil || !strings.Contains(err.Error(), fmt.Sprintf("input=%d reserve=0", residual)) || !strings.Contains(err.Error(), "recounts=3") {
+			t.Fatalf("explicit excerpt minimum did not reproduce the reported overflow: HTTP %d: %v",
+				status,
+				err)
+		}
+
+		gateway.planning.Compaction = policy
+	}
+
 	request, status, err := gateway.preflight(t.Context(), &selected, &requirements{}, body, nil, &requestLog{})
-	if err != nil || int(worker.ContextTokens)-request.budget.remaining > ceiling {
-		t.Fatalf("short results exceeded the aggregate budget: HTTP %d: %v",
+	if err != nil || request.budget.input > ceiling || int(worker.ContextTokens)-request.budget.remaining > ceiling {
+		t.Fatalf("residual overflow: HTTP %d: %v",
 			status,
 			err)
 	}
 
 	var sent []map[string]string
-	if json.Unmarshal(request.body["input"], &sent) != nil || len(sent) != len(items) || !reflect.DeepEqual(sent[0], items[0]) ||
-		!reflect.DeepEqual(sent[len(sent)-1], items[len(items)-1]) || string(body["input"]) != string(planJSON(items)) {
-		t.Fatal("compaction changed a user turn, original history, or item count")
+	if json.Unmarshal(request.body["input"], &sent) != nil || len(sent) != len(items) || string(body["input"]) != string(planJSON(items)) {
+		t.Fatal("changed original history or dropped items")
 	}
 
-	for index := 1; index < len(sent)-1; index += 2 {
-		if !reflect.DeepEqual(sent[index], items[index]) || sent[index+1]["call_id"] != sent[index]["call_id"] {
-			t.Fatal("compaction broke a tool exchange")
+	for index, item := range items {
+		if item["type"] == "function_call_output" {
+			if sent[index]["call_id"] != item["call_id"] || sent[index]["output"] == "" {
+				t.Fatal("lost tool output or pairing")
+			}
+		} else if !reflect.DeepEqual(sent[index], item) {
+			t.Fatal("changed user instructions or tool arguments")
 		}
 	}
 }

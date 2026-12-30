@@ -95,7 +95,7 @@ func TestConsole(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.yaml")
 	config := gateway.DefaultConfig()
-	config.APIKeys = &apikey.Config{Vault: filepath.Join(dir, "keys"), UnlockFile: filepath.Join(dir, "unlock")}
+	config.APIKeys = &apikey.Config{Vault: filepath.Join(dir, "keys"), UnlockFile: filepath.Join(dir, "unlock"), DefaultDuration: "1h"}
 	if err := config.APIKeys.Init(nil); err != nil {
 		t.Fatal(err)
 	}
@@ -125,11 +125,20 @@ func TestConsole(t *testing.T) {
 		}
 
 		out.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(out, "data: {\"choices\":[{\"delta\":{\"content\":\"sample answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+		io.WriteString(out, `data: {"choices":[{"delta":{"content":"sample answer"},"finish_reason":"stop"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":1000,"prompt_tokens_details":{"cached_tokens":500},"completion_tokens":250}}
+
+data: [DONE]
+
+`)
 	}))
 	defer model.Close()
 	config.Model("classifier").BaseURL = model.URL + "/classifier"
 	config.Model(gateway.DefaultName).BaseURL = model.URL + "/worker"
+	config.Costs = gateway.CostPolicy{Enabled: true, PerMillion: map[string]gateway.TokenRates{
+		gateway.DefaultName: {Input: new(125.0), CachedInput: new(0.0), Output: new(250.0)},
+	}}
 	if err := config.Save(path); err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +201,11 @@ func TestConsole(t *testing.T) {
 		t.Fatal("backup or edited profile did not round trip")
 	}
 
-	const create = `{"action":"create","username":"test","name":"editor","duration":"1h"}`
+	if !strings.Contains(request("GET", "/api/keys", "", key, nil, 200).Body.String(), `"default_duration":"1h"`) {
+		t.Fatal("console did not receive the profile's key lifetime")
+	}
+
+	const create = `{"action":"create","username":"test","name":"editor"}`
 	token := request("POST", "/api/keys", create, key, nil, 200).Body.String()
 	request("GET", "/api/status", "", token, nil, 401)
 	request("GET", "/api/keys", "", token, nil, 401)
@@ -218,6 +231,7 @@ func TestConsole(t *testing.T) {
 	live := request("GET", "/api/status", "", key, nil, 200).Body.Bytes()
 	var snapshot struct {
 		Progress []gateway.RequestProgress `json:"progress"`
+		Costs    *gateway.CostReport       `json:"costs"`
 	}
 	if json.Unmarshal(live, &snapshot) != nil || len(snapshot.Progress) != 1 || snapshot.Progress[0].Stage != "generating" || snapshot.Progress[0].API != gateway.ChatAPI {
 		t.Fatal("missing active inference in the admin console")
@@ -238,8 +252,18 @@ func TestConsole(t *testing.T) {
 	}
 
 	release()
-	if code := <-done; code != http.StatusOK || !strings.Contains(request("GET", "/api/status", "", key, nil, 200).Body.String(), `"progress":[]`) {
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("stream failed: HTTP %d", code)
+	}
+
+	finished := request("GET", "/api/status", "", key, nil, 200).Body.Bytes()
+	if json.Unmarshal(finished, &snapshot) != nil || snapshot.Progress == nil || len(snapshot.Progress) != 0 {
 		t.Fatal("completed inference remained visible in admin status")
+	}
+
+	if snapshot.Costs == nil || snapshot.Costs.Estimated != 0.125 || snapshot.Costs.Tokens != 1250 ||
+		snapshot.Costs.UnpricedTokens != 0 || bytes.Contains(finished, []byte("private prompt")) || bytes.Contains(finished, []byte(token)) {
+		t.Fatal("expected only aggregate costs for streamed usage in admin status")
 	}
 
 	for _, action := range []Action{Start, Stop, Restart} {

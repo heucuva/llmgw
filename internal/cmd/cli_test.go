@@ -186,8 +186,59 @@ func TestStatusCapacity(t *testing.T) {
 	}
 }
 
+func TestCostCommands(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "costs.yaml")
+	root := newRoot()
+	root.SetOut(io.Discard)
+	root.SetArgs([]string{"-c", path, "setup", "--costs", `{"enabled":true,"monthly_budget":100,"per_million":{"local":{"input":2.5,"output":8}}}`})
+	if err := root.ExecuteContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	config, err := gateway.Load(path)
+	if err != nil || !config.Costs.Enabled || config.Costs.MonthlyBudget != 100 || config.Costs.PerMillion["local"].Input == nil {
+		t.Fatalf("setup costs: %+v, %v", config.Costs, err)
+	}
+
+	const snapshot = `{"history":[{"time":60}],"costs":{"currency":"USD","since":60,"monthly_budget":100,"estimated":0.00035,"calls":2,"tokens":40,"unpriced_tokens":5,"missing_usage":1,"models":[
+		{"name":"local","calls":1,"tokens":40,"unpriced_tokens":5,"estimated":0.00035,"lines":[{"item":"cached_input","tokens":5,"unpriced_tokens":5},{"item":"output","tokens":35,"estimated":0.00035}]},
+		{"name":"classifier","calls":1,"missing_usage":1},{"name":"sol","calls":0,"tokens":0,"estimated":0,"lines":null}]}}`
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/v1/status" {
+			t.Errorf("unexpected cost request: %s", req.URL.Path)
+		}
+
+		io.WriteString(out, snapshot)
+	}))
+	defer server.Close()
+	var out strings.Builder
+	chat := conversation{baseURL: server.URL + "/v1", client: chatClient, inMemory: true, status: &out}
+	for _, test := range []struct {
+		command, want, exclude string
+		defaultCosts           bool
+	}{
+		{"/status", "Estimated cost (USD) since 1970-01-01 00:01 UTC: 0.00035 / 100.00 monthly budget", "LINE ITEM", false},
+		{"/status --costs", "local cached input 5 5 unpriced local output 35 0 0.00035", "REASONING", false},
+		{"/status --costs --json", `"unpriced_tokens":5`, `"history"`, false},
+		{"/status", "classifier 1 1 0 0 unavailable sol 0 0 0 0 0.00", "REASONING", true},
+		{"/status --costs=false", "Gateway up", "LINE ITEM", true},
+	} {
+		chat.settings.StatusCosts = new(test.defaultCosts)
+		out.Reset()
+		if _, err := chat.handleLine(root, test.command, 80); err != nil {
+			t.Fatal(err)
+		}
+
+		text := strings.Join(strings.Fields(out.String()), " ")
+		if !strings.Contains(text, test.want) || strings.Contains(text, test.exclude) || len(chat.history) != 0 {
+			t.Fatalf("unexpected %s: %s", test.command, text)
+		}
+	}
+}
+
 func TestStatusCommand(t *testing.T) {
 	config := gateway.DefaultConfig()
+	config.Runtime.StatusJSON = new(true)
 	handler, err := gateway.New(config)
 	if err != nil {
 		t.Fatal(err)
@@ -204,7 +255,7 @@ func TestStatusCommand(t *testing.T) {
 	var out strings.Builder
 	root := newRoot()
 	root.SetOut(&out)
-	root.SetArgs([]string{"-c", path, "status", "--json"})
+	root.SetArgs([]string{"-c", path, "status"})
 	if err := root.ExecuteContext(t.Context()); err != nil || !strings.Contains(out.String(), `"completed":0`) || !strings.Contains(out.String(), `"reasoning_stops":0`) {
 		t.Fatalf("status: %v %s", err, out.String())
 	}

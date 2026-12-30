@@ -15,7 +15,7 @@ import (
 func (application *app) setup() *cobra.Command {
 	var output, plannerCache, adminSettings string
 	var rotateAdmin bool
-	var planner, readLoop, watchdog, runtimeSettings string
+	var planner, readLoop, watchdog, runtimeSettings, costs string
 	var listen, classifierURL, classifierModel, workerModel, escalation, classification string
 	var modelTemplates string
 	var definitions, models, pools, remove, removePools []string
@@ -63,6 +63,15 @@ func (application *app) setup() *cobra.Command {
 				if err := codec.Decode([]byte(runtimeSettings), &config.Runtime); err != nil {
 					return fmt.Errorf("--runtime: %w", err)
 				}
+			}
+
+			if flags.Changed("costs") {
+				var policy gateway.CostPolicy
+				if err := codec.Decode([]byte(costs), &policy); err != nil {
+					return fmt.Errorf("--costs: %w", err)
+				}
+
+				config.Costs = policy
 			}
 
 			if flags.Changed("planner") {
@@ -231,6 +240,7 @@ func (application *app) setup() *cobra.Command {
 	flags.StringArrayVar(&models, "model", nil, "add or replace a named model without changing memberships (JSON, repeatable)")
 	flags.StringArrayVar(&pools, "pool", nil, "add or replace a pool and its members (JSON, repeatable)")
 	flags.StringVar(&runtimeSettings, "runtime", "", "update listener, client, telemetry, web and Ollama settings (JSON)")
+	flags.StringVar(&costs, "costs", "", "replace cost tracking, monthly budget and per-million model prices (JSON)")
 	flags.StringVar(&planner, "planner", "", "update planner soft_rounds, controls, budgets and prompt (JSON)")
 	flags.StringVar(&readLoop, "read-loop", "", "update read, search, edit and command limits, resets and guidance (JSON)")
 	flags.StringVar(&watchdog, "reasoning-watchdog", "", "update reasoning detection and same-pool recovery (JSON)")

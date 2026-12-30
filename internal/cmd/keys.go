@@ -142,6 +142,13 @@ func issueKey(cmd *cobra.Command, name string, lifetime time.Duration, rotate bo
 		return err
 	}
 
+	if !rotate && !cmd.Flags().Changed("duration") {
+		lifetime, err = apikey.ParseLifetime(store.DefaultDuration())
+		if err != nil {
+			return err
+		}
+	}
+
 	token, err := store.IssueFor(username, name, lifetime, rotate)
 	if err != nil {
 		return err

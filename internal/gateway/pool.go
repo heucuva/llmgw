@@ -119,6 +119,7 @@ type requirements struct {
 	vision        bool
 	chatTools     bool
 	planning      bool
+	compacting    bool
 	effort        string
 	escalation    string
 	promotedLabel Workload
@@ -346,6 +347,7 @@ type pool struct {
 	inactive    []*workerGroup
 	retry       *workerGroup
 	exceptional *workerGroup
+	compactors  []*workerGroup
 	rules       decisionRules
 	policy      ruleEngine
 	now         func() time.Time
@@ -367,6 +369,7 @@ func newPool(config Config) *pool {
 	policy, _ := config.Rules.withDefaults().compile()
 	workers := &pool{now: time.Now, rules: rules, policy: policy, runtime: config.Runtime.WithDefaults(), stats: &statistics{}}
 	workers.stats.configure(workers.runtime)
+	workers.stats.costs = newCostLedger(config)
 	workers.watchdog = config.Watchdog.withDefaults()
 	states := make(map[string]*modelState)
 	workers.models = states
@@ -374,6 +377,7 @@ func newPool(config Config) *pool {
 		states[model.Name] = &modelState{capacity: model.Capacity, cooldown: workers.newCooldown(model.Settings)}
 	}
 
+	groups := make(map[string]*workerGroup, len(config.Pools))
 	for _, definition := range config.Pools {
 		group := &workerGroup{PoolConfig: definition}
 		shared := workers.newCooldown(definition.Defaults)
@@ -413,6 +417,10 @@ func newPool(config Config) *pool {
 			workers.inactive = append(workers.inactive, group)
 		}
 
+		if len(group.slots) > 0 && definition.Name != classifierPool {
+			groups[definition.Name] = group
+		}
+
 		switch definition.Name {
 		case classifierPool:
 			workers.classifiers = group
@@ -425,7 +433,6 @@ func newPool(config Config) *pool {
 		case exceptionalPool:
 			if len(group.slots) > 0 {
 				workers.exceptional = group
-				workers.escalated = make(map[[sha256.Size]byte]bool)
 			}
 
 		default:
@@ -434,6 +441,17 @@ func newPool(config Config) *pool {
 				workers.retry = group
 			}
 		}
+	}
+
+	specialist := config.Planner.Compaction.withDefaults().SpecialistEscalation
+	for _, name := range specialist.Pools {
+		if group := groups[name]; group != nil && permitsPool(name, specialist.AllowedDestinationPools, specialist.DeniedDestinationPools) {
+			workers.compactors = append(workers.compactors, group)
+		}
+	}
+
+	if workers.exceptional != nil || len(workers.compactors) > 0 {
+		workers.escalated = make(map[[sha256.Size]byte]bool)
 	}
 
 	slices.SortStableFunc(workers.ordinary, func(left, right *workerGroup) int {
@@ -497,21 +515,82 @@ func (workers *pool) resumeComponent(ctx context.Context, groupName, model strin
 func (workers *pool) canEscalate(needs requirements) bool {
 	workers.mu.Lock()
 	defer workers.mu.Unlock()
-	_, err := workers.specialist(needs, workers.now())
+	_, err := workers.specialist(workers.exceptional, needs, workers.now())
 	return err == nil
 }
 
-func (workers *pool) specialist(needs requirements, now time.Time) (int, error) {
-	if workers.exceptional == nil {
+func (workers *pool) specialist(group *workerGroup, needs requirements, now time.Time) (int, error) {
+	if group == nil {
 		return -1, ErrUnsupported
 	}
 
-	index, err := workers.exceptional.choose(ChatAPI, needs, now)
+	index, err := group.choose(ChatAPI, needs, now)
 	if err == nil && workers.escalated[needs.taskID] {
 		return -1, ErrBusy
 	}
 
 	return index, err
+}
+
+func (workers *pool) promote(group *workerGroup, needs requirements, now time.Time) (int, error) {
+	index, err := workers.specialist(group, needs, now)
+	if err != nil {
+		return -1, err
+	}
+
+	workers.escalated[needs.taskID] = true
+	delete(workers.loopRetries, needs.loopKey)
+	return index, nil
+}
+
+func (workers *pool) acquireCompactor(needs requirements) (Endpoint, func(), error) {
+	workers.mu.Lock()
+	defer workers.mu.Unlock()
+	now := workers.now()
+	needs.compacting = true
+	last := ErrUnsupported
+	for _, group := range workers.compactors {
+		index, err := workers.promote(group, needs, now)
+		if err == nil {
+			return workers.reserve(group, index, now, reservationMode{})
+		}
+
+		last = err
+	}
+
+	return Endpoint{}, nil, last
+}
+
+func (workers *pool) compactorRounds(worker *Endpoint, round, limit int) int {
+	workers.mu.Lock()
+	defer workers.mu.Unlock()
+	now := workers.now()
+	position := slices.IndexFunc(workers.compactors, func(group *workerGroup) bool { return group.Name == worker.Pool })
+	if position < 0 {
+		return 0
+	}
+
+	group := workers.compactors[position]
+	for index := range group.slots {
+		entry := &group.slots[index]
+		if entry.worker.Name != worker.Name {
+			continue
+		}
+
+		if round > 1 {
+			if _, closed := entry.inactive(now, entry.cooldown); closed {
+				return 0
+			}
+
+			if entry.cooldown != nil {
+				worker.reservedAt = entry.cooldown.record(now)
+			}
+		}
+
+		return 1 + min(limit-round, entry.cooldown.remaining(now))
+	}
+
+	return 0
 }
 
 func (workers *pool) allowsOverflow(work Workload) bool {
@@ -788,10 +867,8 @@ func (workers *pool) pick(work Workload, api string, needs requirements, now tim
 		})
 	}
 	if work != Classification && !needs.retry && !needs.localOnly && api == ChatAPI && (needs.escalation != "" || overflow) {
-		if index, specialErr := workers.specialist(needs, now); specialErr == nil {
+		if index, specialErr := workers.promote(workers.exceptional, needs, now); specialErr == nil {
 			group, best, err = workers.exceptional, index, nil
-			workers.escalated[needs.taskID] = true
-			delete(workers.loopRetries, needs.loopKey)
 		} else if err == ErrUnsupported || (needs.loopRetry && needs.escalation != "") {
 			group, err = workers.exceptional, specialErr
 		}
@@ -883,7 +960,7 @@ func (group *workerGroup) selectWorker(api string, needs requirements, now time.
 			continue
 		}
 
-		if (group.Name != plannerPool && !slices.Contains(candidate.APIs, api)) || !candidate.supports(needs) {
+		if ((group.Name != plannerPool || needs.compacting) && !slices.Contains(candidate.APIs, api)) || !candidate.supports(needs) {
 			continue
 		}
 

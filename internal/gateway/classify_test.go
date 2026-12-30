@@ -25,6 +25,30 @@ func (worker Endpoint) classify(ctx context.Context, text string) (Workload, err
 	return newPool(DefaultConfig()).classify(ctx, worker, classificationInput{text: text}, requestFacts{}, nil)
 }
 
+func inspectTask(api string, body map[string]json.RawMessage) (taskInput, requirements, error) {
+	return defaultRules.inspectTask(api, body)
+}
+
+func TestClassifierPlaceholders(t *testing.T) {
+	rules, err := (ClassificationPolicy{MediaPlaceholder: "continue", ToolPlaceholder: "output"}).rules()
+	if err != nil || len(rules.messages) != len(defaultRules.messages) {
+		t.Fatal("lost default classification examples", err)
+	}
+
+	body := map[string]json.RawMessage{"input": planJSON([]any{
+		map[string]any{"role": "user", "content": []any{map[string]string{"type": "input_image"}}},
+		map[string]string{"type": "function_call_output", "output": ""},
+	})}
+	task, needs, err := rules.inspectTask(ResponsesAPI, body)
+	if err != nil || !needs.vision || task.user != defaultMediaPlaceholder || !slices.Equal(task.turns, []taskTurn{{"user", "continue"}, {"tool", "output"}}) {
+		t.Fatalf("unexpected classifier placeholders: %+v, %v", task, err)
+	}
+
+	if _, err := (ClassificationPolicy{ToolPlaceholder: " "}).rules(); err == nil {
+		t.Fatal("accepted blank tool placeholder")
+	}
+}
+
 func TestTaskTurns(t *testing.T) {
 	for api, raw := range map[string]string{
 		ChatAPI:      `{"messages":[{"role":"system","content":"hidden"},{"role":"user","content":"context<userRequest>check</userRequest>"},{"role":"assistant","content":"working"},{"role":"tool","content":[{"type":"text","text":"result"},{"type":"image_url","image_url":{"url":"hidden"}}]}]}`,
@@ -105,7 +129,7 @@ func TestClassificationBounds(t *testing.T) {
 	large := "begin" + strings.Repeat("\u754c", 100*maxSampleRunes) + "end"
 	first.turns = append(first.turns, taskTurn{"tool", large})
 	input := history.prepare(ChatAPI, first)
-	messages := defaultRules.input(input.text, maxSampleRunes)
+	messages := defaultRules.input(input.text, ClassifierLimits{SampleRunes: maxSampleRunes})
 	text := messages[len(messages)-1]["content"]
 	if input.mode != "delta" || !utf8.ValidString(text) || utf8.RuneCountInString(text) != maxSampleRunes || !strings.HasPrefix(text, "tool: begin") || !strings.HasSuffix(text, "end") {
 		t.Fatal("large tool delta must retain both ends within the Unicode sample limit")
@@ -120,9 +144,9 @@ func TestClassifierTask(t *testing.T) {
 		request: request,
 		context + "<userRequest>\n" + request + "\n</userRequest>\n":                                     request,
 		"<userRequest>prior task</userRequest>" + context + "<userRequest>" + request + "</userRequest>": request,
-		context + "<userRequest>" + long + "</userRequest>":                                              sample(long, maxSampleRunes),
+		context + "<userRequest>" + long + "</userRequest>":                                              (ClassifierLimits{SampleRunes: maxSampleRunes}).sample(long),
 	} {
-		messages := defaultRules.input(classifierString(t, input), maxSampleRunes)
+		messages := defaultRules.input(classifierString(t, input), ClassifierLimits{SampleRunes: maxSampleRunes})
 		if got := messages[len(messages)-1]["content"]; got != want {
 			t.Errorf("unexpected classifier input: %.80q", got)
 		}
@@ -138,7 +162,7 @@ func TestClassificationPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	messages := rules.input("new task", maxSampleRunes)
+	messages := rules.input("new task", ClassifierLimits{SampleRunes: maxSampleRunes})
 	if len(messages) != 4 || messages[0]["content"] != policy.Prompt || messages[2]["content"] != `{"workload":"review"}` ||
 		!strings.Contains(rules.format, `"enum":["standard","complex","review"]`) || !json.Valid([]byte(rules.format)) {
 		t.Fatalf("unexpected rules: %+v", rules)
@@ -151,7 +175,7 @@ func TestClassificationPolicy(t *testing.T) {
 }
 
 func TestClassifierRuleSelection(t *testing.T) {
-	limits := ClassifierLimits{Timeout: testCooldown, SampleRunes: 50, MaxTokens: 23, MaxResponseBytes: 4096}
+	limits := ClassifierLimits{Timeout: testCooldown, SampleRunes: 5, SampleSeparator: "\u2026", Temperature: 0.25, MaxTokens: 23, MaxResponseBytes: 4096}
 	config := DefaultConfig()
 	config.Rules.Classify = []decision.Rule[ClassifierLimits]{
 		{When: `api == "responses" && pass == "primary" && classifier == "tiny" && mode == "delta"`, Then: limits},
@@ -163,6 +187,18 @@ func TestClassifierRuleSelection(t *testing.T) {
 
 	facts := classifierFacts{requestFacts{API: ResponsesAPI}, "tiny", "delta", "primary"}
 	got, err := newPool(config).policy.classify.Decide(facts)
+	if got.Temperature != limits.Temperature || got.sample("abcdefgh") != "ab\u2026gh" {
+		t.Fatal("classifier sampling settings not applied")
+	}
+
+	for _, invalid := range []float64{-0.1, 2.1} {
+		bad := got
+		bad.Temperature = invalid
+		if bad.validate() == nil {
+			t.Fatal("invalid classifier temperature accepted")
+		}
+	}
+
 	if err != nil || got.MaxTokens != limits.MaxTokens || got.WatchNPU == nil || !*got.WatchNPU || got.NPURetries == nil || *got.NPURetries != 2 {
 		t.Fatalf("unexpected limits: %+v: %v", got, err)
 	}

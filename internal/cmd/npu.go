@@ -74,6 +74,16 @@ func npuCommand() *cobra.Command {
 			}
 
 			var timing gateway.Runtime
+			if cmd.Flags().Changed("config") {
+				path, _ := cmd.Flags().GetString("config")
+				profile, err := gateway.Load(path)
+				if err != nil {
+					return err
+				}
+
+				timing = profile.Runtime
+			}
+
 			if cmd.Flags().Changed("runtime") {
 				if err := codec.Decode([]byte(runtimeSettings), &timing); err != nil {
 					return fmt.Errorf("--runtime: %w", err)
@@ -87,6 +97,11 @@ func npuCommand() *cobra.Command {
 			config.Backend = args[0]
 			if err := config.Validate(); err != nil {
 				return err
+			}
+
+			timing = timing.WithDefaults()
+			if !cmd.Flags().Changed("tokens") {
+				tokenLimit = strconv.Itoa(int(timing.NPUTokens))
 			}
 
 			tokens, err := units.ParseCount(tokenLimit)
@@ -107,7 +122,7 @@ func npuCommand() *cobra.Command {
 			}
 
 			if port == "default" {
-				port = strconv.Itoa(npu.DefaultPort)
+				port = strconv.Itoa(int(timing.NPUPort))
 				if len(args) == 3 {
 					port = args[2]
 				}
@@ -126,7 +141,7 @@ func npuCommand() *cobra.Command {
 			}
 
 			defer listener.Close()
-			return serveNPU(cmd, listener, config, args[1], tokens, timing.WithDefaults())
+			return serveNPU(cmd, listener, config, args[1], tokens, timing)
 		},
 	}
 	flags := cmd.Flags()

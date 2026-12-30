@@ -352,10 +352,10 @@ func (activity *requestLog) planProgress(stage string) error {
 	return err
 }
 
-func (activity *requestLog) planStreamError(api string, status int) {
+func (activity *requestLog) planStreamError(api string, status int, message string) {
 	activity.stage = "stream_error"
 	activity.plannerError = fmt.Sprintf("planner HTTP %d round=%d", status, activity.planRound)
-	failure := map[string]any{"code": "gateway_error", "message": "The gateway could not complete the plan."}
+	failure := map[string]any{"code": "gateway_error", "message": message}
 	if api == ResponsesAPI {
 		failure["type"], failure["sequence_number"], failure["param"] = "error", 0, nil
 		fmt.Fprintf(streamWriter{activity}, "event: error\ndata: %s\n\n", planJSON(failure))

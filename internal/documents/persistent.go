@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -72,6 +73,22 @@ func OpenPersistent(config *Config, aead cipher.AEAD, bindings map[string]string
 	if err := cache.restore(); err != nil {
 		lock.Close()
 		return nil, err
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+
+	for _, entry := range entries {
+		id, scratch := strings.CutPrefix(entry.Name(), scratchPrefix)
+		if scratch && len(id) == len(cache.storage.session) && entry.Type().IsRegular() {
+			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
+				lock.Close()
+				return nil, err
+			}
+		}
 	}
 
 	if oldest := cache.recent.Back(); oldest != nil {

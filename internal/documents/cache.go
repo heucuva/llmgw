@@ -19,12 +19,13 @@ import (
 )
 
 const (
-	defaultQuota = 256 << 20
-	defaultLRU   = 80
-	latestOnly   = 1
-	fullHistory  = "full"
-	maxMatches   = 8
-	PreviewBytes = 320
+	defaultQuota  = 256 << 20
+	defaultLRU    = 80
+	latestOnly    = 1
+	fullHistory   = "full"
+	scratchPrefix = ".compaction-"
+	maxMatches    = 8
+	PreviewBytes  = 320
 )
 
 var (
@@ -164,6 +165,7 @@ type Cache struct {
 	dir        string
 	aead       cipher.AEAD
 	storage    *storage
+	scratch    map[*Scratch]bool
 	index      map[string]*list.Element
 	recoveries map[string]bool
 	recent     list.List
@@ -231,6 +233,11 @@ func (cache *Cache) Close() error {
 		cache.timer.Stop()
 	}
 
+	var cleanup error
+	for file := range cache.scratch {
+		cleanup = errors.Join(cleanup, file.remove())
+	}
+
 	defer func() {
 		cache.aead, cache.index = nil, nil
 		cache.recoveries = nil
@@ -238,10 +245,102 @@ func (cache *Cache) Close() error {
 		cache.used = 0
 	}()
 	if cache.storage != nil {
-		return errors.Join(cache.persist(), cache.storage.lock.Close())
+		return errors.Join(cleanup, cache.persist(), cache.storage.lock.Close())
 	}
 
-	return os.RemoveAll(cache.dir)
+	return errors.Join(cleanup, os.RemoveAll(cache.dir))
+}
+
+type Scratch struct {
+	cache *Cache
+	entry document
+}
+
+func (cache *Cache) NewScratch(owner string, data []byte) (*Scratch, error) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.aead == nil {
+		return nil, os.ErrClosed
+	}
+
+	file := &Scratch{cache: cache, entry: document{owner: owner + ":" + rand.Text(), id: scratchPrefix + rand.Text()}}
+	if err := file.write(data, os.O_CREATE|os.O_EXCL); err != nil {
+		return nil, err
+	}
+
+	if cache.scratch == nil {
+		cache.scratch = make(map[*Scratch]bool)
+	}
+
+	cache.scratch[file] = true
+	return file, nil
+}
+
+func (file *Scratch) write(data []byte, flags int) error {
+	cache := file.cache
+	size := int64(len(data)) + int64(cache.aead.Overhead())
+	if size > int64(cache.config.QuotaBytes)-(cache.used-file.entry.size) {
+		return ErrQuota
+	}
+
+	path := filepath.Join(cache.dir, file.entry.id)
+	out, err := os.OpenFile(path, os.O_WRONLY|flags, 0600)
+	if err != nil {
+		return err
+	}
+
+	sealed := cache.aead.Seal(nil, nil, data, []byte(file.entry.owner+":"+file.entry.id))
+	_, err = out.Write(sealed)
+	if err := errors.Join(err, out.Close()); err != nil {
+		os.Remove(path)
+		return err
+	}
+
+	cache.used += size - file.entry.size
+	file.entry.size = size
+	return nil
+}
+
+func (file *Scratch) Replace(data []byte) error {
+	file.cache.mu.Lock()
+	defer file.cache.mu.Unlock()
+	if !file.cache.scratch[file] {
+		return ErrMissing
+	}
+
+	return file.write(data, os.O_TRUNC)
+}
+
+func (file *Scratch) Read() ([]byte, error) {
+	file.cache.mu.Lock()
+	defer file.cache.mu.Unlock()
+	if !file.cache.scratch[file] {
+		return nil, ErrMissing
+	}
+
+	return file.cache.decrypt(&file.entry)
+}
+
+func (file *Scratch) Close() error {
+	file.cache.mu.Lock()
+	defer file.cache.mu.Unlock()
+	return file.remove()
+}
+
+func (file *Scratch) remove() error {
+	cache := file.cache
+	if !cache.scratch[file] {
+		return nil
+	}
+
+	if err := os.Remove(filepath.Join(cache.dir, file.entry.id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	cache.used -= file.entry.size
+	delete(cache.scratch, file)
+	file.entry.owner = ""
+	return nil
 }
 
 func (cache *Cache) remove(element *list.Element) error {
@@ -372,7 +471,12 @@ func (cache *Cache) SaveTurn(owner string, value any, checkpoint, previous, reco
 
 	size := int64(len(data) + cache.aead.Overhead())
 	limit := int64(cache.config.QuotaBytes)
-	if size > limit || cache.used > limit {
+	var reserved int64
+	for file := range cache.scratch {
+		reserved += file.entry.size
+	}
+
+	if size > limit-reserved || cache.used > limit {
 		return "", ErrQuota
 	}
 
@@ -429,7 +533,7 @@ func (cache *Cache) SaveTurn(owner string, value any, checkpoint, previous, reco
 
 	if cache.used > limit {
 		percent := int64(cache.config.LRUPercent)
-		limit = max(size, limit/100*percent+(limit%100)*percent/100)
+		limit = max(size+reserved, limit/100*percent+(limit%100)*percent/100)
 	}
 
 	if err == nil {
@@ -580,7 +684,7 @@ func (cache *Cache) Usage() Usage {
 
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	return Usage{Documents: len(cache.index), Bytes: cache.used, Quota: int64(cache.config.QuotaBytes), Persistent: cache.config.Persists()}
+	return Usage{Documents: len(cache.index) + len(cache.scratch), Bytes: cache.used, Quota: int64(cache.config.QuotaBytes), Persistent: cache.config.Persists()}
 }
 
 type DocumentInfo struct {

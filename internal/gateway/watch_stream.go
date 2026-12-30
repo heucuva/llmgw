@@ -22,6 +22,7 @@ var (
 
 type watchedReply struct {
 	*reasoningWatch
+	progress   *progressTask
 	guard      *loopGuard
 	limits     LoopLimits
 	repetition loopText
@@ -32,21 +33,26 @@ type watchedReply struct {
 }
 
 func (gateway *router) postGeneration(ctx context.Context, selected reservation, api string, body map[string]json.RawMessage, budget int, activity *requestLog) (*http.Response, error) {
-	taskProgress(ctx).report(progressStage{Stage: "generating", Pool: selected.worker.Pool})
-	worker := selected.worker
-	watchLoop := api == ChatAPI && selected.limits.MinRepeats > 0
-	if !worker.watchReasoning && !watchLoop {
-		return worker.post(ctx, api, body)
+	task := taskProgress(ctx)
+	if !selected.compacting {
+		task.report(progressStage{Stage: "generating", Pool: selected.worker.Pool})
 	}
 
+	worker := selected.worker
+	watchLoop := api == ChatAPI && selected.limits.MinRepeats > 0
 	stream := string(body["stream"]) == "true"
-	reply := watchedReply{limits: selected.limits}
+	streamProgress := task != nil && api == ResponsesAPI && !stream && (worker.Pool == plannerPool || activity.component) &&
+		*gateway.planning.StreamUpstreamResponses
+	reply := watchedReply{limits: selected.limits, progress: task}
 	if watchLoop {
 		reply.guard = &loopGuard{limits: selected.limits, readTools: gateway.readLoop.activeTools()}
 	}
 
 	if worker.watchReasoning {
 		reply.reasoningWatch = newReasoningWatch(gateway.workers.watchdog, budget)
+	}
+
+	if worker.watchReasoning || streamProgress {
 		body["stream"] = json.RawMessage("true")
 		if api == ChatAPI && (!stream || gateway.options.RequestUsage) {
 			requestStreamUsage(body)
@@ -56,6 +62,14 @@ func (gateway *router) postGeneration(ctx context.Context, selected reservation,
 	response, err := worker.post(ctx, api, body)
 	if err != nil || response.StatusCode != http.StatusOK {
 		return response, err
+	}
+
+	if task != nil {
+		response.Body = &progressBody{ReadCloser: response.Body, task: task}
+	}
+
+	if !worker.watchReasoning && !watchLoop && !streamProgress {
+		return response, nil
 	}
 
 	defer response.Body.Close()
@@ -372,7 +386,10 @@ func (reply *watchedReply) read(response *http.Response, api string, stream bool
 		data := []byte(event.Data)
 		if api == ResponsesAPI {
 			var part struct {
-				Type     string
+				Type string
+				Item struct {
+					Type string
+				}
 				Delta    json.RawMessage
 				Response json.RawMessage
 			}
@@ -380,8 +397,13 @@ func (reply *watchedReply) read(response *http.Response, api string, stream bool
 				return nil, errWatchStream
 			}
 
+			reply.progress.responseOutput(part.Type, part.Item.Type)
 			switch part.Type {
 			case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
+				if reply.reasoningWatch == nil {
+					continue
+				}
+
 				var text string
 				if json.Unmarshal(part.Delta, &text) != nil {
 					return nil, errWatchStream
@@ -393,7 +415,7 @@ func (reply *watchedReply) read(response *http.Response, api string, stream bool
 				}
 			case "response.completed", "response.incomplete", "response.failed":
 				terminal = part.Response
-				if !reply.sawDelta {
+				if reply.reasoningWatch != nil && !reply.sawDelta {
 					if err := reply.inspectJSON(api, terminal); err != nil {
 						return nil, err
 					}
@@ -429,6 +451,15 @@ func (reply *watchedReply) read(response *http.Response, api string, stream bool
 		for _, fragment := range chunk.Choices {
 			if reply.reasoningWatch != nil && fragment.Index == 0 && reply.inspect(fragment.Delta.reasoningFields) {
 				return nil, errReasoningStalled
+			}
+
+			if fragment.Index == 0 && reply.progress != nil {
+				delta := fragment.Delta
+				if reply.thinking && !reply.answered {
+					reply.progress.output("reasoning")
+				} else {
+					reply.progress.chatOutput(delta.reasoningFields, delta.Refusal, len(delta.Calls) > 0 || delta.Function != nil)
+				}
 			}
 
 			choice := choices[fragment.Index]

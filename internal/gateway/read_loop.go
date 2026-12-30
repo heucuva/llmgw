@@ -28,21 +28,17 @@ const (
 	cacheViewMetadata       = "metadata"
 	cacheViewDisabled       = "disabled"
 	defaultCacheReject      = `(?i)^(?:<?(?:tool[ _-]?)?(?:error|failure|failed|denied|cancelled|canceled|aborted|truncated|enoent|eacces)\b|(?:permission|access) (?:is )?denied|(?:the )?file (?:not found|does not exist|is binary)|no such file|cannot (?:open|read|find)|unable to read|\{\s*"(?:error|isError|is_error)"\s*:)|(?:\[|<|\.{3}|\boutput |\bcontent |\bresult )\s*(?:truncated|omitted)\b`
-	defaultPageMessage      = "You have already requested {limit} consecutive small ranges of this file. Stop paging. Use an available search tool to locate the relevant symbol, request one focused larger range if needed, or work from the evidence already returned."
-	defaultFileGuidance     = "For text files prefer {reader} (filePath, startLine, endLine; inclusive, 1-based) over shell commands. Locate symbols with a declared search tool first when possible. Request one focused range of up to {lines} lines around the relevant code, not successive small pages. Batch independent reads when allowed. Reuse returned evidence."
-	defaultRepeatMessage    = "This turn already attempted the same file read or search {limit} times."
-	defaultTotalMessage     = "This turn reached {limit} file reads or searches without a recorded edit."
-	defaultReadGuidance     = "Use the evidence already gathered to make the next requested edit, answer the user, or report the exact blocker."
-	defaultReadStop         = "I stopped because I kept requesting file reads or searches without making progress. The blocked calls were not executed."
 	defaultEditAttempts     = 1
 	defaultCommandAttempts  = 1
 	defaultActionHistory    = 256
 	defaultBackgroundStarts = 1
-	defaultCommandNotice    = "This command was already requested without an intervening edit. It was not run again. Use the earlier result or check the existing terminal instead of starting another copy."
-	defaultBackgroundNotice = "The background launch limit for this user turn has been reached. No new job was started. Check the existing job; use a foreground command for a different one-shot build or test."
-	defaultActionStop       = "I stopped after repeated or redundant tool requests. The blocked edits and commands were not executed. Check the previous results and any running terminals before continuing."
-	defaultEditNotice       = "This edit repeats an earlier request or replaces text with itself. It was not executed. Check the current file and the previous result, then propose a different change or report the blocker."
 	defaultEditFailure      = `(?i)^(?:<?(?:tool[ _-]?)?(?:error|failed|failure|denied|rejected|cancelled|canceled|aborted)\b|invalid (?:patch|context)|permission denied|access denied|could not (?:apply|find)|unable to (?:apply|find))|\+0\s+-0\b|\b(?:no (?:changes|edits)(?: were)? (?:made|applied|needed)|no changes\b|nothing (?:changed|to (?:change|replace))|patch failed|failed to (?:apply|replace)|old and new (?:strings?|text) are identical)\b`
+)
+
+var (
+	defaultReadGuidance = defaultMessages.ReadLoop.Guidance
+	defaultReadStop     = defaultMessages.ReadLoop.StopReply
+	defaultActionStop   = defaultMessages.ReadLoop.ActionStopReply
 )
 
 type ReadLoopPolicy struct {
@@ -102,10 +98,10 @@ func (policy ReadLoopPolicy) withDefaults() ReadLoopPolicy {
 	}
 
 	policy.ActionHistory = cmp.Or(policy.ActionHistory, defaultActionHistory)
-	policy.CommandNotice = cmp.Or(policy.CommandNotice, defaultCommandNotice)
-	policy.BackgroundNotice = cmp.Or(policy.BackgroundNotice, defaultBackgroundNotice)
+	policy.CommandNotice = cmp.Or(policy.CommandNotice, defaultMessages.ReadLoop.CommandNotice)
+	policy.BackgroundNotice = cmp.Or(policy.BackgroundNotice, defaultMessages.ReadLoop.BackgroundNotice)
 	policy.ActionStopReply = cmp.Or(policy.ActionStopReply, defaultActionStop)
-	policy.EditNotice = cmp.Or(policy.EditNotice, defaultEditNotice)
+	policy.EditNotice = cmp.Or(policy.EditNotice, defaultMessages.ReadLoop.EditNotice)
 	policy.EditFailure = cmp.Or(policy.EditFailure, defaultEditFailure)
 	policy.editFailure, _ = regexp.Compile(policy.EditFailure)
 
@@ -141,11 +137,11 @@ func (policy ReadLoopPolicy) withDefaults() ReadLoopPolicy {
 	policy.MaxIdentical = cmp.Or(policy.MaxIdentical, defaultIdenticalReads)
 	policy.MaxMergeLines = cmp.Or(policy.MaxMergeLines, defaultMergeLines)
 	policy.PageLines = cmp.Or(policy.PageLines, defaultPageLines)
-	policy.PageMessage = cmp.Or(policy.PageMessage, defaultPageMessage)
-	policy.FileGuidance = cmp.Or(policy.FileGuidance, defaultFileGuidance)
+	policy.PageMessage = cmp.Or(policy.PageMessage, defaultMessages.ReadLoop.PageMessage)
+	policy.FileGuidance = cmp.Or(policy.FileGuidance, defaultMessages.ReadLoop.FileGuidance)
 	policy.MaxReads = cmp.Or(policy.MaxReads, defaultTotalReads)
-	policy.RepeatMessage = cmp.Or(policy.RepeatMessage, defaultRepeatMessage)
-	policy.TotalMessage = cmp.Or(policy.TotalMessage, defaultTotalMessage)
+	policy.RepeatMessage = cmp.Or(policy.RepeatMessage, defaultMessages.ReadLoop.RepeatMessage)
+	policy.TotalMessage = cmp.Or(policy.TotalMessage, defaultMessages.ReadLoop.TotalMessage)
 	policy.Guidance = cmp.Or(policy.Guidance, defaultReadGuidance)
 	policy.StopReply = cmp.Or(policy.StopReply, defaultReadStop)
 	return policy

@@ -1,6 +1,6 @@
 # Operating llmgw
 
-[Home](../README.md) | [Status](#watch-routing-and-performance) | [Console](#local-web-console) | [Cache](#browse-cached-files) | [Reload](#reloading-profiles) | [Logs](#routing-logs) | [Troubleshooting](#troubleshooting)
+[Home](../README.md) | [Status](#watch-routing-and-performance) | [Costs](#estimated-costs) | [Console](#local-web-console) | [Cache](#browse-cached-files) | [Reload](#reloading-profiles) | [Logs](#routing-logs) | [Troubleshooting](#troubleshooting)
 
 ## Watch routing and performance
 
@@ -86,6 +86,42 @@ zero available slots while its schedule or cooldown blocks new work.
   and reasoning warnings and stops per minute. Model rows also include input
   and output totals and output rate. The current minute is incomplete.
 
+### Estimated costs
+
+After [configuring prices](configuration.md#cost-estimates), **Home** and
+`status` show estimated spend since tracking began and the optional monthly
+budget. Select **Estimated spend** or open **Costs** to compare the budget,
+recent spend per minute, and model and line-item totals. **Models** and the
+CLI model table list every configured registration, including idle ones with
+zero calls and zero spend. **Line items** only lists reported token usage.
+Search filters rows without changing the totals. The budget is informational,
+not a spending cap.
+
+```powershell
+.\llmgw.exe status --costs
+.\llmgw.exe status --costs --watch 5s
+.\llmgw.exe status --costs --json
+```
+
+In chat use `/status --costs`. With `--json`, the costs view returns just the
+`costs` object or `null` when disabled. Full JSON status includes `costs` and
+nonzero minute estimates in `history[].cost` when enabled. Like other status
+counters, the budget and estimates are gateway-wide and visible to callers
+authorized for `GET /v1/status`. There is no per-key or per-user breakdown.
+
+The estimate uses generation calls observed by this gateway, including
+classifier, planner and specialist calls. **Partial** means some tokens had no
+price or some calls lacked usable usage. Missing, empty or inconsistent usage
+is not treated as a free call. Check **Models** for calls without usage and
+**Line items** for unpriced tokens. Streaming providers may omit usage.
+
+Tracking starts when enabled, resets at the start of each UTC month and is
+held in memory. A gateway restart, disabling tracking or changing currency
+clears the totals. A same-currency reload keeps previous estimates and applies
+new prices only to future calls, even if the telemetry window changes. The
+chart covers only the recent `runtime.status_minutes` window. No provider
+history is imported.
+
 ## Local Ollama
 
 For the default `http://127.0.0.1:11434/v1` backend, `serve` and the shell
@@ -159,6 +195,8 @@ tabs for this console address. Select **System** to resume automatic changes.
   `runtime.status_minutes`, point at a minute for values or toggle series in
   the legend. Missing latency and throughput measurements leave gaps. The
   console refreshes every three seconds by default (`runtime.refresh_interval`).
+- **Costs** shows [estimated spend](#estimated-costs), the monthly budget and
+  usage coverage, with searchable **Line items** and **Models** views.
 - **Administration** shows server state and aggregate planner cache usage,
   quota and persistence mode. **Start** loads the saved profile. **Stop** and
   **Restart** stop new inference, drain active requests within
@@ -185,12 +223,26 @@ Open the printed console URL in a browser, including VS Code's integrated
 browser, sign in as an administrator and select **Home**. You do not need
 the listener key used by Copilot or any other client.
 
-On a keyed listener, **Live requests** appears below the activity counts
-while requests are in flight. It lists the oldest first. Each row shows a
-short request ID, API, stage, pool and elapsed time. Queued requests show
+While a keyed listener is running, **Home** summarizes live requests by
+stage and shows the longest elapsed time. Parallel workers do not count as
+separate requests. Select **View all** or the **Live requests** tab for the
+full list, oldest first. Search by request ID, API, stage, output label or pool. A worker
+match keeps its parent request and sibling workers together.
+
+Each request shows its full gateway ID, API, stage, pool and elapsed time. Queued requests show
 position, wait time and the reason for waiting. A cooldown countdown is not
 a guaranteed start time. Planner phases, rounds, compaction passes and
 parallel workers appear when applicable. Select a pool to inspect capacity.
+
+**Received** counts upstream response body bytes for the current model call,
+including event framing and metadata. Each worker has its own counter. It
+resets on the next call and does not count gateway keepalives. This measures
+traffic, not billable tokens or percent complete.
+
+**Generating** changes to **Reasoning**, **Writing response** or **Tool call**
+when the provider reports that activity. The label reflects the last observed
+event. A provider may buffer its reply or stay silent during private reasoning,
+so a stationary counter alone does not mean the request stalled.
 
 Rows disappear on the first refresh after completion, failure or cancellation.
 Updates use `runtime.refresh_interval` (default `3s`); short stages can fall
@@ -264,14 +316,20 @@ setting for sensitive workspaces.
 **Documents** shows active planner turns first, marked **in progress**. Open
 **View** and select **Contents** to follow the request, assignments and
 completed exchanges. The preview updates at planner and worker batch
-boundaries on the console's usual refresh cycle, not token by token. Direct
-requests bypass the planner and have no document.
+boundaries on the console's usual refresh cycle, not token by token.
 
 The preview lives in memory only. It is not a checkpoint or a searchable
 snapshot. A new plan shows **Not saved**; a resumed plan shows the last
 saved disk size on the same row. On success the saved handoff, checkpoint
 or final document replaces the preview. Cancellation or failure discards
 the preview without replacing any prior snapshot.
+
+During [specialist compaction](planning.md#specialist-summaries), including
+for direct requests, **Documents** and `cache --documents` show a temporary
+entry marked **compacting**. With previews enabled, use **Contents** or
+`cache --contents REF` to inspect the current transcript. Each accepted batch
+updates the encrypted file. Its label expires when editing ends. No read or
+edit request is forwarded to the client, and the file is never a checkpoint.
 
 The table also lists each plan's current or final encrypted snapshot. With
 [history enabled](planning.md#encrypted-working-documents), it also lists retained
@@ -314,14 +372,17 @@ a reload. Invalid or missing files leave the working configuration active.
   profile polling, console refresh, scrolling and input limits. Changing
   `timeout: 15s` to `timeout: 2m` affects new reservations; existing waiters
   keep their original deadlines. CLI-only settings affect new CLI processes.
-- **Drain and reload:** Changes to models, pools, routing and planner policy,
+- **Drain and reload:** Changes to `costs`, models, pools, routing and planner policy,
   managed classifiers, planner storage and other internal limits require
   approval. Use **Drain and reload** in the web banner or type `reload` and
   press Enter in the interactive **serve terminal**. `status`, `/status` and
   their JSON views report pending changes. Listener keys cannot authorize a
   reload. Use `--web` for approval when `serve` has no interactive terminal.
 - **Relaunch `serve`:** Changes to `admin` require a new foreground process.
-- **Restart the gateway:** Changes to `listen`, `api_keys`, `runtime.ollama_binary`
+  This also applies to `runtime.workflow_team` if console workflows use the
+  profile team. An inference restart does not recreate the console.
+- **Restart the gateway:** Changes to `listen`, `api_keys`, `runtime.ollama_binary`,
+  `runtime.quiet`, `runtime.request_usage`, `runtime.workflow_team`
   and the HTTP server's `header_bytes`, `header_timeout`, `read_timeout` or
   `idle_timeout` require restarting the server. Changes to an active persistent
   store or its model bindings also require a restart. A mixed edit is applied as a unit,
@@ -399,9 +460,20 @@ Example output:
   `excerpt_runes` is the text limit for that pass; `saved_bytes` measures
   JSON bytes saved relative to the original, not tokens. `context_retry`
   means llmgw switched workers and started again with the full history.
-  A final `413` reports the last count and either the original count and
+  By default a final `413` reports the last count and either the original count and
   number of recounts, or why compaction was skipped. When protected content
   alone exceeds the limit, shorten the client history or attachments.
+- With [specialist summaries](planning.md#specialist-summaries) enabled,
+  `trigger=summary state=compacting` identifies the original endpoint and
+  specialist. `pool` and live `compacting` progress identify the selected
+  destination, which defaults to `exceptional`.
+  `round` and `edits` report the current model call and cumulative replacements.
+  `generation role=compactor` reports each call and usage when available.
+  `state=summarized` means a smaller copy is ready; only `state=fit` means
+  it passed the original worker's recount. `invalid_edit` rejects a malformed
+  reply or unsafe range, `limit` means the session could not finish within its
+  allowance, and `storage_failed` includes insufficient cache space. Check
+  `cleanup_failed` for file removal errors. Logs omit excerpts and edit text.
 - A `400` with `error.code: completion_token_limit` means a planner or
   component exhausted its output budget and no recovery remains. This is
   not a content-filter decision. A preceding `output_recovery` line
@@ -440,6 +512,10 @@ Example output:
   those rates directly. Missing usage does not suppress elapsed time.
 
 By default the gateway reads metrics already present in the response.
+`runtime.request_usage` and `runtime.quiet` set the defaults for `serve`.
+Both default to `false`. Enable at most one. Passing `--quiet` suppresses
+the profile's usage request; `--request-usage` overrides profile quiet mode.
+
 `--request-usage` adds `stream_options.include_usage=true` to streaming Chat
 requests when unspecified. This can add a usage event to the client's stream.
 Omit the flag for providers that reject this option. Responses requests are

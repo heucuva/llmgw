@@ -12,6 +12,8 @@ rules:
       then:
         timeout: 45s
         sample_runes: 2000
+        sample_separator: "\n...\n"
+        temperature: 0
         max_tokens: 512
         max_response_bytes: 65536
         watch_npu: true
@@ -25,6 +27,8 @@ rules:
       then:
         timeout: 5s
         sample_runes: 2000
+        sample_separator: "\n...\n"
+        temperature: 0
         max_tokens: 64
         max_response_bytes: 65536
         watch_npu: true
@@ -32,6 +36,8 @@ rules:
     - then:
         timeout: 45s
         sample_runes: 2000
+        sample_separator: "\n...\n"
+        temperature: 0
         max_tokens: 64
         max_response_bytes: 65536
         watch_npu: true

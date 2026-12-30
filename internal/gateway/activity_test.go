@@ -35,13 +35,40 @@ func TestRequestStreamUsage(t *testing.T) {
 	}
 }
 
+func TestBillableTokens(t *testing.T) {
+	for _, test := range []struct {
+		data string
+		want costTokens
+	}{
+		{`{"usage":{"prompt_tokens":100,"completion_tokens":14,"prompt_tokens_details":{"cached_tokens":75,"cache_write_tokens":10,"cache_write_tokens_12h":5}}}`, costTokens{input: 10, cached: 75, writes: 10, writes12h: 5, output: 14}},
+		{`{"type":"response.completed","response":{"usage":{"input_tokens":120,"output_tokens":30,"input_tokens_details":{"cached_tokens":40},"output_tokens_details":{"reasoning_tokens":20}}}}`, costTokens{input: 80, cached: 40, output: 30}},
+		{`{"usage":{"input_tokens":120,"output_tokens":30}}`, costTokens{input: 120, output: 30}},
+		{`{"usage":{"input_tokens":10,"input_tokens_details":{"cached_tokens":9,"cache_write_tokens":2}}}`, costTokens{}},
+		{`{"usage":{"input_tokens":10,"output_tokens":-1}}`, costTokens{}},
+		{`{}`, costTokens{}},
+	} {
+		var activity requestLog
+		activity.observe([]byte(test.data), nil)
+		if got, ok := activity.usage.billableTokens(); got != test.want || ok != (test.want != (costTokens{})) {
+			t.Errorf("%s: got %+v, usable=%t", test.data, got, ok)
+		}
+	}
+}
+
 func TestGenerationMetrics(t *testing.T) {
 	var logs strings.Builder
 	activity := requestLog{logger: log.New(&logs, "", 0)}
 	usage := &tokenUsage{InputTokens: 100, OutputTokens: 32}
-	activity.generation(Endpoint{Name: "coordinator"}, http.StatusOK, 2*time.Second, usage, nil)
+	selected := reservation{worker: Endpoint{Name: "coordinator"}}
+	activity.generation(selected, http.StatusOK, 2*time.Second, usage, nil)
 	if !strings.Contains(logs.String(), "elapsed=2s in=100 out=32 avg_out=16.0tok/s") {
 		t.Fatalf("wrong per-generation rate: %s", logs.String())
+	}
+
+	selected.compacting = true
+	activity.generation(selected, http.StatusOK, time.Second, usage, nil)
+	if !strings.Contains(logs.String(), "generation role=compactor") {
+		t.Fatal("missing specialist summary role")
 	}
 
 	if strings.Contains(modelRates(usage, nil, 0), "tok/s") {

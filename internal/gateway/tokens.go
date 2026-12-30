@@ -95,6 +95,7 @@ func (request *generationRequest) prepare(ctx context.Context, worker Endpoint, 
 }
 
 func (gateway *router) preflight(ctx context.Context, selected *reservation, needs *requirements, body map[string]json.RawMessage, history *responseHistory, activity *requestLog) (generationRequest, int, error) {
+	summaryTried := false
 	for {
 		taskProgress(ctx).report(progressStage{Stage: "checking_input", Pool: selected.worker.Pool})
 		request := generationRequest{api: selected.facts.API, body: maps.Clone(body)}
@@ -105,11 +106,9 @@ func (gateway *router) preflight(ctx context.Context, selected *reservation, nee
 		status, err := request.prepare(ctx, selected.worker, needs.effort, history)
 		if status == http.StatusRequestEntityTooLarge && ctx.Err() == nil {
 			policy := gateway.planning.Compaction.withDefaults()
-			if *policy.OnInputOverflow {
-				status, err = request.recount(ctx, selected.worker, needs.effort, body, history, policy, activity, err)
-			} else {
-				err = fmt.Errorf("%w; automatic input compaction is disabled", err)
-			}
+			canSummarize := !summaryTried && policy.SpecialistEscalation.allowsSource(selected.worker)
+			status, err = gateway.compactOverage(ctx, *selected, *needs, &request, body, history, policy, canSummarize, activity, err)
+			summaryTried = summaryTried || canSummarize
 		}
 
 		if err == nil {
@@ -155,13 +154,56 @@ func (gateway *router) preflight(ctx context.Context, selected *reservation, nee
 	}
 }
 
-func (request *generationRequest) recount(ctx context.Context, worker Endpoint, effort string, body map[string]json.RawMessage, history *responseHistory, policy CompactionPolicy, activity *requestLog, overage error) (int, error) {
-	original := request.budget.input
-	api := ChatAPI
-	if history == nil {
-		api, body = request.api, request.body
+func (gateway *router) compactOverage(ctx context.Context, selected reservation, needs requirements, request *generationRequest, body map[string]json.RawMessage, history *responseHistory, policy CompactionPolicy, canSummarize bool, activity *requestLog, overage error) (int, error) {
+	if !*policy.OnInputOverflow {
+		return http.StatusRequestEntityTooLarge, fmt.Errorf("%w; automatic input compaction is disabled", overage)
 	}
 
+	api, source := request.api, request.body
+	if history != nil {
+		api, source = ChatAPI, body
+	}
+
+	worker := selected.worker
+	status, err := request.recount(ctx, worker, needs.effort, api, source, history, policy, activity, overage)
+	if status != http.StatusRequestEntityTooLarge || !canSummarize || ctx.Err() != nil {
+		return status, err
+	}
+
+	candidate := gateway.summarize(ctx, selected, needs, api, source, policy, activity)
+	if ctx.Err() != nil {
+		return http.StatusRequestTimeout, ctx.Err()
+	}
+
+	if candidate == nil {
+		return status, err
+	}
+
+	taskProgress(ctx).report(progressStage{Stage: "checking_input", Pool: worker.Pool})
+	status, checkErr := request.recheck(ctx, worker, needs.effort, api, candidate, history)
+	activity.summaryResult(worker, request.budget.input, status)
+	if ctx.Err() != nil {
+		return http.StatusRequestTimeout, ctx.Err()
+	}
+
+	if status == http.StatusRequestEntityTooLarge {
+		return status, fmt.Errorf("%w; specialist summary still over limit (summary_input=%d)", err, request.budget.input)
+	}
+
+	return status, checkErr
+}
+
+func (request *generationRequest) recheck(ctx context.Context, worker Endpoint, effort, api string, body map[string]json.RawMessage, history *responseHistory) (int, error) {
+	request.body, request.budget = body, completionBudget{}
+	if history != nil {
+		return request.prepare(ctx, worker, effort, history)
+	}
+
+	return request.budget.apply(ctx, worker, api, body)
+}
+
+func (request *generationRequest) recount(ctx context.Context, worker Endpoint, effort, api string, body map[string]json.RawMessage, history *responseHistory, policy CompactionPolicy, activity *requestLog, overage error) (int, error) {
+	original := request.budget.input
 	recounts, previous := 0, 0
 	for pass := 1; pass <= policy.InputRecounts && ctx.Err() == nil; pass++ {
 		taskProgress(ctx).report(progressStage{Stage: "compacting", Pool: worker.Pool, Pass: pass})
@@ -182,14 +224,7 @@ func (request *generationRequest) recount(ctx context.Context, worker Endpoint, 
 			recounts++
 			previous = saved
 			before := request.budget.input
-			request.body, request.budget = candidate, completionBudget{}
-			var status int
-			var err error
-			if history != nil {
-				status, err = request.prepare(ctx, worker, effort, history)
-			} else {
-				status, err = request.budget.apply(ctx, worker, api, candidate)
-			}
+			status, err := request.recheck(ctx, worker, effort, api, candidate, history)
 
 			if activity.logger != nil {
 				state := "fit"

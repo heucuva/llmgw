@@ -31,6 +31,9 @@ func (application *app) cache() *cobra.Command {
 				return errors.New("file cache access requires listener API key authentication")
 			}
 
+			settings := chat.settings.WithDefaults()
+			asJSON := asJSON || !cmd.Flags().Changed("json") && *settings.CacheJSON
+			documents := documents || !cmd.Flags().Changed("documents") && *settings.CacheDocuments
 			var rows []gateway.CacheNamespace
 			if err := chat.readSnapshot(cmd.Context(), "cache", &rows); err != nil {
 				return err

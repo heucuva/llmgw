@@ -103,8 +103,9 @@ type transcript[Message any] struct {
 }
 
 type workingDocument struct {
-	info documents.DocumentInfo
-	plan transcript[planTurn]
+	info    documents.DocumentInfo
+	plan    transcript[planTurn]
+	scratch *documents.Scratch
 }
 
 func (gateway *router) previewPlan(owner string, plan *planState) {
@@ -329,14 +330,14 @@ func (handler *Handler) cacheView(ctx context.Context, owner apikey.Entry, ref s
 
 	type preview struct {
 		position int
-		plan     *transcript[planTurn]
+		view     *workingDocument
 	}
 	working := make(map[string]preview)
 	var items []documents.DocumentInfo
 	gateway.working.Range(func(_, value any) bool {
 		view := value.(*workingDocument)
 		if owner.ID == "" || owner.ID == view.info.Owner {
-			working[view.info.ID] = preview{position: len(items), plan: &view.plan}
+			working[view.info.ID] = preview{position: len(items), view: view}
 			items = append(items, view.info)
 		}
 
@@ -365,15 +366,31 @@ func (handler *Handler) cacheView(ctx context.Context, owner apikey.Entry, ref s
 			return nil, err
 		}
 
-		live := working[item.ID].plan
+		live := working[item.ID].view
 		if strings.HasPrefix(ref, documentPrefix) {
 			if ref == documentPrefix+cacheLabel("document", item.ID) {
 				if live != nil {
-					if contents {
-						return renderTranscript(*live), nil
+					plan := live.plan
+					kind := "In progress"
+					if live.scratch != nil {
+						body, err := readContext(live.scratch)
+						if err != nil {
+							return nil, err
+						}
+
+						plan.Messages, err = plannerTurns(plan.API, body)
+						if err != nil {
+							return nil, err
+						}
+
+						kind = "Compacting"
 					}
 
-					return live.summary("In progress"), nil
+					if contents {
+						return renderTranscript(plan), nil
+					}
+
+					return plan.summary(kind), nil
 				}
 
 				if contents {
@@ -398,6 +415,9 @@ func (handler *Handler) cacheView(ctx context.Context, owner apikey.Entry, ref s
 			doc := describeDocument(item, policy.CacheView == cacheViewPreview)
 			if live != nil {
 				doc.Live, doc.State = true, "in progress"
+				if live.scratch != nil {
+					doc.State = "compacting"
+				}
 			}
 
 			row.Items = append(row.Items, doc)

@@ -2,6 +2,7 @@ package npu
 
 import (
 	"cmp"
+	_ "embed"
 	"errors"
 	"math"
 	"path/filepath"
@@ -9,6 +10,16 @@ import (
 	"time"
 
 	"github.com/heucuva/llmgw/internal/units"
+)
+
+var (
+	//go:embed prompts/score.md
+	scorePromptDoc string
+	//go:embed prompts/dispatch.md
+	dispatchPromptDoc string
+
+	defaultScorePrompt    = strings.Trim(scorePromptDoc, "\r\n")
+	defaultDispatchPrompt = strings.Trim(dispatchPromptDoc, "\r\n")
 )
 
 type Config struct {
@@ -57,8 +68,8 @@ func (config Config) WithDefaults() Config {
 	config.ReplacementTimeout = cmp.Or(config.ReplacementTimeout, units.Duration(replacementLimit))
 	config.RecoveryInterval = cmp.Or(config.RecoveryInterval, units.Duration(recoveryInterval))
 	config.ScoreCount = cmp.Or(config.ScoreCount, scoreCount)
-	config.ScorePrompt = cmp.Or(config.ScorePrompt, "Calculate 4 + 5. Reply only with digits.")
-	config.DispatchPrompt = cmp.Or(config.DispatchPrompt, "Count: 1, 2,")
+	config.ScorePrompt = cmp.Or(config.ScorePrompt, defaultScorePrompt)
+	config.DispatchPrompt = cmp.Or(config.DispatchPrompt, defaultDispatchPrompt)
 	config.DispatchTokens = cmp.Or(config.DispatchTokens, defaultDispatchTokens)
 	config.RequestBytes = cmp.Or(config.RequestBytes, maxRequest)
 	config.ReplyBytes = cmp.Or(config.ReplyBytes, maxBufferedReply)

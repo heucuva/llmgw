@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/heucuva/llmgw/internal/codec"
 	"github.com/heucuva/llmgw/internal/units"
 )
 
@@ -23,20 +24,114 @@ const (
 	defaultCompactionRetries = 1
 	defaultInputRecounts     = 3
 	defaultExcerptRunes      = 2048
-	defaultInputMinExcerpt   = 128
+	defaultInputMinExcerpt   = 32
 	defaultMinSavings        = 256
-	defaultOmission          = "\n[... omitted by context compaction ...]\n"
+	defaultSummaryInputBytes = 128 * 1024
+	defaultSummaryMaxTokens  = 2048
+	defaultMaxEdits          = 16
+	defaultMaxEditRounds     = 4
 )
 
+type SpecialistEscalation struct {
+	Enabled                 *bool    `json:"enabled,omitempty"`
+	LocalOnly               *bool    `json:"local_only,omitempty"`
+	Pools                   []string `json:"pools,omitzero"`
+	AllowedSourcePools      []string `json:"allowed_source_pools,omitzero"`
+	DeniedSourcePools       []string `json:"denied_source_pools,omitzero"`
+	AllowedDestinationPools []string `json:"allowed_destination_pools,omitzero"`
+	DeniedDestinationPools  []string `json:"denied_destination_pools,omitzero"`
+	MaxEdits                int      `json:"max_edits,omitempty"`
+	MaxEditsPerRound        int      `json:"max_edits_per_round,omitempty"`
+	MaxEditRounds           int      `json:"max_edit_rounds,omitempty"`
+	EditProtocol            string   `json:"edit_protocol,omitempty"`
+	SummaryLabel            string   `json:"summary_label,omitempty"`
+	SummaryMarker           string   `json:"summary_marker,omitempty"`
+}
+
+func (specialist SpecialistEscalation) validatePools(groups map[string]bool) error {
+	for _, field := range []struct {
+		name  string
+		pools []string
+	}{
+		{"pools", specialist.Pools},
+		{"allowed_source_pools", specialist.AllowedSourcePools},
+		{"denied_source_pools", specialist.DeniedSourcePools},
+		{"allowed_destination_pools", specialist.AllowedDestinationPools},
+		{"denied_destination_pools", specialist.DeniedDestinationPools},
+	} {
+		for index, name := range field.pools {
+			if !groups[name] || name == classifierPool || slices.Contains(field.pools[:index], name) {
+				return fmt.Errorf("planner.compaction.specialist_escalation.%s: unknown, reserved or duplicate pool %q", field.name, name)
+			}
+		}
+	}
+
+	return nil
+}
+
+func permitsPool(name string, allowed, denied []string) bool {
+	return (allowed == nil || slices.Contains(allowed, name)) && !slices.Contains(denied, name)
+}
+
+func (specialist SpecialistEscalation) allowsSource(worker Endpoint) bool {
+	return *specialist.Enabled && !worker.Exceptional && worker.Pool != classifierPool &&
+		permitsPool(worker.Pool, specialist.AllowedSourcePools, specialist.DeniedSourcePools)
+}
+
 type CompactionPolicy struct {
-	Retries              *int           `json:"retries,omitempty"`
-	OnInputOverflow      *bool          `json:"on_input_overflow,omitempty"`
-	InputRecounts        int            `json:"input_recounts,omitempty"`
-	InputMinExcerptRunes int            `json:"input_min_excerpt_runes,omitempty"`
-	Methods              []string       `json:"methods,omitempty"`
-	ExcerptRunes         int            `json:"excerpt_runes,omitempty"`
-	MinSavingsBytes      units.ByteSize `json:"min_savings_bytes,omitempty"`
-	Omission             string         `json:"omission,omitempty"`
+	Retries              *int                 `json:"retries,omitempty"`
+	OnInputOverflow      *bool                `json:"on_input_overflow,omitempty"`
+	InputRecounts        int                  `json:"input_recounts,omitempty"`
+	InputMinExcerptRunes int                  `json:"input_min_excerpt_runes,omitempty"`
+	SpecialistEscalation SpecialistEscalation `json:"specialist_escalation,omitzero"`
+	SummaryInputBytes    units.ByteSize       `json:"summary_input_bytes,omitempty"`
+	SummaryMaxTokens     units.Count          `json:"summary_max_tokens,omitempty"`
+	SummaryPrompt        string               `json:"summary_prompt,omitempty"`
+	Methods              []string             `json:"methods,omitempty"`
+	ExcerptRunes         int                  `json:"excerpt_runes,omitempty"`
+	MinSavingsBytes      units.ByteSize       `json:"min_savings_bytes,omitempty"`
+	Omission             string               `json:"omission,omitempty"`
+	OverflowMessage      string               `json:"overflow_message,omitempty"`
+}
+
+func (policy *CompactionPolicy) UnmarshalJSON(data []byte) error {
+	type plain CompactionPolicy
+	var stored struct {
+		plain
+		Specialist json.RawMessage `json:"specialist_escalation"`
+		Escalate   *bool           `json:"escalate"`
+		Edits      *int            `json:"max_edits"`
+		Rounds     *int            `json:"max_edit_rounds"`
+	}
+	stored.plain = plain(*policy)
+	if err := codec.Decode(data, &stored); err != nil {
+		return err
+	}
+
+	if stored.Specialist != nil {
+		if stored.Escalate != nil || stored.Edits != nil || stored.Rounds != nil {
+			return errors.New("cannot mix planner.compaction.specialist_escalation with flat escalate, max_edits or max_edit_rounds")
+		}
+
+		if err := codec.Decode(stored.Specialist, &stored.SpecialistEscalation); err != nil {
+			return fmt.Errorf("planner.compaction.specialist_escalation: %w", err)
+		}
+	} else {
+		if stored.Escalate != nil {
+			stored.SpecialistEscalation.Enabled = stored.Escalate
+		}
+
+		if stored.Edits != nil {
+			stored.SpecialistEscalation.MaxEdits = *stored.Edits
+		}
+
+		if stored.Rounds != nil {
+			stored.SpecialistEscalation.MaxEditRounds = *stored.Rounds
+		}
+	}
+
+	*policy = CompactionPolicy(stored.plain)
+	return nil
 }
 
 func (policy CompactionPolicy) withDefaults() CompactionPolicy {
@@ -48,6 +143,29 @@ func (policy CompactionPolicy) withDefaults() CompactionPolicy {
 		policy.OnInputOverflow = new(*policy.Retries > 0)
 	}
 
+	specialist := &policy.SpecialistEscalation
+	if specialist.Enabled == nil {
+		specialist.Enabled = new(false)
+	}
+
+	if specialist.LocalOnly == nil {
+		specialist.LocalOnly = new(false)
+	}
+
+	if specialist.Pools == nil {
+		specialist.Pools = []string{exceptionalPool}
+	}
+
+	specialist.MaxEdits = cmp.Or(specialist.MaxEdits, defaultMaxEdits)
+	specialist.MaxEditsPerRound = cmp.Or(specialist.MaxEditsPerRound, specialist.MaxEdits)
+	specialist.MaxEditRounds = cmp.Or(specialist.MaxEditRounds, defaultMaxEditRounds)
+	specialist.EditProtocol = cmp.Or(specialist.EditProtocol, defaultEditProtocol)
+	specialist.SummaryLabel = cmp.Or(specialist.SummaryLabel, summaryLabel)
+	specialist.SummaryMarker = cmp.Or(specialist.SummaryMarker, summaryMarker)
+	policy.SummaryInputBytes = cmp.Or(policy.SummaryInputBytes, defaultSummaryInputBytes)
+	policy.SummaryMaxTokens = cmp.Or(policy.SummaryMaxTokens, defaultSummaryMaxTokens)
+	policy.SummaryPrompt = cmp.Or(policy.SummaryPrompt, defaultSummaryPrompt)
+
 	if len(policy.Methods) == 0 {
 		policy.Methods = []string{compactJSON, compactDuplicates, compactTools, compactAssistant}
 	}
@@ -56,7 +174,8 @@ func (policy CompactionPolicy) withDefaults() CompactionPolicy {
 	policy.ExcerptRunes = cmp.Or(policy.ExcerptRunes, defaultExcerptRunes)
 	policy.InputMinExcerptRunes = cmp.Or(policy.InputMinExcerptRunes, min(defaultInputMinExcerpt, policy.ExcerptRunes))
 	policy.MinSavingsBytes = cmp.Or(policy.MinSavingsBytes, defaultMinSavings)
-	policy.Omission = cmp.Or(policy.Omission, defaultOmission)
+	policy.Omission = cmp.Or(policy.Omission, defaultMessages.Planner.Compaction.Omission)
+	policy.OverflowMessage = cmp.Or(policy.OverflowMessage, defaultMessages.Planner.Compaction.OverflowMessage)
 	return policy
 }
 
@@ -69,8 +188,29 @@ func (policy CompactionPolicy) validate() error {
 		return errors.New("planner.compaction.input_min_excerpt_runes must be positive and cannot exceed excerpt_runes")
 	}
 
+	specialist := policy.SpecialistEscalation
+	if len(specialist.Pools) == 0 {
+		return errors.New("planner.compaction.specialist_escalation.pools cannot be empty")
+	}
+
+	if specialist.MaxEdits < 1 || specialist.MaxEditsPerRound < 1 || specialist.MaxEditRounds < 1 {
+		return errors.New("planner.compaction.specialist_escalation requires positive max_edits, max_edits_per_round and max_edit_rounds")
+	}
+
+	if strings.TrimSpace(specialist.EditProtocol) == "" || strings.TrimSpace(specialist.SummaryLabel) == "" || strings.TrimSpace(specialist.SummaryMarker) == "" {
+		return errors.New("planner.compaction.specialist_escalation requires nonblank edit_protocol, summary_label and summary_marker")
+	}
+
+	if policy.SummaryInputBytes < 1 || policy.SummaryMaxTokens < 1 || strings.TrimSpace(policy.SummaryPrompt) == "" {
+		return errors.New("planner.compaction needs positive summary_input_bytes and summary_max_tokens and a nonblank summary_prompt")
+	}
+
 	if *policy.Retries < 0 || policy.ExcerptRunes < 1 || policy.MinSavingsBytes < 1 || strings.TrimSpace(policy.Omission) == "" {
 		return errors.New("planner.compaction needs nonnegative retries, positive sizes and a nonblank omission marker")
+	}
+
+	if strings.TrimSpace(policy.OverflowMessage) == "" {
+		return errors.New("planner.compaction.overflow_message must be nonblank")
 	}
 
 	for index, method := range policy.Methods {
@@ -150,6 +290,10 @@ func (policy CompactionPolicy) compactText(text, role, callID string, seen map[s
 }
 
 func (policy CompactionPolicy) compactInput(api string, body map[string]json.RawMessage) (int, int) {
+	return policy.rewriteInput(api, body, nil)
+}
+
+func (policy CompactionPolicy) rewriteInput(api string, body map[string]json.RawMessage, replace func(string, string) (string, bool)) (int, int) {
 	field := "messages"
 	if api == ResponsesAPI {
 		field = "input"
@@ -193,14 +337,26 @@ func (policy CompactionPolicy) compactInput(api string, body map[string]json.Raw
 		content := item[key]
 		excerpt := role == "tool" && slices.Contains(policy.Methods, compactTools) ||
 			role == "assistant" && slices.Contains(policy.Methods, compactAssistant)
+		if replace != nil && !excerpt {
+			continue
+		}
+
+		replaced := false
 		short := compactContent(content, callID, func(text, id string) string {
+			if excerpt && replace != nil {
+				if replacement, ok := replace(role, text); ok {
+					replaced = true
+					return replacement
+				}
+			}
+
 			if excerpt && longest < policy.ExcerptRunes && len(text) > longest {
 				longest = min(policy.ExcerptRunes, max(longest, utf8.RuneCountInString(text)))
 			}
 
 			return policy.compactText(text, role, id, seen)
 		})
-		if short == nil || len(short) >= len(content) {
+		if short == nil || !replaced && len(short) >= len(content) {
 			continue
 		}
 

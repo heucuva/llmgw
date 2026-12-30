@@ -22,11 +22,20 @@ Run these commands from the release directory. PowerShell examples use
 | `/new` | Start a fresh conversation. |
 | `/help` or `/help keys create` | Show commands or help for a specific command. |
 | `/status` or `/status --json` | Inspect [gateway performance](operations.md) without sending a prompt. |
+| `/status --costs` or `/status --costs --json` | Show [estimated spend](operations.md#estimated-costs) by model and line item. |
 | `/cache` or `/cache --documents` | List cached file ranges or planner documents for the current listener key. |
 | `/cache --view REF` or `/cache --contents REF` | Read a summary or transcript, or the file text for a range. See [cache access](operations.md#browse-cached-files). |
 | `/exit` | End the session. |
 
 ### Connection and history
+
+Set `runtime.cli_responses: true` or `runtime.cli_show_route: true` for
+the corresponding CLI defaults. Override them with `--responses=false` or
+`--show-route=false`. `runtime.status_json`, `runtime.status_costs`,
+`runtime.cache_json` and `runtime.cache_documents` apply to shell and slash
+commands. Use `--costs=false` to restore the full status view. A configured
+`runtime.status_watch` interval applies only in the shell; `status --watch=0`
+requests one snapshot and `/status` always returns to the chat prompt.
 
 The CLI probes the configured listener first. If the profile matches, it
 uses the running gateway. **Only a refused connection** starts a private
@@ -143,6 +152,13 @@ data: []
   `planning` or `generating`. `pass` identifies a compaction attempt. Planner
   `phase` and `round` can accompany other stages. `workers` lists active
   delegated tasks with their own stage and queue details.
+- `received_bytes` counts upstream generation response body bytes read so far,
+  including SSE framing and metadata. It is omitted at zero and resets for
+  each model call, independently for each worker.
+- `output_kind` is the last observed `reasoning`, `response` or `tool_call`
+  event, not the planner `phase`. It contains no text or tool arguments.
+  Treat a missing value as unknown. Buffered replies and private reasoning
+  may produce no intermediate events.
 - For `queued`, `reason` is `capacity`, `schedule` or `cooldown`. `position`
   is one-based at the last scheduler check. Compatible requests may pass
   others. `queued_ms` measures this wait. `cooldown_ms`, when present, is

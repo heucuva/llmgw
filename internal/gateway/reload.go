@@ -62,9 +62,13 @@ func profileDiff(current, next Config) ProfileChange {
 
 		change.Fields = append(change.Fields, name)
 		switch name {
-		case "rules.queue", "runtime.profile_interval", "runtime.progress_interval", "runtime.profile_indent", "runtime.help_width", "runtime.probe_timeout",
+		case "runtime.cli_responses", "runtime.cli_show_route", "runtime.status_json", "runtime.status_costs", "runtime.status_watch",
+			"runtime.cache_json", "runtime.cache_documents", "runtime.npu_tokens", "runtime.npu_port",
+			"runtime.workflow_directory", "runtime.workflow_output", "runtime.workflow_debug",
+			"rules.queue", "runtime.profile_interval", "runtime.progress_interval", "runtime.profile_indent", "runtime.help_width", "runtime.probe_timeout",
 			"runtime.console_bytes", "runtime.console_key_bytes", "runtime.refresh_interval", "runtime.refresh_timeout", "runtime.scroll_margin":
-		case "listen", "api_keys", "admin", "runtime.header_bytes", "runtime.header_timeout", "runtime.read_timeout", "runtime.idle_timeout", "runtime.ollama_binary":
+		case "listen", "api_keys", "admin", "runtime.quiet", "runtime.request_usage", "runtime.workflow_team",
+			"runtime.header_bytes", "runtime.header_timeout", "runtime.read_timeout", "runtime.idle_timeout", "runtime.ollama_binary":
 			change.State = "restart"
 		default:
 			if change.State == "" {
@@ -175,13 +179,15 @@ func (workers *pool) memberships() map[membership]*slot {
 }
 
 func (workers *pool) inherit(old *pool) {
+	costs := workers.stats.costs
 	if workers.runtime.StatusMinutes == old.runtime.StatusMinutes && workers.runtime.LatencySamples == old.runtime.LatencySamples {
 		workers.stats = old.stats
 	} else {
 		workers.stats.start = time.Now()
 	}
 
-	if workers.exceptional != nil && old.exceptional != nil {
+	workers.stats.inheritCosts(old.stats, costs)
+	if workers.escalated != nil && old.escalated != nil {
 		workers.escalated = old.escalated
 	}
 
@@ -241,7 +247,8 @@ func (handler *Handler) replace(next Config, services map[string]*npu.Service) e
 
 	api := handler.router
 	cache := handler.documents
-	if workers.planner == nil {
+	planning, _ := next.Planner.compile()
+	if !workers.needsDocuments(planning.Compaction) {
 		cache = nil
 	} else if cache == nil || handler.change.ClearCache {
 		cache, err = api.openDocuments(next)
@@ -260,7 +267,7 @@ func (handler *Handler) replace(next Config, services map[string]*npu.Service) e
 
 	workers.inherit(api.workers)
 	api.workers = workers
-	api.planning, _ = next.Planner.compile()
+	api.planning = planning
 	api.readLoop = next.ReadLoop.withDefaults()
 	api.options.NPUs = services
 	api.options.Fingerprint = next.Fingerprint()

@@ -100,6 +100,7 @@ type Config struct {
 	ReadLoop         ReadLoopPolicy       `json:"read_loop,omitzero"`
 	Watchdog         ReasoningWatchdog    `json:"reasoning_watchdog,omitzero"`
 	Runtime          Runtime              `json:"runtime,omitzero"`
+	Costs            CostPolicy           `json:"costs,omitzero"`
 	AllowRemote      bool                 `json:"allow_remote"`
 	ExplicitDefaults bool                 `json:"explicit_defaults,omitempty"`
 	Models           []Model              `json:"models,omitempty"`
@@ -219,7 +220,12 @@ func (config Config) Validate() error {
 		}
 	}
 
-	return config.WithPools().validatePools(port)
+	config = config.WithPools()
+	if err := config.Costs.withDefaults().validate(config.Models); err != nil {
+		return err
+	}
+
+	return config.validatePools(port)
 }
 
 func (worker Endpoint) validate(port string) error {

@@ -1,10 +1,7 @@
 package cmd
 
 import (
-	"errors"
-	"time"
-
-	"github.com/heucuva/llmgw/internal/units"
+	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/spf13/cobra"
 )
 
@@ -18,7 +15,7 @@ var keysCreateCmd = cobra.Command{
 			return err
 		}
 
-		lifetime, err := keyDuration(duration)
+		lifetime, err := apikey.ParseLifetime(duration)
 		if err != nil {
 			return err
 		}
@@ -29,19 +26,6 @@ var keysCreateCmd = cobra.Command{
 
 func init() {
 	keyCommands.register(keysCreateCmd, addKeyUserFlag, func(cmd *cobra.Command) {
-		cmd.Flags().String("duration", "30d", "Lifetime, e.g. 12h, 90d or forever")
+		cmd.Flags().String("duration", apikey.DefaultDuration, "Override api_keys.default_duration, e.g. 12h, 90d or forever")
 	})
-}
-
-func keyDuration(text string) (time.Duration, error) {
-	if text == "forever" {
-		return 0, nil
-	}
-
-	lifetime, err := units.ParseDuration(text)
-	if err != nil || lifetime < time.Second {
-		return 0, errors.New("use a duration of at least 1s (e.g. 12h or 30d), or forever")
-	}
-
-	return lifetime, nil
 }

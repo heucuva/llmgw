@@ -1,0 +1,1 @@
+A worker could not acquire capacity for its next turn. Keep the completed results. Use available evidence or delegate only unfinished work, one component at a time. Do not repeat prior tool actions. Report any remaining blocker.

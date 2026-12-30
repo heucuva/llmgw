@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"slices"
@@ -40,16 +41,18 @@ type progressTask struct {
 }
 
 type progressStage struct {
-	Stage      string          `json:"stage"`
-	Pool       string          `json:"pool,omitempty"`
-	Pass       int             `json:"pass,omitempty"`
-	Phase      string          `json:"phase,omitempty"`
-	Round      int             `json:"round,omitempty"`
-	Workers    []progressStage `json:"workers,omitempty"`
-	Reason     string          `json:"reason,omitempty"`
-	Position   int             `json:"position,omitempty"`
-	QueuedMS   int64           `json:"queued_ms,omitempty"`
-	CooldownMS int64           `json:"cooldown_ms,omitempty"`
+	Stage         string          `json:"stage"`
+	Pool          string          `json:"pool,omitempty"`
+	Pass          int             `json:"pass,omitempty"`
+	Phase         string          `json:"phase,omitempty"`
+	Round         int             `json:"round,omitempty"`
+	Workers       []progressStage `json:"workers,omitempty"`
+	Reason        string          `json:"reason,omitempty"`
+	Position      int             `json:"position,omitempty"`
+	QueuedMS      int64           `json:"queued_ms,omitempty"`
+	CooldownMS    int64           `json:"cooldown_ms,omitempty"`
+	ReceivedBytes int64           `json:"received_bytes,omitempty"`
+	OutputKind    string          `json:"output_kind,omitempty"`
 
 	queuedAt      time.Time
 	cooldownUntil time.Time
@@ -77,6 +80,63 @@ func (gateway *router) track(owner, api, clientID string, start time.Time) *requ
 func taskProgress(ctx context.Context) *progressTask {
 	task, _ := ctx.Value(progressKey{}).(*progressTask)
 	return task
+}
+
+type progressBody struct {
+	io.ReadCloser
+	task *progressTask
+}
+
+func (body *progressBody) Read(buffer []byte) (int, error) {
+	count, err := body.ReadCloser.Read(buffer)
+	if count > 0 {
+		body.task.mu.Lock()
+		body.task.current.ReceivedBytes += int64(count)
+		body.task.mu.Unlock()
+	}
+
+	return count, err
+}
+
+func (task *progressTask) output(kind string) {
+	if task == nil {
+		return
+	}
+
+	task.mu.Lock()
+	task.current.OutputKind = kind
+	task.mu.Unlock()
+}
+
+func (task *progressTask) responseOutput(event, item string) {
+	switch event {
+	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta", "response.reasoning_summary_part.added":
+		task.output("reasoning")
+	case "response.output_text.delta", "response.refusal.delta":
+		task.output("response")
+	case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
+		task.output("tool_call")
+	case "response.output_item.added":
+		switch item {
+		case "reasoning":
+			task.output("reasoning")
+		case "message":
+			task.output("response")
+		case "function_call", "custom_tool_call":
+			task.output("tool_call")
+		}
+	}
+}
+
+func (task *progressTask) chatOutput(delta reasoningFields, refusal string, tool bool) {
+	switch {
+	case tool:
+		task.output("tool_call")
+	case delta.Content != "" || refusal != "":
+		task.output("response")
+	case delta.Reasoning != "" || delta.ReasoningContent != "":
+		task.output("reasoning")
+	}
 }
 
 func (task *progressTask) report(stage progressStage) {

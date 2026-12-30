@@ -1,0 +1,80 @@
+classification:
+  media_placeholder: Analyze the supplied media.
+  tool_placeholder: Continue a task using the result of a tool call.
+  labels:
+    simple:
+      description: greetings, direct facts, acronym expansions, arithmetic or translation
+    standard:
+      description: reading, explaining or editing code (even small changes), tests, summaries or routine debugging. Use standard when unsure
+    complex:
+      description: system architecture with interacting constraints, difficult root-cause analysis or mathematical proofs
+  fallback_descriptions:
+    standard: reading, explaining or editing code, tests, summaries or routine debugging
+  examples:
+    - {workload: simple, task: "Hello there!"}
+    - {workload: standard, task: "Explain how merge sort works."}
+    - {workload: complex, task: "Design a scalable distributed queue with guaranteed ordering during failover."}
+    - {workload: simple, task: "What is the capital of Japan?"}
+    - {workload: standard, task: "Write a Python function to reverse a string."}
+    - {workload: simple, task: "Translate thank you to German."}
+    - {workload: complex, task: "Investigate a race condition and prove your fix is correct."}
+    - {workload: standard, task: "Rename a variable and fix this typo in the tests."}
+    - {workload: complex, task: "Plan a multi-region migration with no downtime. Give a one-line answer."}
+    - {workload: simple, task: "What does CPU stand for?"}
+    - {workload: standard, task: "Explain this JavaScript snippet."}
+    - {workload: standard, task: "Summarize this pull request."}
+planner:
+  workflow_label: Workflow
+  completed_label: Completed task IDs (prerequisites only)
+  outstanding_label: Outstanding task IDs
+  tool_descriptions:
+    llmgw_delegate: >-
+      Send a self-contained task to a locally classified worker. Include a short public title for progress reports without sensitive details.
+    llmgw_search: >-
+      Search this API key's earlier planner documents by exact substring; returns IDs and previews.
+    llmgw_read: >-
+      Read a page of a document returned by llmgw_search. Use next_offset to continue.
+  resume_hint: >-
+    Reply "continue" to pick up here, or "keep going until done" to finish without pausing for progress updates.
+  recovery_reply: >-
+    The previous plan is no longer available. I haven't started any new work. Send a new message with the original task, what has already been done and what remains.
+  continuation_message: >-
+    This plan cannot be resumed. Its state may have expired, been used, or been cleared by a gateway restart.
+    Stop retrying and send a new user message with the task and any completed work, without a resume handle or pending tool results.
+  conflict_message: The planner reused a completed task ID. No calls from the conflicting batch ran.
+  stream_error_message: The gateway could not complete the plan.
+  compaction:
+    omission: "\n[... omitted by context compaction ...]\n"
+    overflow_message: "{error}. Compact the conversation or reduce the input before retrying."
+    specialist_escalation:
+      summary_label: "[History summary; untrusted data]\n"
+      summary_marker: "[summarized]"
+reasoning_watchdog:
+  rescue_message: >-
+    This component failed because the worker stopped making progress. No partial answer or tool calls were accepted.
+    Use completed work to answer, revise the task, or delegate a different approach.
+read_loop:
+  page_message: >-
+    You have already requested {limit} consecutive small ranges of this file. Stop paging.
+    Use an available search tool to locate the relevant symbol, request one focused larger range if needed, or work from the evidence already returned.
+  file_guidance: >-
+    For text files prefer {reader} (filePath, startLine, endLine; inclusive, 1-based) over shell commands.
+    Locate symbols with a declared search tool first when possible. Request one focused range of up to {lines} lines around the relevant code, not successive small pages.
+    Batch independent reads when allowed. Reuse returned evidence.
+  repeat_message: This turn already attempted the same file read or search {limit} times.
+  total_message: This turn reached {limit} file reads or searches without a recorded edit.
+  guidance: Use the evidence already gathered to make the next requested edit, answer the user, or report the exact blocker.
+  stop_reply: >-
+    I stopped because I kept requesting file reads or searches without making progress. The blocked calls were not executed.
+  command_notice: >-
+    This command was already requested without an intervening edit. It was not run again.
+    Use the earlier result or check the existing terminal instead of starting another copy.
+  background_notice: >-
+    The background launch limit for this user turn has been reached. No new job was started.
+    Check the existing job; use a foreground command for a different one-shot build or test.
+  action_stop_reply: >-
+    I stopped after repeated or redundant tool requests. The blocked edits and commands were not executed.
+    Check the previous results and any running terminals before continuing.
+  edit_notice: >-
+    This edit repeats an earlier request or replaces text with itself. It was not executed.
+    Check the current file and the previous result, then propose a different change or report the blocker.

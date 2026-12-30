@@ -167,6 +167,10 @@ func (handler *Handler) Close() error {
 	return handler.documents.Close()
 }
 
+func (workers *pool) needsDocuments(policy CompactionPolicy) bool {
+	return workers.planner != nil || len(workers.compactors) > 0 && *policy.OnInputOverflow && *policy.SpecialistEscalation.Enabled
+}
+
 func (gateway *router) openDocuments(config Config) (*documents.Cache, error) {
 	if !config.PlannerCache.Persists() {
 		return documents.New(config.PlannerCache)
@@ -251,7 +255,7 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 		handler.Handler = authenticated(options.Keys, mux)
 	}
 
-	if api.workers.planner != nil {
+	if api.workers.needsDocuments(api.planning.Compaction) {
 		cache, err := api.openDocuments(config)
 		if err != nil {
 			return nil, fmt.Errorf("open planner cache: %w", err)
@@ -294,6 +298,40 @@ func (gateway *router) listKeys(out http.ResponseWriter, req *http.Request) {
 	})
 }
 
+func normalizeResponsesEffort(body map[string]json.RawMessage) error {
+	alias := body["reasoning_effort"]
+	if alias == nil {
+		return nil
+	}
+
+	delete(body, "reasoning_effort")
+	if string(alias) == "null" {
+		return nil
+	}
+
+	var reasoning map[string]json.RawMessage
+	if raw := body["reasoning"]; raw != nil && json.Unmarshal(raw, &reasoning) != nil {
+		return errors.New("reasoning must be an object")
+	}
+
+	if effort := reasoning["effort"]; effort != nil && string(effort) != "null" {
+		var native, flat string
+		if json.Unmarshal(effort, &native) != nil || json.Unmarshal(alias, &flat) != nil || native != flat {
+			return errors.New("conflicting reasoning.effort and reasoning_effort")
+		}
+
+		return nil
+	}
+
+	if reasoning == nil {
+		reasoning = make(map[string]json.RawMessage)
+	}
+
+	reasoning["effort"] = alias
+	body["reasoning"], _ = json.Marshal(reasoning)
+	return nil
+}
+
 func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 	api := strings.TrimPrefix(req.URL.Path, "/v1/")
 	settings := gateway.workers.runtime
@@ -321,7 +359,14 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	task, needs, err := inspectTask(api, body)
+	if api == ResponsesAPI {
+		if err := normalizeResponsesEffort(body); err != nil {
+			writeError(out, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	task, needs, err := gateway.workers.rules.inspectTask(api, body)
 	if err != nil && !(errors.Is(err, errMissingUser) && gateway.workers.planner != nil && pendingHandoff(api, body)) {
 		writeError(out, http.StatusBadRequest, err.Error())
 		return
@@ -347,14 +392,14 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 		control, err = gateway.control(api, body, req, entry.ID, task.user)
 		if err != nil {
 			if errors.Is(err, documents.ErrMissing) {
-				activity.continuationGone("conversation checkpoint unavailable")
+				activity.continuationGone("conversation checkpoint unavailable", gateway.planning.ContinuationMessage)
 			} else {
 				writeError(out, http.StatusBadRequest, err.Error())
 			}
 			return
 		}
 	} else if req.Header.Get(ResumeHeader) != "" {
-		activity.continuationGone("planner disabled")
+		activity.continuationGone("planner disabled", gateway.planning.ContinuationMessage)
 		return
 	}
 
@@ -394,7 +439,7 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 
 		if activity.status != 0 {
 			if err != nil {
-				activity.planStreamError(api, status)
+				activity.planStreamError(api, status, gateway.planning.StreamErrorMessage)
 				return
 			}
 
@@ -413,7 +458,7 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 					reason = errContinuationClaim.Error()
 				}
 
-				activity.continuationGone(reason)
+				activity.continuationGone(reason, gateway.planning.ContinuationMessage)
 				return
 			}
 
@@ -503,7 +548,7 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 	}
 }
 
-func (activity *requestLog) continuationGone(reason string) {
+func (activity *requestLog) continuationGone(reason, message string) {
 	activity.stage = plannerPool
 	activity.plannerError = reason
 	activity.Header().Set(WorkloadHeader, plannerPool)
@@ -514,7 +559,7 @@ func (activity *requestLog) continuationGone(reason string) {
 		"type":      "invalid_request_error",
 		"code":      "planner_continuation_unavailable",
 		"retryable": false,
-		"message":   "This plan cannot be resumed. Its state may have expired, been used, or been cleared by a gateway restart. Stop retrying and send a new user message with the task and any completed work, without a resume handle or pending tool results.",
+		"message":   message,
 	}})
 }
 
@@ -525,7 +570,7 @@ func (gateway *router) writeRouteError(out *requestLog, status int, err error) {
 		json.NewEncoder(out).Encode(map[string]any{"error": map[string]string{
 			"type":    "invalid_request_error",
 			"code":    "context_length_exceeded",
-			"message": err.Error() + ". Compact the conversation or reduce the input before retrying.",
+			"message": strings.ReplaceAll(gateway.planning.Compaction.OverflowMessage, "{error}", err.Error()),
 		}})
 		return
 	}
@@ -557,6 +602,7 @@ func (gateway *router) writeRouteError(out *requestLog, status int, err error) {
 
 type reservation struct {
 	workflow   string
+	compacting bool
 	worker     Endpoint
 	work       Workload
 	facts      requestFacts
@@ -701,6 +747,7 @@ func (gateway *router) forward(ctx context.Context, out http.ResponseWriter, req
 	reads := request.reads
 
 	activity.stage = "upstream"
+	activity.usage = nil
 	if gateway.options.RequestUsage && api == ChatAPI {
 		requestStreamUsage(body)
 	}
@@ -739,6 +786,11 @@ func (gateway *router) forward(ctx context.Context, out http.ResponseWriter, req
 
 	defer response.Body.Close()
 	streaming := strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream")
+	activity.progress = nil
+	if tracked, ok := response.Body.(*progressBody); ok {
+		activity.progress = tracked.task
+	}
+
 	var source io.Reader = response.Body
 	checkReads := reads != nil && response.StatusCode == http.StatusOK
 	if checkReads && !streaming {

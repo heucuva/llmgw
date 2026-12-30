@@ -377,7 +377,12 @@ func (console *Console) listKeys(out http.ResponseWriter, req *http.Request) {
 		keys = append(keys, entry.Metadata(now))
 	}
 
-	respond(out, map[string]any{"version": version, "writable": version == apikey.CurrentVersion, "keys": keys})
+	respond(out, map[string]any{
+		"version":          version,
+		"writable":         version == apikey.CurrentVersion,
+		"keys":             keys,
+		"default_duration": console.keys.DefaultDuration(),
+	})
 }
 
 func (console *Console) changeKey(out http.ResponseWriter, req *http.Request) {
@@ -396,6 +401,10 @@ func (console *Console) changeKey(out http.ResponseWriter, req *http.Request) {
 	var lifetime time.Duration
 	switch input.Action {
 	case "create":
+		if input.Duration == "" {
+			input.Duration = console.keys.DefaultDuration()
+		}
+
 		lifetime, err = console.lifetime(input.Duration)
 	case "rotate":
 	case "delete":

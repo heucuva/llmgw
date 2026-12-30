@@ -1,0 +1,1 @@
+The previous batch contained too many tool calls. None of those calls ran. Request at most one tool call now. Wait for its result before requesting any remaining work.

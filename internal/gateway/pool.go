@@ -118,6 +118,7 @@ type requirements struct {
 	localOnly     bool
 	retry         bool
 	planRetry     bool
+	toolCallRetry bool
 	vision        bool
 	chatTools     bool
 	planning      bool

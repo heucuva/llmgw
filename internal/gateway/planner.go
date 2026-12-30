@@ -225,6 +225,10 @@ func (gateway *router) startPlan(api string, body map[string]json.RawMessage, ow
 	plan.Pending = nil
 	plan.resumeID = id
 	plan.transcript = turns
+	if (len(plan.Queued) > 0 || plan.NextCalls != nil) && string(plan.Options["parallel_tool_calls"]) == "false" {
+		options["parallel_tool_calls"] = plan.Options["parallel_tool_calls"]
+	}
+
 	if plan.Checkpoint {
 		plan.Checkpoint = false
 		plan.Files = fileCache{}
@@ -244,7 +248,44 @@ func (gateway *router) startPlan(api string, body map[string]json.RawMessage, ow
 		plan.Tools = tools
 	}
 
+	for _, pending := range plan.Queued {
+		if !plan.acceptsQueued(pending.Call) {
+			return nil, errors.New("queued tool is no longer available")
+		}
+	}
+
+	if next := plan.NextCalls; next != nil {
+		if next.Turn < 0 || next.Turn >= len(plan.Messages) || next.Call < 0 || next.Call >= len(plan.Messages[next.Turn].ToolCalls) {
+			return nil, documents.ErrMissing
+		}
+
+		for _, call := range plan.Messages[next.Turn].ToolCalls[next.Call:] {
+			if !internalCall(call) && !plan.acceptsQueued(call) {
+				return nil, errors.New("queued tool is no longer available")
+			}
+		}
+	}
+
 	return &plan, nil
+}
+
+func (plan *planState) acceptsQueued(call functionCall) bool {
+	if !plan.accepts(call) {
+		return false
+	}
+
+	choice := plan.Options["tool_choice"]
+	switch string(choice) {
+	case "", "null", `"auto"`, `"required"`:
+		return true
+	}
+
+	var forced planTool
+	return json.Unmarshal(choice, &forced) == nil && forced.Type == "function" && forced.Function.Name == call.Function.Name
+}
+
+func internalCall(call functionCall) bool {
+	return slices.ContainsFunc(internalTools, func(tool planTool) bool { return tool.Function.Name == call.Function.Name })
 }
 
 func (policy planningPolicy) lookupDocument(cache *documents.Cache, owner string, call functionCall) (any, error) {
@@ -288,7 +329,25 @@ func (policy planningPolicy) lookupDocument(cache *documents.Cache, owner string
 	return page, nil
 }
 
-func (plan *planState) dispatchTools(cache *documents.Cache, owner string, calls []functionCall, policy planningPolicy) error {
+func (plan *planState) dispatchTools(cache *documents.Cache, owner string, start assignmentRef, policy planningPolicy, activity *requestLog) error {
+	calls := plan.Messages[start.Turn].ToolCalls[start.Call:]
+	limit := policy.callLimit(plan.Options)
+	if (policy.MaxQueuedCalls > 0 || plan.NextCalls != nil) && len(calls) > limit {
+		if start.Call == 0 {
+			for _, call := range calls[limit:] {
+				if !internalCall(call) && !plan.accepts(call) {
+					return errors.New("planner requested an undeclared client tool")
+				}
+			}
+		}
+
+		activity.queuedCalls(limit, len(calls)-limit)
+		plan.NextCalls = &assignmentRef{Turn: start.Turn, Call: start.Call + limit}
+		calls = calls[:limit]
+	} else {
+		plan.NextCalls = nil
+	}
+
 	for _, call := range calls {
 		switch call.Function.Name {
 		case "llmgw_delegate":
@@ -318,6 +377,16 @@ func (plan *planState) dispatchTools(cache *documents.Cache, owner string, calls
 	}
 
 	return nil
+}
+
+func (activity *requestLog) queuedCalls(batch, queued int) {
+	if activity.logger != nil {
+		activity.printf("#%d tool_call_queue round=%d batch=%d queued=%d",
+			activity.id,
+			activity.planRound,
+			batch,
+			queued)
+	}
 }
 
 func (gateway *router) recordPlan(owner string, plan *planState) (planTurn, int, error) {
@@ -452,12 +521,28 @@ func (gateway *router) plan(ctx context.Context, api string, body map[string]jso
 		}
 
 		for {
-			if status, err := gateway.runComponents(ctx, needs.identity, plan, *activity); err != nil {
+			draining := len(plan.Queued) > 0
+			if draining {
+				plan.Pending, plan.Queued = plan.Queued, nil
+			} else if status, err := gateway.runComponents(ctx, needs.identity, plan, *activity); err != nil {
 				return planTurn{}, status, err
 			}
 
 			if len(plan.Pending) == 0 {
-				break
+				if plan.NextCalls == nil {
+					break
+				}
+
+				if err := plan.dispatchTools(gateway.documents, needs.identity, *plan.NextCalls, policy, activity); err != nil {
+					return planTurn{}, http.StatusBadGateway, planFailure(err.Error())
+				}
+
+				continue
+			}
+
+			if limit := policy.callLimit(plan.Options); (draining || policy.MaxQueuedCalls > 0) && len(plan.Pending) > limit {
+				plan.Pending, plan.Queued = plan.Pending[:limit:limit], plan.Pending[limit:]
+				activity.queuedCalls(limit, len(plan.Queued))
 			}
 
 			denied := activity.deniedCalls()
@@ -531,7 +616,7 @@ func (gateway *router) plan(ctx context.Context, api string, body map[string]jso
 		}
 
 		delete(plan.Options, "tool_choice")
-		if err := plan.dispatchTools(gateway.documents, needs.identity, turn.ToolCalls, policy); err != nil {
+		if err := plan.dispatchTools(gateway.documents, needs.identity, assignmentRef{Turn: len(plan.Messages) - 1}, policy, activity); err != nil {
 			return planTurn{}, http.StatusBadGateway, planFailure(err.Error())
 		}
 	}
@@ -560,9 +645,11 @@ func (gateway *router) plannerTurn(ctx context.Context, plan *planState, needs r
 	})
 	compacted := false
 	delegationRetries := 0
+	toolRetries := 0
 	for attempt := 0; ; attempt++ {
 		needs.planRetry = attempt > 0
-		request := plan.request(messages, tools)
+		needs.toolCallRetry = toolRetries > 0
+		request := plan.request(messages, tools, policy, needs.toolCallRetry)
 		if requireAction && (request["tool_choice"] == nil || string(request["tool_choice"]) == `"auto"`) {
 			request["tool_choice"] = json.RawMessage(`"required"`)
 		}
@@ -587,6 +674,11 @@ func (gateway *router) plannerTurn(ctx context.Context, plan *planState, needs r
 		turn, status, err := gateway.complete(ctx, &selected, request, &mapped, &plan.Replay, activity)
 		activity.Header().Set(EndpointHeader, selected.worker.Name)
 		if err != nil {
+			if policy.retryToolCalls(ctx, err, toolRetries, selected.worker, activity) {
+				toolRetries++
+				continue
+			}
+
 			var limit *completionLimitError
 			if !errors.As(err, &limit) || ctx.Err() != nil || compacted {
 				return planTurn{}, status, err

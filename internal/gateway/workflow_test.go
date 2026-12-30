@@ -397,6 +397,344 @@ func TestAdaptiveClients(t *testing.T) {
 	}
 }
 
+func TestQueuedToolCalls(t *testing.T) {
+	for _, api := range []string{ChatAPI, ResponsesAPI} {
+		t.Run(api, func(t *testing.T) {
+			var turns atomic.Int32
+			handler, auth := adaptivePlannerHandler(t, ChatAPI, func(out http.ResponseWriter, req *http.Request) {
+				if strings.HasPrefix(req.URL.Path, "/classify/") {
+					fmt.Fprint(out, `{"choices":[{"message":{"content":"{\"workload\":\"standard\"}"}}]}`)
+					return
+				}
+
+				var body struct{ Messages []planTurn }
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+					t.Error(err)
+					return
+				}
+
+				if turns.Add(1) == 1 {
+					answer := planTurn{Role: "assistant"}
+					for index := range 3 {
+						answer.ToolCalls = append(answer.ToolCalls, adaptiveCall(fmt.Sprintf("original%d", index), "runSubagent", fmt.Sprintf(`{"prompt":"task%d"}`, index)))
+					}
+
+					sendPlan(out, ChatAPI, false, answer)
+					return
+				}
+
+				messages := body.Messages
+				if len(messages) < 4 || len(messages[len(messages)-4].ToolCalls) != 3 {
+					t.Error("lost the original assistant batch")
+					return
+				}
+
+				for index, result := range messages[len(messages)-3:] {
+					if result.ToolCallID != fmt.Sprintf("original%d", index) || turnText(result) != fmt.Sprintf("result%d", index) {
+						t.Errorf("mismatched result: %+v", result)
+					}
+				}
+
+				sendPlan(out, ChatAPI, false, textTurn("assistant", "finished"))
+			}, func(config *Config) {
+				config.Planner.MaxCalls = 2
+				config.Planner.MaxQueuedCalls = 2
+			})
+
+			user := textTurn("user", "run the three tasks")
+			body := map[string]any{"messages": []planTurn{user}, "tools": []planTool{{Type: "function", Function: functionSpec{Name: "runSubagent"}}}}
+			width := 2
+			if api == ResponsesAPI {
+				body = map[string]any{"input": "run the three tasks", "tools": []any{map[string]string{"type": "function", "name": "runSubagent"}}, "parallel_tool_calls": false}
+				width = 1
+			}
+
+			for offset := 0; ; offset += width {
+				req := httptest.NewRequest(http.MethodPost, "/v1/"+api, strings.NewReader(string(planJSON(body))))
+				req.Header.Set("Authorization", auth)
+				out := httptest.NewRecorder()
+				handler.ServeHTTP(out, req)
+				if out.Code != http.StatusOK || strings.Contains(out.Body.String(), "original") {
+					t.Fatalf("wave at %d: HTTP %d %s", offset, out.Code, out.Body.String())
+				}
+
+				if offset >= 3 {
+					if turns.Load() != 2 || !strings.Contains(out.Body.String(), "finished") {
+						t.Fatalf("unexpected completion: %s", out.Body.String())
+					}
+					break
+				}
+
+				var assistant planTurn
+				if api == ChatAPI {
+					var reply struct{ Choices []struct{ Message planTurn } }
+					if err := json.Unmarshal(out.Body.Bytes(), &reply); err != nil || len(reply.Choices) != 1 {
+						t.Fatalf("invalid Chat response: %s", out.Body.String())
+					}
+
+					assistant = reply.Choices[0].Message
+				} else {
+					var err error
+					assistant, err = responsesPlanTurn(out.Body.Bytes())
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				calls := assistant.ToolCalls
+				if turns.Load() != 1 || len(calls) != min(width, 3-offset) {
+					t.Fatalf("invalid wave at %d: %s", offset, out.Body.String())
+				}
+
+				var results []any
+				if api == ChatAPI {
+					results = append(results, user, assistant)
+				}
+
+				for index := len(calls) - 1; index >= 0; index-- {
+					call := calls[index]
+					if !strings.Contains(call.Function.Arguments, fmt.Sprintf("task%d", offset+index)) {
+						t.Fatalf("unexpected order: %s", call.Function.Arguments)
+					}
+
+					result := fmt.Sprintf("result%d", offset+index)
+					if api == ChatAPI {
+						results = append(results, planTurn{Role: "tool", ToolCallID: call.ID, Content: planJSON(result)})
+					} else {
+						results = append(results, map[string]string{"type": "function_call_output", "call_id": call.ID, "output": result})
+					}
+				}
+
+				delete(body, "parallel_tool_calls")
+				if api == ChatAPI {
+					body["messages"] = results
+				} else {
+					body["input"] = results
+				}
+			}
+		})
+	}
+}
+
+func TestQueuedWorkerCalls(t *testing.T) {
+	var coordinator, worker atomic.Int32
+	handler, auth := adaptivePlannerHandler(t, ResponsesAPI, func(out http.ResponseWriter, req *http.Request) {
+		switch strings.Split(req.URL.Path, "/")[1] {
+		case "classify":
+			fmt.Fprint(out, `{"choices":[{"message":{"content":"{\"workload\":\"standard\"}"}}]}`)
+		case "coordinator":
+			if coordinator.Add(1) == 1 {
+				sendPlan(out, ResponsesAPI, false, planTurn{ToolCalls: []functionCall{
+					adaptiveCall("progress", "manage_todo_list", `{"todoList":[]}`),
+					adaptiveCall("delegate", "llmgw_delegate", `{"task":"inspect both","role":"implementation"}`),
+				}})
+				return
+			}
+
+			sendPlan(out, ResponsesAPI, false, textTurn("assistant", "finished"))
+		case "builder":
+			if worker.Add(1) == 1 {
+				fmt.Fprint(out, `{"status":"completed","output":[{"type":"reasoning","encrypted_content":"private"},{"type":"function_call","call_id":"first","name":"inspect","arguments":"{\"item\":1}"},{"type":"function_call","call_id":"second","name":"inspect","arguments":"{\"item\":2}"}]}`)
+				return
+			}
+
+			var body struct{ Input json.RawMessage }
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				t.Error(err)
+				return
+			}
+
+			input := string(body.Input)
+			if strings.Count(input, `"encrypted_content":"private"`) != 1 || strings.Count(input, `"type":"function_call_output"`) != 2 || !strings.Contains(input, "output1") || !strings.Contains(input, "output2") {
+				t.Error("worker did not receive both outputs with its original private replay")
+			}
+
+			sendPlan(out, ResponsesAPI, false, textTurn("assistant", "inspected"))
+		default:
+			t.Errorf("unexpected endpoint %s", req.URL.Path)
+		}
+	}, func(config *Config) {
+		config.Planner.Workflows = map[Workload]string{Standard: parallelFlow}
+		config.Planner.MaxCalls, config.Planner.MaxQueuedCalls = 1, 1
+		config.Model("builder").PlanningAPI = ResponsesAPI
+	})
+
+	tools := []any{map[string]string{"type": "function", "name": "manage_todo_list"}, map[string]string{"type": "function", "name": "inspect"}}
+	body := map[string]any{"input": "inspect both", "tools": tools}
+	post := func(want int) planTurn {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/"+ResponsesAPI, strings.NewReader(string(planJSON(body))))
+		req.Header.Set("Authorization", auth)
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, req)
+		if out.Code != want || strings.Contains(out.Body.String(), "private") || strings.Contains(out.Body.String(), "llmgw_delegate") {
+			t.Fatalf("HTTP %d: %s", out.Code, out.Body.String())
+		}
+
+		if want != http.StatusOK {
+			return planTurn{}
+		}
+
+		turn, err := responsesPlanTurn(out.Body.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return turn
+	}
+
+	for index, name := range []string{"manage_todo_list", "inspect", "inspect"} {
+		if index == 2 {
+			body["tools"] = tools[:1]
+			post(http.StatusBadRequest)
+			body["tools"] = tools
+		}
+
+		turn := post(http.StatusOK)
+		if len(turn.ToolCalls) != 1 || turn.ToolCalls[0].Function.Name != name || worker.Load() != int32(min(index, 1)) || coordinator.Load() != 1 {
+			t.Fatalf("unexpected wave %d: %+v", index, turn)
+		}
+
+		body["input"] = []any{map[string]string{"type": "function_call_output", "call_id": turn.ToolCalls[0].ID, "output": fmt.Sprintf("output%d", index)}}
+	}
+
+	if turnText(post(http.StatusOK)) != "finished" || worker.Load() != 2 || coordinator.Load() != 2 {
+		t.Fatal("worker and coordinator did not resume exactly once")
+	}
+}
+
+func TestPlannerToolCallRecovery(t *testing.T) {
+	var turns atomic.Int32
+	handler, auth := adaptivePlannerHandler(t, ChatAPI, func(out http.ResponseWriter, req *http.Request) {
+		if strings.HasPrefix(req.URL.Path, "/classify/") {
+			fmt.Fprint(out, `{"choices":[{"message":{"content":"{\"workload\":\"standard\"}"}}]}`)
+			return
+		}
+
+		var body struct {
+			Parallel *bool  `json:"parallel_tool_calls"`
+			Effort   string `json:"reasoning_effort"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+
+		answer := planTurn{Role: "assistant"}
+		switch turns.Add(1) {
+		case 1:
+			answer.ToolCalls = []functionCall{adaptiveCall("task", "llmgw_delegate", `{"task":"inspect the files","role":"implementation"}`)}
+		case 2:
+			for index := range defaultCalls + 2 {
+				answer.ToolCalls = append(answer.ToolCalls, adaptiveCall(fmt.Sprintf("discard%d", index), "read_file", `{}`))
+			}
+		case 3:
+			if body.Parallel == nil || *body.Parallel || body.Effort != "low" || !strings.HasPrefix(req.URL.Path, "/builder/") {
+				t.Error("retry did not preserve the worker and effort with a single tool call")
+			}
+
+			answer.ToolCalls = []functionCall{adaptiveCall("accepted", "read_file", `{"path":"only.txt"}`)}
+		default:
+			t.Error("unexpected generation")
+		}
+
+		sendPlan(out, ChatAPI, false, answer)
+	}, func(config *Config) {
+		config.Planner.MaxQueuedCalls = 1
+		config.Pool("standard").ReasoningEffortMap = map[string]string{"default": "low", "low": "none"}
+		config.Model("builder").ReasoningEfforts = []string{"low"}
+	})
+	payload := `{"messages":[{"role":"user","content":"inspect the files"}],"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}],"parallel_tool_calls":true}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/"+ChatAPI, strings.NewReader(payload))
+	req.Header.Set("Authorization", auth)
+	req.Header.Set("Content-Type", "application/json")
+	out := httptest.NewRecorder()
+	handler.ServeHTTP(out, req)
+	if out.Code != http.StatusOK || turns.Load() != 3 || !strings.Contains(out.Body.String(), "only.txt") || strings.Contains(out.Body.String(), "discard") {
+		t.Fatalf("HTTP %d after %d turns: %s", out.Code, turns.Load(), out.Body.String())
+	}
+}
+
+func TestResponsesToolCallLimit(t *testing.T) {
+	const correction = "Request a single operation."
+	for _, test := range []struct {
+		name     string
+		retries  int
+		parallel bool
+		accept   bool
+		queued   int
+	}{
+		{"client_serial", 1, false, true, 0},
+		{"profile_serial", 1, true, true, 0},
+		{"exhausted", 2, false, false, 0},
+		{"disabled", 0, false, false, 0},
+		{"queue_full", 1, false, false, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var turns atomic.Int32
+			handler, auth := adaptivePlannerHandler(t, ResponsesAPI, func(out http.ResponseWriter, req *http.Request) {
+				if strings.HasPrefix(req.URL.Path, "/classify/") {
+					fmt.Fprint(out, `{"choices":[{"message":{"content":"{\"workload\":\"standard\"}"}}]}`)
+					return
+				}
+
+				var body map[string]json.RawMessage
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+					t.Error(err)
+					return
+				}
+
+				attempt := int(turns.Add(1))
+				input := string(body["input"])
+				if string(body["parallel_tool_calls"]) != "false" || string(body["tool_choice"]) != `"required"` {
+					t.Error("lost the single-call or first-action constraint")
+				}
+
+				if strings.Contains(input, "rejected") || strings.Contains(input, correction) != (attempt > 1) {
+					t.Error("replayed a rejected batch or sent incorrect retry feedback")
+				}
+
+				if test.queued > 0 && attempt == 1 {
+					sendPlan(out, ResponsesAPI, false, planTurn{ToolCalls: []functionCall{
+						adaptiveCall("rejected1", "manage_todo_list", `{}`),
+						adaptiveCall("rejected2", "manage_todo_list", `{}`),
+						adaptiveCall("rejected3", "manage_todo_list", `{}`),
+					}})
+					return
+				}
+
+				if test.accept && attempt == 2 {
+					fmt.Fprint(out, `{"status":"completed","output":[{"type":"function_call","call_id":"accepted","name":"manage_todo_list","arguments":"{\"todoList\":[]}"}]}`)
+					return
+				}
+
+				fmt.Fprint(out, `{"status":"completed","output":[{"type":"reasoning","encrypted_content":"rejected-private"},{"type":"function_call","call_id":"rejected1","name":"manage_todo_list","arguments":"{}"},{"type":"function_call","call_id":"rejected2","name":"manage_todo_list","arguments":"{}"}]}`)
+			}, func(config *Config) {
+				config.Planner.ToolCallRetries = new(test.retries)
+				config.Planner.ToolCallRetryPrompt = correction
+				config.Planner.MaxQueuedCalls = test.queued
+				if test.parallel {
+					config.Planner.MaxCalls = 1
+				}
+			})
+
+			payload := fmt.Sprintf(`{"input":"update tasks","tools":[{"type":"function","name":"manage_todo_list","parameters":{"type":"object"}}],"parallel_tool_calls":%t}`, test.parallel)
+			req := httptest.NewRequest(http.MethodPost, "/v1/"+ResponsesAPI, strings.NewReader(payload))
+			req.Header.Set("Authorization", auth)
+			out := httptest.NewRecorder()
+			handler.ServeHTTP(out, req)
+			want, marker := http.StatusBadGateway, "got 2, allowed 1"
+			if test.accept {
+				want, marker = http.StatusOK, "todoList"
+			}
+
+			if out.Code != want || int(turns.Load()) != test.retries+1 || !strings.Contains(out.Body.String(), marker) || strings.Contains(out.Body.String(), "rejected") {
+				t.Fatalf("HTTP %d after %d turns: %s", out.Code, turns.Load(), out.Body.String())
+			}
+		})
+	}
+}
+
 func TestAdaptiveEditStream(t *testing.T) {
 	for _, api := range []string{ChatAPI, ResponsesAPI} {
 		t.Run(api, func(t *testing.T) {

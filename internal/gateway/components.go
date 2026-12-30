@@ -54,6 +54,8 @@ type planState struct {
 	Replay             responseHistory            `json:"replay,omitzero"`
 	Components         []component                `json:"components,omitempty"`
 	Pending            []pendingCall              `json:"pending,omitempty"`
+	Queued             []pendingCall              `json:"queued,omitempty"`
+	NextCalls          *assignmentRef             `json:"next_calls,omitempty"`
 	Tools              []planTool                 `json:"tools"`
 	Options            map[string]json.RawMessage `json:"options"`
 	Rounds             int                        `json:"rounds"`
@@ -78,7 +80,34 @@ type planState struct {
 	transcript []planTurn
 }
 
-func (plan *planState) request(messages []planTurn, tools []planTool) map[string]json.RawMessage {
+var errToolCallLimit = errors.New("model exceeded parallel tool call limit")
+
+func (policy planningPolicy) callLimit(options map[string]json.RawMessage) int {
+	if string(options["parallel_tool_calls"]) == "false" {
+		return 1
+	}
+
+	return policy.MaxCalls
+}
+
+func (policy planningPolicy) retryToolCalls(ctx context.Context, err error, retries int, worker Endpoint, activity *requestLog) bool {
+	if !errors.Is(err, errToolCallLimit) || ctx.Err() != nil || retries >= *policy.ToolCallRetries {
+		return false
+	}
+
+	if activity.logger != nil {
+		activity.printf("#%d tool_call_retry endpoint=%q round=%d retry=%d reason=%q",
+			activity.id,
+			worker.Name,
+			activity.planRound,
+			retries+1,
+			err.Error())
+	}
+
+	return true
+}
+
+func (plan *planState) request(messages []planTurn, tools []planTool, policy planningPolicy, retryTools bool) map[string]json.RawMessage {
 	body := maps.Clone(plan.Options)
 	if plan.reader.name != "" {
 		tools = slices.Clone(tools)
@@ -89,9 +118,16 @@ func (plan *planState) request(messages []planTurn, tools []planTool) map[string
 		}
 	}
 
+	if retryTools {
+		messages = append(slices.Clip(messages), textTurn("system", policy.ToolCallRetryPrompt))
+	}
+
 	body["messages"] = planJSON(messages)
 	if len(tools) > 0 {
 		body["tools"] = planJSON(tools)
+		if retryTools || policy.MaxCalls == 1 {
+			body["parallel_tool_calls"] = json.RawMessage("false")
+		}
 	} else {
 		delete(body, "tool_choice")
 		delete(body, "parallel_tool_calls")
@@ -239,8 +275,24 @@ func (gateway *router) generateTurn(ctx context.Context, selected reservation, r
 		return planTurn{}, http.StatusBadGateway, planFailure("model returned neither text nor a tool call")
 	}
 
-	if len(turn.ToolCalls) > gateway.planning.MaxCalls || (len(turn.ToolCalls) > 1 && string(body["parallel_tool_calls"]) == "false") {
-		return planTurn{}, http.StatusBadGateway, planFailure("model exceeded parallel tool call limit")
+	maxCalls := gateway.planning.callLimit(body)
+	if len(turn.ToolCalls) > maxCalls {
+		if body["tools"] == nil || string(body["tool_choice"]) == `"none"` {
+			return planTurn{}, http.StatusBadGateway, planFailure("model requested tools when disabled")
+		}
+
+		allowance := gateway.planning.MaxQueuedCalls
+		if needs.toolCallRetry {
+			allowance = 0
+		}
+
+		if len(turn.ToolCalls)-maxCalls > allowance {
+			err := fmt.Errorf("%w: got %d, allowed %d",
+				errToolCallLimit,
+				len(turn.ToolCalls),
+				maxCalls+allowance)
+			return planTurn{}, http.StatusBadGateway, worker.failure(err, err.Error())
+		}
 	}
 
 	seen := make(map[string]bool)
@@ -270,11 +322,16 @@ func (gateway *router) runComponent(ctx context.Context, owner string, plan *pla
 		})
 	}
 
-	body := plan.request(messages, tools)
-	if string(body["tool_choice"]) != `"none"` {
-		delete(body, "tool_choice")
+	request := func(retryTools bool) map[string]json.RawMessage {
+		body := plan.request(messages, tools, gateway.planning, retryTools)
+		if string(body["tool_choice"]) != `"none"` {
+			delete(body, "tool_choice")
+		}
+
+		return body
 	}
 
+	body := request(false)
 	task, needs, err := gateway.workers.rules.inspectTask(ChatAPI, body)
 	if err != nil {
 		return http.StatusBadRequest, err
@@ -286,23 +343,9 @@ func (gateway *router) runComponent(ctx context.Context, owner string, plan *pla
 	needs.planRetry = compacted || (part.Worker == "" && part.Retry != nil)
 	activity.component = true
 	var selected reservation
-	if part.Worker == "" {
-		var status int
-		selected, status, err = gateway.assign(ctx, plan.API, body, task, &needs, &activity)
-		if err != nil {
-			if activity.classifyError != "" {
-				reason := fmt.Sprintf("component classifier %q: %s",
-					activity.classifier,
-					activity.classifyError)
-				return status, &routeFailure{error: err, reason: reason}
-			}
-
-			return status, err
-		}
-
-		part.Work = selected.work
-	} else {
-		facts := requestFacts{API: plan.API, Vision: needs.vision, Effort: needs.effort}
+	facts := requestFacts{API: plan.API, Vision: needs.vision, Effort: needs.effort}
+	resume := func() (int, error) {
+		needs.effort = facts.Effort
 		waiting := time.Now()
 		worker, release, err := gateway.workers.resumeComponent(ctx, part.Pool, part.Worker, facts, needs)
 		activity.resumeWait = time.Since(waiting)
@@ -321,15 +364,49 @@ func (gateway *router) runComponent(ctx context.Context, owner string, plan *pla
 			activity.classifyInput = "resume"
 			activity.selected(ChatAPI, part.Work, worker, needs, 0, body)
 		}
+
+		return 0, nil
+	}
+
+	if part.Worker == "" {
+		var status int
+		selected, status, err = gateway.assign(ctx, plan.API, body, task, &needs, &activity)
+		if err != nil {
+			if activity.classifyError != "" {
+				reason := fmt.Sprintf("component classifier %q: %s",
+					activity.classifier,
+					activity.classifyError)
+				return status, &routeFailure{error: err, reason: reason}
+			}
+
+			return status, err
+		}
+
+		part.Work = selected.work
+	} else if status, err := resume(); err != nil {
+		return status, err
 	}
 
 	var answer planTurn
 	var status int
+	toolRetries := 0
 	for {
 		answer, status, err = gateway.complete(ctx, &selected, body, &needs, &part.Replay, &activity)
 		part.Pool, part.Worker = selected.worker.Pool, selected.worker.Name
 		if err == nil {
 			break
+		}
+
+		if gateway.planning.retryToolCalls(ctx, err, toolRetries, selected.worker, &activity) {
+			toolRetries++
+			needs.planRetry = true
+			needs.toolCallRetry = true
+			body = request(true)
+			if status, err := resume(); err != nil {
+				return status, err
+			}
+
+			continue
 		}
 
 		if err != errReasoningStalled && err != errResponseLoop {
@@ -494,7 +571,7 @@ func (gateway *router) runComponents(ctx context.Context, owner string, plan *pl
 		}
 	}
 
-	if len(plan.Pending) == 0 {
+	if len(plan.Pending) == 0 && plan.NextCalls == nil {
 		for _, part := range plan.Components {
 			if !part.Done {
 				return http.StatusBadGateway, planFailure("unresolved worker dependencies")

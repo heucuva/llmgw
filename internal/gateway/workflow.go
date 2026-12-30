@@ -357,6 +357,17 @@ func (plan *planState) readyComponents(policy planningPolicy) []int {
 tasks:
 	for index := range plan.Components {
 		part := &plan.Components[index]
+		if plan.NextCalls != nil {
+			source := part.Source
+			if part.Retry != nil {
+				source = part.Retry
+			}
+
+			if source != nil && source.Turn == plan.NextCalls.Turn && source.Call >= plan.NextCalls.Call {
+				break
+			}
+		}
+
 		if part.Done || slices.ContainsFunc(plan.Pending, func(call pendingCall) bool { return call.Component == index }) {
 			continue
 		}

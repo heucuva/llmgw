@@ -23,6 +23,7 @@ const (
 	defaultRounds             = 16
 	defaultComponents         = 16
 	defaultCalls              = 8
+	defaultToolCallRetries    = 1
 	defaultDelegationRetries  = 1
 	defaultCapacityRecoveries = 1
 	defaultOutputRecoveries   = 1
@@ -54,6 +55,9 @@ type PlannerPolicy struct {
 	SoftRounds              *int                `json:"soft_rounds,omitempty"`
 	MaxComponents           int                 `json:"max_components,omitempty"`
 	MaxCalls                int                 `json:"max_calls,omitempty"`
+	MaxQueuedCalls          int                 `json:"max_queued_calls,omitempty"`
+	ToolCallRetries         *int                `json:"tool_call_retries,omitempty"`
+	ToolCallRetryPrompt     string              `json:"tool_call_retry_prompt,omitempty"`
 	DelegationRetries       *int                `json:"delegation_retries,omitempty"`
 	DelegationRetryPrompt   string              `json:"delegation_retry_prompt,omitempty"`
 	CapacityRecoveries      *int                `json:"capacity_recoveries,omitempty"`
@@ -130,6 +134,11 @@ func (policy PlannerPolicy) withDefaults() PlannerPolicy {
 		policy.RequireFirstAction = new(true)
 	}
 
+	if policy.ToolCallRetries == nil {
+		policy.ToolCallRetries = new(defaultToolCallRetries)
+	}
+
+	policy.ToolCallRetryPrompt = cmp.Or(policy.ToolCallRetryPrompt, defaultToolCallRetryPrompt)
 	if policy.DelegationRetries == nil {
 		policy.DelegationRetries = new(defaultDelegationRetries)
 	}
@@ -235,6 +244,14 @@ func (policy PlannerPolicy) compile() (planningPolicy, error) {
 		default:
 			return planningPolicy{}, fmt.Errorf("invalid planner workflow %q", flow)
 		}
+	}
+
+	if policy.MaxQueuedCalls < 0 {
+		return planningPolicy{}, errors.New("planner.max_queued_calls must be nonnegative")
+	}
+
+	if *policy.ToolCallRetries < 0 || strings.TrimSpace(policy.ToolCallRetryPrompt) == "" {
+		return planningPolicy{}, errors.New("planner.tool_call_retries must be nonnegative and tool_call_retry_prompt must be nonblank")
 	}
 
 	if *policy.DelegationRetries < 0 || strings.TrimSpace(policy.DelegationRetryPrompt) == "" {

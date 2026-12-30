@@ -491,6 +491,13 @@ Example output:
   log includes the upstream HTTP status and, when available, bounded `type`,
   `code` and `param` identifiers, not the provider's free-form message. Local
   planner validation and component classification failures have separate reasons.
+  `model exceeded parallel tool call limit` reports the returned and allowed
+  call counts. The limit is `planner.max_calls` (8 by default, one when
+  parallel calls are disabled) plus [max_queued_calls](planning.md#queuing-tool-calls)
+  (default 0). A `tool_call_queue` line reports the current `batch` and how
+  many calls remain `queued`. A `tool_call_retry` line means the whole batch
+  was rejected and the next attempt allows just one call. `max_components`
+  controls worker concurrency and does not change this limit.
 - `classify` measures the local classifier. `first_byte`, `first_output` and
   `total` start at gateway entry. A first body byte may be metadata. The first
   observed output delta can be reasoning, text or a tool call. Neither measures

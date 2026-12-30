@@ -671,7 +671,7 @@ func TestYAMLOverrides(t *testing.T) {
 func TestAdaptiveProfile(t *testing.T) {
 	config := DefaultConfig()
 	config.Planner = PlannerPolicy{
-		Mode: adaptiveMode, ClientTools: map[string]string{}, ReviewPrompt: "Check the result.",
+		Mode: adaptiveMode, MaxQueuedCalls: 12, ClientTools: map[string]string{}, ReviewPrompt: "Check the result.",
 		Workflows: map[Workload]string{Standard: parallelFlow}, RoleRoutes: map[string]Workload{"testing": Simple},
 	}
 	if err := config.Validate(); err == nil {
@@ -971,6 +971,14 @@ func TestExplicitProfile(t *testing.T) {
 
 	if loaded.Planner.DelegationRetries == nil || *loaded.Planner.DelegationRetries != defaultDelegationRetries || loaded.Planner.DelegationRetryPrompt != defaultDelegationRetryPrompt {
 		t.Fatal("expanded profile lost delegation retry settings")
+	}
+
+	if loaded.Planner.ToolCallRetries == nil || *loaded.Planner.ToolCallRetries != defaultToolCallRetries || loaded.Planner.ToolCallRetryPrompt != defaultToolCallRetryPrompt {
+		t.Fatal("expanded profile lost tool call retry settings")
+	}
+
+	if !strings.Contains(string(first), `"max_queued_calls": 0`) || loaded.Planner.MaxQueuedCalls != 0 {
+		t.Fatal("expanded profile must expose the disabled tool call queue")
 	}
 
 	if loaded.Planner.OutputRecoveries == nil || *loaded.Planner.OutputRecoveries != 0 || loaded.Planner.OutputRecoveryPrompt != defaultOutputRecoveryPrompt {

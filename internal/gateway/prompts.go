@@ -18,6 +18,8 @@ var (
 	clientPromptDoc string
 	//go:embed prompts/task.md
 	taskPromptDoc string
+	//go:embed prompts/tool-call-retry.md
+	toolCallRetryPromptDoc string
 	//go:embed prompts/delegation-retry.md
 	delegationRetryPromptDoc string
 	//go:embed prompts/recovery.md
@@ -46,6 +48,7 @@ var (
 	defaultPlannerPrompt         = promptReformat(plannerPromptDoc)
 	defaultClientPrompt          = promptReformat(clientPromptDoc)
 	defaultTaskPrompt            = promptReformat(taskPromptDoc)
+	defaultToolCallRetryPrompt   = promptReformat(toolCallRetryPromptDoc)
 	defaultDelegationRetryPrompt = promptReformat(delegationRetryPromptDoc)
 	defaultRecoveryPrompt        = promptReformat(recoveryPromptDoc)
 	defaultCapacityPrompt        = promptReformat(capacityPromptDoc)

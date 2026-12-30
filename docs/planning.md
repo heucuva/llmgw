@@ -557,12 +557,49 @@ request another paid generation to summarize. The response header
   budgets, cache quotas, queueing, schedules and other protections still apply.
 
 `planner.max_components` controls parallel fan-out (16); larger batches run
-in waves. `max_calls` (8) bounds calls per model response, `component_bytes`
+in waves. `max_calls` (8) bounds tool calls per wave, `component_bytes`
 (64 KiB) bounds each task and `read_page_bytes` (16 KiB) sizes document pages.
 `summary_runes` (240) bounds each public preview. Override `prompt`,
 `require_first_action` (true), `continue_pattern`, `finish_pattern` and
 `resume_hint` to customize policy and wording. Patterns use Go regular
 expressions and must not match empty input. Keep the hint and patterns in sync.
+
+### Queuing tool calls
+
+`planner.max_queued_calls` is the number of **extra** tool calls to accept
+per coordinator or worker response. It defaults to `0` (no queue). For example:
+
+```yaml
+planner:
+  max_calls: 8
+  max_queued_calls: 16
+  tool_call_retries: 1
+```
+
+With these settings, 19 calls run in waves of 8, 8 and 3. When a client sets
+`parallel_tool_calls: false`, each wave contains one call, so up to 17 calls
+fit. This is separate from the [worker capacity queue](routing.md#waiting-for-capacity).
+
+The gateway keeps outstanding work in the encrypted plan. Return all tool
+results for the current wave together, using the call IDs in that response.
+llmgw checks tool availability and guardrails before releasing more work.
+It does not ask the model to regenerate queued calls. Internal delegations
+still run on their assigned workers and can incur normal generation costs.
+Direct requests outside planning are unchanged.
+
+If a response exceeds the wave size plus the queue allowance, llmgw discards
+the entire batch before dispatch. It retries that model turn once by default, requesting
+at most one call with `parallel_tool_calls: false` and the embedded
+[retry prompt](../internal/gateway/prompts/tool-call-retry.md). The retry is
+a new generation subject to capacity, cooldowns, token limits and possible
+charges. A retry cannot queue more calls or replay the rejected batch.
+
+Set `planner.tool_call_retries` to a nonnegative retry count (`0` disables
+recovery) and `planner.tool_call_retry_prompt` to customize the correction.
+Setting `max_calls: 1` requests a single call from the first attempt. Raising
+`max_calls` never overrides a client's `parallel_tool_calls: false`.
+
+### Checkpoint wording
 
 `planner.checkpoint_template` replaces the [default progress reply](../internal/gateway/prompts/checkpoint.md)
 using Go `text/template` syntax. The only fields are `.Goal`, `.Lookups`

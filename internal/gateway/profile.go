@@ -104,7 +104,8 @@ func (settings Settings) explicit() map[string]any {
 func (policy PlannerPolicy) explicit() any {
 	var expanded struct {
 		PlannerPolicy
-		Compaction struct {
+		MaxQueuedCalls int `json:"max_queued_calls"`
+		Compaction     struct {
 			CompactionPolicy
 			Specialist struct {
 				SpecialistEscalation
@@ -116,6 +117,7 @@ func (policy PlannerPolicy) explicit() any {
 		} `json:"compaction"`
 	}
 	expanded.PlannerPolicy = policy.withDefaults()
+	expanded.MaxQueuedCalls = policy.MaxQueuedCalls
 	expanded.Compaction.CompactionPolicy = expanded.PlannerPolicy.Compaction
 	specialist := &expanded.Compaction.Specialist
 	specialist.SpecialistEscalation = expanded.PlannerPolicy.Compaction.SpecialistEscalation

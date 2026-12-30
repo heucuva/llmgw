@@ -69,8 +69,12 @@ func TestAdaptiveRouting(t *testing.T) {
 		}
 
 		task, _, err := inspectTask(ChatAPI, body)
-		if err != nil || policy.workflow(test.work, task, body) != test.want {
+		if err != nil || policy.workflow(test.work, task, body, "") != test.want {
 			t.Fatalf("workflow for %s: wanted %s, err %v", test.body, test.want, err)
+		}
+
+		if test.want == directFlow && policy.workflow(test.work, task, body, parallelFlow) != directFlow {
+			t.Fatalf("route overrode direct-only request: %s", test.body)
 		}
 	}
 }

@@ -796,6 +796,49 @@ func TestFastestWarmup(t *testing.T) {
 	checkWarmup(WarmupStatus{Target: 2, Stale: true})
 }
 
+func TestRankedWorkers(t *testing.T) {
+	for _, strategy := range []string{priorityStrategy, roundRobinStrategy, fastestStrategy} {
+		t.Run(strategy, func(t *testing.T) {
+			config := DefaultConfig()
+			group := config.Pool(string(Standard))
+			group.Strategy = strategy
+			for _, name := range []string{"second", "first"} {
+				model := *config.Model(DefaultName)
+				model.Name, model.Capacity, model.APIs = name, 1, []string{ChatAPI}
+				config.Models = append(config.Models, model)
+				group.Members = append(group.Members, Member{Model: name})
+			}
+
+			config.Rules.Route = []decision.Rule[RoutePreference]{{Then: RoutePreference{Prefer: []string{"first", "second"}}}}
+			workers := newPool(config)
+			needs := requirements{identity: "editor", match: historyKey{1}, route: &config.Rules.Route[0].Then}
+			workers.notePrefill(DefaultName, needs.identity, needs.match)
+			reserve := func(work Workload, api, want string) func() {
+				t.Helper()
+				worker, release, err := workers.acquire(work, api, needs)
+				if err != nil || worker.Name != want {
+					t.Fatalf("ranked selection got %q, want %q: %v",
+						worker.Name,
+						want,
+						err)
+				}
+
+				return release
+			}
+
+			reserve(Simple, ChatAPI, DefaultName)()
+			reserve(Standard, ResponsesAPI, DefaultName)()
+			first := reserve(Standard, ChatAPI, "first")
+			second := reserve(Standard, ChatAPI, "second")
+			reserve(Standard, ChatAPI, DefaultName)()
+			first()
+			second()
+			needs.contextRetry = &contextRetry{rejected: map[string]bool{"first": true}}
+			reserve(Standard, ChatAPI, "second")()
+		})
+	}
+}
+
 func TestAuthenticatedRoundRobin(t *testing.T) {
 	config := DefaultConfig()
 	for _, name := range []string{"second", "third"} {

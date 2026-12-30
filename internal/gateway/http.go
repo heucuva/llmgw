@@ -27,6 +27,7 @@ const (
 	EndpointHeader = "X-LLMGW-Endpoint"
 	PoolHeader     = "X-LLMGW-Pool"
 	WorkloadHeader = "X-LLMGW-Workload"
+	CategoryHeader = "X-LLMGW-Category"
 	WorkflowHeader = "X-LLMGW-Workflow"
 	RequestTimeout = 15 * time.Minute
 	maxRequestSize = 16 << 20
@@ -415,6 +416,10 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 			out.Header().Set(WorkloadHeader, string(selected.work))
 		}
 
+		if needs.category != "" {
+			out.Header().Set(CategoryHeader, needs.category)
+		}
+
 		if err != nil {
 			if req.Context().Err() == nil {
 				gateway.writeRouteError(&activity, status, err)
@@ -423,7 +428,7 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 			return
 		}
 
-		control.work, control.workflow = selected.work, selected.workflow
+		control.work, control.workflow, control.category = selected.work, selected.workflow, needs.category
 		planRequest = control.workflow != "" && control.workflow != directFlow
 		if control.workflow != "" {
 			out.Header().Set(WorkflowHeader, control.workflow)
@@ -674,6 +679,22 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 		work, err = gateway.workers.classify(ctx, classifier, classifierInput, facts, activity)
 	}
 
+	if route := gateway.planning.RoleRoutes[needs.role]; activity.component && route != "" {
+		work = route
+	}
+
+	var preference RoutePreference
+	if err == nil && (gateway.workers.rules.category != nil || gateway.workers.policy.route.Enabled()) {
+		input := categoryFacts{
+			requestFacts: queueFacts, Label: string(work), Text: userRequest(task.user),
+			Role: needs.role, Component: activity.component, Tools: hasToolEntries(body["tools"]) || hasToolEntries(body["functions"]),
+		}
+		needs.category, preference, err = gateway.workers.taskRoute(ctx, classifier, classifierInput.mode, input, activity)
+		if len(preference.Prefer) != 0 {
+			needs.route = &preference
+		}
+	}
+
 	if err != nil {
 		releaseClassifier()
 		activity.classifyError = "classifier request failed"
@@ -685,15 +706,11 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 	}
 
 	history.remember(classifierInput)
-	if route := gateway.planning.RoleRoutes[needs.role]; activity.component && route != "" {
-		work = route
-	}
-
 	var workflow string
 	if needs.direct {
 		workflow = directFlow
 	} else if !activity.component && gateway.workers.planner != nil && gateway.planning.Mode == adaptiveMode {
-		workflow = gateway.planning.workflow(work, task, body)
+		workflow = gateway.planning.workflow(work, task, body, preference.Workflow)
 		if workflow != directFlow {
 			releaseClassifier()
 			return reservation{work: work, workflow: workflow}, 0, nil

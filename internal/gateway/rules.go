@@ -37,6 +37,8 @@ func loadBundledRules() RuleSet {
 type RuleSet struct {
 	Queue         []decision.Rule[QueueLimits]      `json:"queue,omitzero"`
 	Classify      []decision.Rule[ClassifierLimits] `json:"classify,omitzero"`
+	Category      []decision.Rule[string]           `json:"category,omitzero"`
+	Route         []decision.Rule[RoutePreference]  `json:"route,omitzero"`
 	Specialty     []decision.Rule[string]           `json:"specialty,omitzero"`
 	Escalation    []decision.Rule[Promotion]        `json:"escalation,omitzero"`
 	PromotedLabel []decision.Rule[Workload]         `json:"promoted_label,omitzero"`
@@ -66,6 +68,8 @@ func (rules RuleSet) withDefaults() RuleSet {
 	return RuleSet{
 		Queue:         queue,
 		Classify:      classify,
+		Category:      stageRules(rules.Category, defaultRuleSet.Category),
+		Route:         stageRules(rules.Route, defaultRuleSet.Route),
 		Specialty:     stageRules(rules.Specialty, defaultRuleSet.Specialty),
 		Escalation:    stageRules(rules.Escalation, defaultRuleSet.Escalation),
 		PromotedLabel: stageRules(rules.PromotedLabel, defaultRuleSet.PromotedLabel),
@@ -80,6 +84,31 @@ func stageRules[Action any](configured, defaults []decision.Rule[Action]) []deci
 	}
 
 	return configured
+}
+
+type RoutePreference struct {
+	Workflow string   `json:"workflow,omitempty"`
+	Prefer   []string `json:"prefer,omitempty"`
+}
+
+func (route RoutePreference) validate() error {
+	if route.Workflow == "" && len(route.Prefer) == 0 {
+		return errors.New("expected a workflow or preferred workers")
+	}
+
+	switch route.Workflow {
+	case "", directFlow, delegateFlow, parallelFlow, reviewFlow:
+	default:
+		return fmt.Errorf("invalid planner workflow %q", route.Workflow)
+	}
+
+	for index, name := range route.Prefer {
+		if strings.TrimSpace(name) == "" || slices.Contains(route.Prefer[:index], name) {
+			return fmt.Errorf("blank or duplicate preferred worker %q", name)
+		}
+	}
+
+	return nil
 }
 
 type Promotion struct {
@@ -205,6 +234,20 @@ type classifierFacts struct {
 	Pass       string `expr:"pass"`
 }
 
+type categoryFacts struct {
+	requestFacts
+	Label     string `expr:"label"`
+	Text      string `expr:"text"`
+	Role      string `expr:"role"`
+	Component bool   `expr:"component"`
+	Tools     bool   `expr:"tools"`
+}
+
+type routeFacts struct {
+	categoryFacts
+	Category string `expr:"category"`
+}
+
 type routingFacts struct {
 	requestFacts
 	Label         string `expr:"label"`
@@ -237,6 +280,8 @@ type responseFacts struct {
 type ruleEngine struct {
 	queue         decision.Table[requestFacts, QueueLimits]
 	classify      decision.Table[classifierFacts, ClassifierLimits]
+	category      decision.Table[categoryFacts, string]
+	route         decision.Table[routeFacts, RoutePreference]
 	specialty     decision.Table[routingFacts, string]
 	escalation    decision.Table[routingFacts, Promotion]
 	promotedLabel decision.Table[routingFacts, Workload]
@@ -262,6 +307,14 @@ func (rules RuleSet) compile() (ruleEngine, error) {
 	}
 
 	if err := engine.classify.Compile("classify", rules.Classify, true, ClassifierLimits.validate); err != nil {
+		return engine, err
+	}
+
+	if err := engine.category.Compile("category", rules.Category, false, validateRuleName[string]); err != nil {
+		return engine, err
+	}
+
+	if err := engine.route.Compile("route", rules.Route, false, RoutePreference.validate); err != nil {
 		return engine, err
 	}
 

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/heucuva/llmgw/internal/decision"
 	"github.com/tmaxmax/go-sse"
 )
 
@@ -28,7 +29,7 @@ func adaptiveHandler(t *testing.T, upstream http.HandlerFunc) (*Handler, string)
 	return adaptivePlannerHandler(t, ChatAPI, upstream)
 }
 
-func adaptivePlannerHandler(t *testing.T, plannerAPI string, upstream http.HandlerFunc) (*Handler, string) {
+func adaptivePlannerHandler(t *testing.T, plannerAPI string, upstream http.HandlerFunc, configure ...func(*Config)) (*Handler, string) {
 	t.Helper()
 	server := httptest.NewServer(upstream)
 	t.Cleanup(server.Close)
@@ -57,6 +58,10 @@ func adaptivePlannerHandler(t *testing.T, plannerAPI string, upstream http.Handl
 	}
 	config.PlannerCache = config.PlannerCache.WithDefaults()
 	config.PlannerCache.Directory = t.TempDir()
+	for _, apply := range configure {
+		apply(&config)
+	}
+
 	handler, err := NewWithOptions(config, Options{Keys: store})
 	if err != nil {
 		t.Fatal(err)
@@ -68,6 +73,123 @@ func adaptivePlannerHandler(t *testing.T, plannerAPI string, upstream http.Handl
 	}
 
 	return handler, "Bearer " + string(token)
+}
+
+func TestCategoryRouting(t *testing.T) {
+	for _, api := range []string{ChatAPI, ResponsesAPI} {
+		t.Run(api, func(t *testing.T) {
+			var categories, coordinations, preferred, fallback atomic.Int32
+			handler, auth := adaptivePlannerHandler(t, ChatAPI, func(out http.ResponseWriter, req *http.Request) {
+				var body struct {
+					Messages []planTurn
+					Format   json.RawMessage `json:"response_format"`
+				}
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+					t.Error(err)
+					return
+				}
+
+				switch strings.Split(req.URL.Path, "/")[1] {
+				case "classify":
+					if !strings.Contains(string(body.Format), `"category"`) {
+						fmt.Fprint(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
+						return
+					}
+
+					categories.Add(1)
+					category := "programming"
+					switch turnText(body.Messages[len(body.Messages)-1]) {
+					case "write code":
+					case "hello":
+						category = "general"
+					case "invalid":
+						category = "private-unlisted"
+					default:
+						t.Error("category override did not bypass the classifier")
+					}
+
+					fmt.Fprintf(out, `{"choices":[{"message":{"content":"{\"category\":\"%s\"}"}}]}`, category)
+					return
+				case "coordinator":
+					if coordinations.Add(1) == 1 {
+						call := adaptiveCall("build", "llmgw_delegate", `{"id":"build","role":"implementation","task":"implement it"}`)
+						turn := planTurn{Role: "assistant", ToolCalls: []functionCall{call}}
+						json.NewEncoder(out).Encode(map[string]any{"choices": []any{map[string]any{"message": turn}}})
+						return
+					}
+				case "critic":
+					preferred.Add(1)
+				case "small":
+					fallback.Add(1)
+				default:
+					t.Errorf("unexpected model: %s", req.URL.Path)
+				}
+
+				if req.URL.Path == "/critic/"+ResponsesAPI || req.URL.Path == "/small/"+ResponsesAPI {
+					fmt.Fprint(out, `{"status":"completed","output":[]}`)
+					return
+				}
+
+				fmt.Fprint(out, `{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}`)
+			}, func(config *Config) {
+				for _, name := range []string{"simple", "standard"} {
+					group := config.Pool(name)
+					group.Members = append(group.Members, Member{Model: "critic"})
+				}
+
+				config.Classification.Categories = map[string]Label{
+					"programming": {Description: "Code"}, "general": {Description: "Other"}, "translation": {Description: "Translate"},
+				}
+				config.Rules.Category = []decision.Rule[string]{
+					{When: `component && role == "implementation"`, Then: "programming"},
+					{When: `text startsWith "[translate]"`, Then: "translation"},
+				}
+				config.Rules.Route = []decision.Rule[RoutePreference]{
+					{When: `category == "programming" && !component && label == "simple"`, Then: RoutePreference{Workflow: delegateFlow, Prefer: []string{"critic"}}},
+					{When: `category == "programming" && label == "standard" && role == "implementation"`, Then: RoutePreference{Prefer: []string{"critic"}}},
+					{When: `category == "translation"`, Then: RoutePreference{Workflow: directFlow, Prefer: []string{"critic"}}},
+				}
+			})
+
+			post := func(text, run, category, workflow string, status int) {
+				t.Helper()
+				field := "messages"
+				if api == ResponsesAPI {
+					field = "input"
+				}
+
+				body := planJSON(map[string]any{field: []planTurn{textTurn("user", text)}})
+				req := httptest.NewRequest(http.MethodPost, "/v1/"+api, strings.NewReader(string(body)))
+				req.Header.Set("Authorization", auth)
+				if run != "" {
+					req.Header.Set(RunHeader, run)
+				}
+
+				out := httptest.NewRecorder()
+				handler.ServeHTTP(out, req)
+				if out.Code != status || out.Header().Get(CategoryHeader) != category || out.Header().Get(WorkflowHeader) != workflow ||
+					status == http.StatusOK && out.Header().Get(WorkloadHeader) != string(Simple) || strings.Contains(out.Body.String(), "private-unlisted") {
+					t.Fatalf("unexpected category route for %q: %d %v %s",
+						text,
+						out.Code,
+						out.Header(),
+						out.Body.String())
+				}
+			}
+			post("hello", "", "general", directFlow, http.StatusOK)
+			post("context<userRequest>write code</userRequest>", "", "programming", delegateFlow, http.StatusOK)
+			post("write code", directFlow, "programming", directFlow, http.StatusOK)
+			post("[translate] hello", "", "translation", directFlow, http.StatusOK)
+			post("invalid", "", "", "", http.StatusBadGateway)
+			if categories.Load() != 4 || coordinations.Load() != 2 || preferred.Load() != 3 || fallback.Load() != 1 {
+				t.Fatalf("category=%d coordinator=%d preferred=%d fallback=%d",
+					categories.Load(),
+					coordinations.Load(),
+					preferred.Load(),
+					fallback.Load())
+			}
+		})
+	}
 }
 
 func TestAdaptiveClients(t *testing.T) {
@@ -692,7 +814,7 @@ func TestAdaptiveCompletedIDConflict(t *testing.T) {
 
 func TestAdaptiveBlockedCheckpoint(t *testing.T) {
 	var steps atomic.Int32
-	handler, auth := adaptiveHandler(t, func(out http.ResponseWriter, req *http.Request) {
+	handler, auth := adaptivePlannerHandler(t, ChatAPI, func(out http.ResponseWriter, req *http.Request) {
 		if strings.HasPrefix(req.URL.Path, "/classify/") {
 			fmt.Fprint(out, `{"choices":[{"message":{"content":"{\"workload\":\"standard\"}"}}]}`)
 			return
@@ -718,6 +840,9 @@ func TestAdaptiveBlockedCheckpoint(t *testing.T) {
 		}
 
 		sendPlan(out, ChatAPI, false, answer)
+	}, func(config *Config) {
+		config.Classification.Categories = map[string]Label{"verification": {Description: "Check changes"}, "other": {Description: "Other"}}
+		config.Rules.Category = []decision.Rule[string]{{When: `text == "verify changes"`, Then: "verification"}, {Then: "other"}}
 	})
 	post := func(message, handle string) *httptest.ResponseRecorder {
 		t.Helper()
@@ -727,7 +852,7 @@ func TestAdaptiveBlockedCheckpoint(t *testing.T) {
 		req.Header.Set(ResumeHeader, handle)
 		out := httptest.NewRecorder()
 		handler.ServeHTTP(out, req)
-		if out.Code != http.StatusOK || out.Header().Get(WorkflowHeader) != delegateFlow {
+		if out.Code != http.StatusOK || out.Header().Get(WorkflowHeader) != delegateFlow || out.Header().Get(CategoryHeader) != "verification" {
 			t.Fatalf("unexpected checkpoint reply: %d %s", out.Code, out.Body.String())
 		}
 

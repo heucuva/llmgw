@@ -113,6 +113,8 @@ controls and forwards the request on the same API path. Tool, media and other
 feature support depends on the chosen worker. [Planned requests](planning.md#planner-pool)
 use the function-tool adapter instead.
 Inspect `X-LLMGW-Workload`, `X-LLMGW-Pool` and `X-LLMGW-Endpoint` for the route.
+With [category routing](routing.md#task-categories), `X-LLMGW-Category` reports
+the top-level category independently of the workload and `X-LLMGW-Workflow`.
 Request bodies default to a 16 MiB limit (`runtime.request_bytes`). For a
 failed call, check the [error code](operations.md#troubleshooting) first.
 

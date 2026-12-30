@@ -227,6 +227,8 @@ func (config Config) fileSettings() any {
 			"tool_placeholder":  policy.ToolPlaceholder,
 			"prompt":            policy.Prompt,
 			"labels":            labels,
+			"category_prompt":   policy.CategoryPrompt,
+			"categories":        policy.Categories,
 			"retry_pool":        policy.RetryPool,
 		},
 		Models: models,
@@ -248,6 +250,10 @@ func (config Config) yamlOverrides() Config {
 	if config.Classification.Prompt == policy.Prompt && reflect.DeepEqual(config.Classification.Labels, policy.Labels) {
 		config.Classification.Prompt = ""
 		config.Classification.Labels = nil
+	}
+
+	if config.Classification.CategoryPrompt == defaultCategoryPrompt {
+		config.Classification.CategoryPrompt = ""
 	}
 
 	if config.Classification.RetryPool == defaults.Classification.RetryPool {
@@ -527,7 +533,8 @@ func (config Config) WithPools() Config {
 func (config Config) mixedProfile() error {
 	if (config.Endpoints != nil || config.Escalation != nil) && (config.templates != nil || config.Models != nil || config.Pools != nil ||
 		config.Classification.MediaPlaceholder != "" || config.Classification.ToolPlaceholder != "" ||
-		config.Classification.Prompt != "" || config.Classification.Labels != nil || config.Classification.RetryPool != "") {
+		config.Classification.Prompt != "" || config.Classification.Labels != nil || config.Classification.RetryPool != "" ||
+		config.Classification.CategoryPrompt != "" || config.Classification.Categories != nil) {
 		return errors.New("cannot mix legacy endpoints or escalation with models, pools or classification")
 	}
 
@@ -646,6 +653,14 @@ func (config Config) validatePools(port string) error {
 		return err
 	}
 
+	for index, rule := range stages.Category {
+		if rules.category == nil || !slices.Contains(rules.category.choices, rule.Then) {
+			return fmt.Errorf("rules.category[%d]: unknown or disabled category %q",
+				index,
+				rule.Then)
+		}
+	}
+
 	for _, rule := range stages.PromotedLabel {
 		if !slices.Contains(rules.labels, rule.Then) && !config.Classification.Labels[rule.Then].Disabled {
 			return fmt.Errorf("rules.promoted_label: unknown classification %q", rule.Then)
@@ -757,6 +772,16 @@ func (config Config) validatePools(port string) error {
 						}
 					}
 				}
+			}
+		}
+	}
+
+	for index, rule := range stages.Route {
+		for _, name := range rule.Then.Prefer {
+			if roles[name] != "answer" {
+				return fmt.Errorf("rules.route[%d]: expected an ordinary worker, got %q",
+					index,
+					name)
 			}
 		}
 	}

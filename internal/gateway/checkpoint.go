@@ -301,6 +301,7 @@ func (policy PlannerPolicy) compile() (planningPolicy, error) {
 
 type planControl struct {
 	work     Workload
+	category string
 	workflow string
 	resumeID string
 	mode     string

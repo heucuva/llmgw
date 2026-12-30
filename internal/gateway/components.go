@@ -44,6 +44,7 @@ type pendingCall struct {
 
 type planState struct {
 	Work               Workload                   `json:"workload,omitempty"`
+	Category           string                     `json:"category,omitempty"`
 	Delegated          bool                       `json:"delegated,omitempty"`
 	Reviewed           bool                       `json:"reviewed,omitempty"`
 	Workflow           string                     `json:"workflow,omitempty"`

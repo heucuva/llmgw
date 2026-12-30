@@ -49,6 +49,41 @@ func TestClassifierPlaceholders(t *testing.T) {
 	}
 }
 
+func TestCategoryClassifier(t *testing.T) {
+	policy := ClassificationPolicy{Categories: map[string]Label{
+		"programming": {Description: "Writing software", Examples: []string{"Write a Go parser"}},
+		"general":     {Description: "Other tasks"},
+		"hidden":      {Disabled: true},
+	}}
+	rules, err := policy.rules()
+	if err != nil || rules.category == nil || !slices.Equal(rules.labels, defaultRules.labels) || defaultRules.category != nil {
+		t.Fatal("categories must be independent of workload labels", err)
+	}
+
+	category := rules.category
+	if !slices.Equal(category.choices, []string{"general", "programming"}) || category.field != "category" || len(category.messages) != 3 ||
+		!strings.Contains(category.messages[0]["content"], "programming: Writing software.") || category.messages[2]["content"] != `{"category":"programming"}` {
+		t.Fatal("invalid category schema or examples", category)
+	}
+
+	policy.CategoryPrompt = "Choose: {categories}"
+	if custom, err := policy.rules(); err != nil || !strings.HasPrefix(custom.category.messages[0]["content"], "Choose: general:") {
+		t.Fatal("category prompt override not expanded", err)
+	}
+
+	for _, invalid := range []map[string]Label{
+		{"bad name": {Description: "Invalid"}},
+		{"missing": {}},
+		{"blank": {Description: "Blank", Examples: []string{" "}}},
+		{"hidden": {Disabled: true}},
+	} {
+		policy.Categories = invalid
+		if _, err := policy.rules(); err == nil {
+			t.Errorf("accepted invalid categories: %+v", invalid)
+		}
+	}
+}
+
 func TestTaskTurns(t *testing.T) {
 	for api, raw := range map[string]string{
 		ChatAPI:      `{"messages":[{"role":"system","content":"hidden"},{"role":"user","content":"context<userRequest>check</userRequest>"},{"role":"assistant","content":"working"},{"role":"tool","content":[{"type":"text","text":"result"},{"type":"image_url","image_url":{"url":"hidden"}}]}]}`,

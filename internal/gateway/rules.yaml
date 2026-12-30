@@ -42,6 +42,8 @@ rules:
         max_response_bytes: 65536
         watch_npu: true
         npu_retries: 2
+  category: []
+  route: []
   specialty:
     - when: text matches `(?i)\b(debug(ging)?|diagnos(e|is)|root cause|deadlocks?|race conditions?|regressions?|crash(es|ing)?|failing tests?|stack traces?)\b`
       then: debugging

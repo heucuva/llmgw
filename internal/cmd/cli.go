@@ -80,7 +80,7 @@ func (application *app) cli() *cobra.Command {
 	cmd.Flags().String("api-key-file", "", "Read the listener token from a private text file instead of prompting")
 	cmd.Flags().Bool("passphrase", false, "Prompt for the vault passphrase when hosting a gateway")
 	cmd.Flags().BoolVar(&responses, "responses", false, "use the stateless Responses API instead of Chat Completions")
-	cmd.Flags().BoolVar(&showRoute, "show-route", false, "print classification, pool and selected worker to stderr")
+	cmd.Flags().BoolVar(&showRoute, "show-route", false, "print classification, category, pool and selected worker to stderr")
 	return cmd
 }
 
@@ -417,8 +417,17 @@ func (chat *conversation) ask(ctx context.Context, prompt string) error {
 	}
 
 	if chat.showRoute {
-		route := cleanText(response.Header.Get(gateway.WorkloadHeader))
-		if pool := cleanText(response.Header.Get(gateway.PoolHeader)); pool != "" && pool != route {
+		workload := cleanText(response.Header.Get(gateway.WorkloadHeader))
+		route := workload
+		if category := cleanText(response.Header.Get(gateway.CategoryHeader)); category != "" {
+			if workflow := cleanText(response.Header.Get(gateway.WorkflowHeader)); workflow != "" {
+				category += ", " + workflow
+			}
+
+			route += " (" + category + ")"
+		}
+
+		if pool := cleanText(response.Header.Get(gateway.PoolHeader)); pool != "" && pool != workload {
 			route += " -> " + pool
 		}
 

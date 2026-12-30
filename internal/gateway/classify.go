@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	sampleSeparator  = "\n...\n"
-	labelPlaceholder = "{labels}"
+	sampleSeparator     = "\n...\n"
+	labelPlaceholder    = "{labels}"
+	categoryPlaceholder = "{categories}"
 )
 
 var (
@@ -40,6 +41,8 @@ type ClassificationPolicy struct {
 	ToolPlaceholder  string             `json:"tool_placeholder,omitempty"`
 	Prompt           string             `json:"prompt,omitempty"`
 	Labels           map[Workload]Label `json:"labels,omitempty"`
+	CategoryPrompt   string             `json:"category_prompt,omitempty"`
+	Categories       map[string]Label   `json:"categories,omitempty"`
 	RetryPool        string             `json:"retry_pool,omitempty"`
 }
 
@@ -48,6 +51,7 @@ func explicitClassification() ClassificationPolicy {
 		MediaPlaceholder: defaultMediaPlaceholder,
 		ToolPlaceholder:  defaultToolPlaceholder,
 		Prompt:           defaultClassifierPrompt,
+		CategoryPrompt:   defaultCategoryPrompt,
 		RetryPool:        string(Standard),
 		Labels:           maps.Clone(defaultMessages.Classification.Labels),
 	}
@@ -68,15 +72,21 @@ func (policy ClassificationPolicy) withDefaults() ClassificationPolicy {
 
 	policy.MediaPlaceholder = cmp.Or(policy.MediaPlaceholder, defaultMediaPlaceholder)
 	policy.ToolPlaceholder = cmp.Or(policy.ToolPlaceholder, defaultToolPlaceholder)
+	policy.CategoryPrompt = cmp.Or(policy.CategoryPrompt, defaultCategoryPrompt)
 	return policy
 }
 
-type decisionRules struct {
+type decisionPrompt struct {
 	decisionSchema
+	messages []map[string]string
+}
+
+type decisionRules struct {
+	decisionPrompt
 	mediaPlaceholder string
 	toolPlaceholder  string
 	labels           []Workload
-	messages         []map[string]string
+	category         *decisionPrompt
 }
 
 var routeName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
@@ -139,11 +149,13 @@ func (policy ClassificationPolicy) rules() (decisionRules, error) {
 	}
 
 	rules := decisionRules{
-		decisionSchema:   decisionFormat("classification", "workload", labels),
+		decisionPrompt: decisionPrompt{
+			decisionSchema: decisionFormat("classification", "workload", labels),
+			messages:       []map[string]string{{"role": "system", "content": prompt}},
+		},
 		mediaPlaceholder: policy.MediaPlaceholder,
 		toolPlaceholder:  policy.ToolPlaceholder,
 		labels:           labels,
-		messages:         []map[string]string{{"role": "system", "content": prompt}},
 	}
 	used := make(map[Workload]int)
 	for _, example := range defaultExamples {
@@ -153,9 +165,9 @@ func (policy ClassificationPolicy) rules() (decisionRules, error) {
 		}
 
 		if label.Examples == nil && policy.Prompt == "" {
-			rules.addExample(example.Task, example.Work)
+			rules.addExample(example.Task, string(example.Work))
 		} else if index := used[example.Work]; useDescriptions && index < len(label.Examples) {
-			rules.addExample(label.Examples[index], example.Work)
+			rules.addExample(label.Examples[index], string(example.Work))
 			used[example.Work]++
 		}
 	}
@@ -167,8 +179,65 @@ func (policy ClassificationPolicy) rules() (decisionRules, error) {
 			}
 
 			if index >= used[name] {
-				rules.addExample(example, name)
+				rules.addExample(example, string(name))
 			}
+		}
+	}
+
+	category, err := policy.categoryRules()
+	if err != nil {
+		return decisionRules{}, err
+	}
+
+	rules.category = category
+	return rules, nil
+}
+
+func (policy ClassificationPolicy) categoryRules() (*decisionPrompt, error) {
+	if policy.CategoryPrompt != "" && strings.TrimSpace(policy.CategoryPrompt) == "" {
+		return nil, errors.New("classification.category_prompt must not be blank")
+	}
+
+	if len(policy.Categories) == 0 {
+		return nil, nil
+	}
+
+	var names, descriptions []string
+	for _, name := range slices.Sorted(maps.Keys(policy.Categories)) {
+		label := policy.Categories[name]
+		if !routeName.MatchString(name) {
+			return nil, fmt.Errorf("invalid classification category %q", name)
+		}
+
+		if label.Disabled {
+			continue
+		}
+
+		description := strings.TrimSpace(label.Description)
+		if description == "" && strings.Contains(policy.CategoryPrompt, categoryPlaceholder) {
+			return nil, fmt.Errorf("category %q requires a description or custom prompt", name)
+		}
+
+		names = append(names, name)
+		descriptions = append(descriptions, name+": "+strings.TrimSuffix(description, ".")+".")
+	}
+
+	if len(names) == 0 {
+		return nil, errors.New("classification.categories requires at least one enabled category")
+	}
+
+	prompt := strings.ReplaceAll(policy.CategoryPrompt, categoryPlaceholder, strings.Join(descriptions, " "))
+	rules := &decisionPrompt{
+		decisionSchema: decisionFormat("category", "category", names),
+		messages:       []map[string]string{{"role": "system", "content": prompt}},
+	}
+	for _, name := range names {
+		for _, example := range policy.Categories[name].Examples {
+			if strings.TrimSpace(example) == "" {
+				return nil, fmt.Errorf("empty example for category %q", name)
+			}
+
+			rules.addExample(example, name)
 		}
 	}
 
@@ -188,14 +257,14 @@ func (err classifierError) Error() string {
 
 var defaultRules, _ = (ClassificationPolicy{}).rules()
 
-func (rules *decisionRules) addExample(task string, work Workload) {
-	label, _ := json.Marshal(map[string]Workload{"workload": work})
+func (rules *decisionPrompt) addExample(task, name string) {
+	label, _ := json.Marshal(map[string]string{rules.field: name})
 	rules.messages = append(rules.messages,
 		map[string]string{"role": "user", "content": task},
 		map[string]string{"role": "assistant", "content": string(label)})
 }
 
-func (rules decisionRules) input(text string, limits ClassifierLimits) []map[string]string {
+func (rules decisionPrompt) input(text string, limits ClassifierLimits) []map[string]string {
 	return append(slices.Clip(rules.messages), map[string]string{"role": "user", "content": limits.sample(text)})
 }
 
@@ -222,6 +291,39 @@ func (workers *pool) classify(ctx context.Context, worker Endpoint, input classi
 	}
 
 	return result.Workload, nil
+}
+
+func (workers *pool) taskRoute(ctx context.Context, classifier Endpoint, mode string, facts categoryFacts, activity *requestLog) (string, RoutePreference, error) {
+	limits, err := workers.policy.classify.Decide(classifierFacts{facts.requestFacts, classifier.Name, mode, "category"})
+	if err != nil {
+		return "", RoutePreference{}, classifierError("category limit rule failed")
+	}
+
+	facts.Text = limits.sample(facts.Text)
+	category, err := workers.policy.category.Decide(facts)
+	if err != nil {
+		return "", RoutePreference{}, classifierError("category override rule failed")
+	}
+
+	if rules := workers.rules.category; category == "" && rules != nil {
+		var result struct{ Category string }
+		if err := classifier.classifierResult(ctx, rules.input(facts.Text, limits), rules.decisionSchema, &result, limits, workers.stats, activity); err != nil {
+			return "", RoutePreference{}, err
+		}
+
+		if !slices.Contains(rules.choices, result.Category) {
+			return "", RoutePreference{}, classifierError("classifier returned an unknown category")
+		}
+
+		category = result.Category
+	}
+
+	route, err := workers.policy.route.Decide(routeFacts{facts, category})
+	if err != nil {
+		return "", RoutePreference{}, classifierError("task routing rule failed")
+	}
+
+	return category, route, nil
 }
 
 func decisionFormat[Name ~string](name, field string, labels []Name) decisionSchema {

@@ -388,6 +388,8 @@ planner:
 
 For example, set `standard: parallel` for independent investigations. Custom
 classification labels are supported; unmapped custom labels run directly.
+For finer control, [task category rules](routing.md#task-categories) can
+override the workflow for a label and rank eligible workers by assignment.
 Forced or disabled tool choices, non-function tools, structured output, multiple
 completions and ordinary tool continuations stay direct. Private handoffs and
 checkpoints resume the saved workflow. `parallel_tool_calls: false` prevents

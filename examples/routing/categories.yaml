@@ -1,0 +1,41 @@
+classification:
+  categories:
+    programming:
+      description: Implement, debug, test or review software
+      examples: ["Fix the parser and add a regression test."]
+    research:
+      description: Investigate sources, compare evidence or synthesize findings
+      examples: ["Compare the findings of these three reports."]
+    translation:
+      description: Translate or localize existing text
+      examples: ["Translate this announcement into Spanish."]
+    general:
+      description: Other or unclear tasks
+
+planner:
+  mode: adaptive
+  role_routes: {implementation: standard, testing: standard, review: complex}
+
+rules:
+  category:
+    - when: 'component && role in ["implementation", "testing"]'
+      then: programming
+    - when: '!component && text startsWith "[code]"'
+      then: programming
+    - when: '!component && text startsWith "[translate]"'
+      then: translation
+  route:
+    - when: 'component && role == "testing"'
+      then: {prefer: [local, local-large]}
+    - when: 'component && role == "review"'
+      then: {prefer: [local-large, local]}
+    - when: 'category == "programming" && !component && label == "complex"'
+      then: {workflow: review}
+    - when: 'category == "programming" && !component && label == "standard"'
+      then: {workflow: delegate}
+    - when: 'category == "programming"'
+      then: {prefer: [local-large, local]}
+    - when: 'category == "research" && !component && label == "standard"'
+      then: {workflow: parallel}
+    - when: 'category == "translation"'
+      then: {workflow: direct, prefer: [local, local-large]}

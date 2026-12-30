@@ -316,6 +316,7 @@ windows remain clock times. Only key lifetimes accept `forever`.
 | --- | --- |
 | Prefer local models before LAN or paid workers | Put each tier in a separate pool. Lower pool `priority` wins. |
 | Prefer a worker within a pool | `strategy: priority` (default). [Key affinity](routing.md#classifier-input) can take precedence over member priority. |
+| Rank workers by task category, difficulty or delegated role | [Task categories](routing.md#task-categories) and `rules.route` with `prefer`. |
 | Distribute fresh requests evenly | `strategy: round-robin` rotates through eligible members. |
 | Prefer lower observed latency | `strategy: fastest` learns separately in each ordinary pool. |
 | Limit simultaneous work | Set `capacity` on the registration, pool or member. |
@@ -329,7 +330,9 @@ windows remain clock times. Only key lifetimes accept `forever`.
 2. Matching ordinary pools are tried by ascending pool `priority` (default 0),
    then declaration order. The first pool with a compatible available member
    wins. The gateway does not replay an upstream failure in another pool.
-3. Within a pool, `strategy: priority` applies [key affinity](routing.md#classifier-input)
+3. Within an ordinary pool, try the matching `rules.route` preference list
+  first, skipping unavailable or incompatible members. Without a match,
+  `strategy: priority` applies [key affinity](routing.md#classifier-input)
     first, then lower member priorities, locality, lower shared utilization and
     rotation. `round-robin` and `fastest` take precedence over cached prefixes.
     API, vision, reasoning, schedules and available capacity are checked first.

@@ -10,6 +10,8 @@ import (
 var (
 	//go:embed prompts/classifier.md
 	classifierPromptDoc string
+	//go:embed prompts/category.md
+	categoryPromptDoc string
 	//go:embed prompts/planner.md
 	plannerPromptDoc string
 	//go:embed prompts/client.md
@@ -40,6 +42,7 @@ var (
 	messageDoc []byte
 
 	defaultClassifierPrompt      = promptReformat(classifierPromptDoc)
+	defaultCategoryPrompt        = promptReformat(categoryPromptDoc)
 	defaultPlannerPrompt         = promptReformat(plannerPromptDoc)
 	defaultClientPrompt          = promptReformat(clientPromptDoc)
 	defaultTaskPrompt            = promptReformat(taskPromptDoc)

@@ -235,7 +235,7 @@ func (application *app) setup() *cobra.Command {
 	flags.StringVar(&classifierURL, "classifier-url", "", "local OpenAI-compatible classifier base URL including /v1")
 	flags.StringVar(&classifierModel, "classifier-model", "", "classifier model name")
 	flags.StringVar(&workerModel, "worker-model", "", "model for the local endpoint")
-	flags.StringVar(&classification, "classification", "", "replace classifier prompt, labels and retry pool (JSON object)")
+	flags.StringVar(&classification, "classification", "", "replace classifier prompts, labels, categories and retry pool (JSON object)")
 	flags.StringVar(&modelTemplates, "model-templates", "", "replace named model templates (JSON object)")
 	flags.StringArrayVar(&models, "model", nil, "add or replace a named model without changing memberships (JSON, repeatable)")
 	flags.StringArrayVar(&pools, "pool", nil, "add or replace a pool and its members (JSON, repeatable)")

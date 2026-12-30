@@ -188,6 +188,10 @@ func (activity *requestLog) selected(api string, work Workload, worker Endpoint,
 		reason += " task_role=" + needs.role
 	}
 
+	if needs.category != "" {
+		reason += " category=" + needs.category
+	}
+
 	activity.printf("#%d route %s -> %q host=%q model=%q api=%s effort=%s vision=%t classifier=%q classify_input=%s classify=%s%s pool=%q",
 		activity.id,
 		work,
@@ -242,6 +246,10 @@ func (activity *requestLog) finish(ctx context.Context) {
 
 	if workflow := activity.Header().Get(WorkflowHeader); workflow != "" {
 		details += " workflow=" + workflow
+	}
+
+	if category := activity.Header().Get(CategoryHeader); category != "" {
+		details += " category=" + category
 	}
 
 	if activity.recovery != "" {

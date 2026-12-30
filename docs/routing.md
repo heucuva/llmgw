@@ -1,11 +1,12 @@
 # Request routing
 
-[Home](../README.md) | [Labels](#classification-labels) | [Rules](#routing-rules) | [Queues](#waiting-for-capacity) | [Classifier](#classifier-pool) | [Escalation](#exceptional-pool)
+[Home](../README.md) | [Labels](#classification-labels) | [Categories](#task-categories) | [Rules](#routing-rules) | [Queues](#waiting-for-capacity) | [Classifier](#classifier-pool) | [Escalation](#exceptional-pool)
 
 For a fresh direct request, llmgw makes three decisions:
 
 1. **Classify the work.** A local classifier reads a [text sample](#classifier-input)
-  and returns an enabled workload label. It cannot choose a provider.
+  and returns an enabled workload label. Optionally classify the [task category](#task-categories)
+  separately. Neither decision can name a provider.
 2. **Find a pool.** The gateway checks pools accepting that label in priority
   order. It filters out disabled, incompatible, off-schedule and cooling
   members before applying the [selection strategy](configuration.md#pools-and-overrides).
@@ -49,6 +50,74 @@ requests. No redirects are followed. Busy pools wait for capacity according
 to `rules.queue`; no matching worker returns 503. Upstream errors are not
 automatically retried on another provider.
 
+## Task categories
+
+Use workload for **how difficult** the task is and category for **what it is
+about**. For example, a programming question can run directly, a routine
+implementation can use `delegate`, and a complex redesign can use `review`.
+Categories do not replace the workload labels that authorize ordinary pools.
+
+The [example policy](../examples/routing/categories.yaml) is a fragment for a
+[keyed adaptive planner](planning.md#planner-pool), not a standalone profile.
+Merge its keys into the corresponding profile sections. Replace `local` and
+`local-large` with your model **registration names**, not upstream IDs. Put
+the alternatives in the same ordinary pool to rank them against each other.
+The order is your policy. [OpenRouter rankings](https://openrouter.ai/rankings)
+measure usage, not task quality. llmgw neither downloads rankings nor sends
+prompts to OpenRouter for classification.
+
+```yaml
+classification:
+  categories:
+    programming: {description: Write or debug software}
+    general: {description: Other tasks}
+rules:
+  category:
+    - when: 'text startsWith "[code]"'
+      then: programming
+  route:
+    - when: '!component && category == "programming" && label == "complex"'
+      then: {workflow: review}
+    - when: 'category == "programming"'
+      then: {prefer: [local-large, local]}
+```
+
+1. The usual workload decision runs first. For a new delegated task,
+   `planner.role_routes` can replace its label before these rules run.
+2. The first matching `rules.category` supplies a category without another
+   model call. Otherwise, configuring `classification.categories` adds a
+   separate decision on the same local classifier that returned the workload.
+   It uses the latest user task or component assignment, not a tool result.
+   Customize its limits with `rules.classify` and `pass == "category"`.
+   The normal NPU stream checks apply. An invalid or unlisted category fails
+   classification (HTTP 502); it never becomes a worker name.
+3. The first matching `rules.route` can supply `workflow`, `prefer`, or both.
+   Matching stops at that entry. With no match the existing workflow and
+   scheduling policies apply. Without categories, `category` is empty and
+   rules can still match the workload or role without an extra classifier call.
+4. A workflow override applies only to an eligible fresh request with an
+   adaptive planner. It cannot override direct-only requests or recursively
+   plan components. New components are classified independently. A resumed
+   plan retains its original category and workflow; pinned workers stay pinned.
+5. Within each matching ordinary pool, the first eligible available model in
+   `prefer` wins before affinity, member priority, round-robin or fastest.
+   If none qualify, the pool's normal strategy runs. A preference is **not an
+   allowlist**. Pool priority, remote permissions, API and capability checks,
+   schedules, cooldowns, capacity and token budgets still apply. Preferences
+   do not select the classifier, coordinator, compactor or exceptional worker.
+
+Category names use the same spelling rules as workload labels. Give each
+enabled category a `description` and optional `examples` (task strings).
+`disabled: true` removes a category from the schema. The optional
+`classification.category_prompt` replaces the embedded prompt; `{categories}`
+expands to the enabled names and descriptions in name order. With a fully
+custom prompt, specify the choices and the single `category` JSON field.
+Omit `categories` and `rules.category` to disable the additional decision.
+
+Use `cli --show-route` or inspect `X-LLMGW-Category` alongside
+`X-LLMGW-Workload` and `X-LLMGW-Workflow`. For example, the sample routes a
+standard research request to `parallel` and a translation to `direct`.
+
 ## Routing rules
 
 The top-level `rules` object uses one ordered decision table per stage. See
@@ -86,7 +155,9 @@ the requested `effort`. The stages have these additional inputs and actions:
 | Stage | Additional facts | `then` |
 |---|---|---|
 | `queue` | None | `max_waiters` (zero disables waiting), `timeout`, and optional `wait_inactive`, `initial_backoff`, `max_backoff` and `backoff_factor`. |
-| `classify` | `classifier` (registry name), `mode` (`history`, `delta`, `replay`), `pass` (`primary`, `retry`, `judge`) | `timeout`, `sample_runes`, `sample_separator`, `temperature`, `max_tokens`, `max_response_bytes`, optional `effort_order` for local retries, and optional `watch_npu` and `npu_retries` for managed classifiers. |
+| `classify` | `classifier` (registry name), `mode` (`history`, `delta`, `replay`), `pass` (`primary`, `retry`, `category`, `judge`) | `timeout`, `sample_runes`, `sample_separator`, `temperature`, `max_tokens`, `max_response_bytes`, optional `effort_order` for local retries, and optional `watch_npu` and `npu_retries` for managed classifiers. |
+| `category` | Effective workload `label`, sampled user `text`, `tools` (tools or functions offered), `component` (delegated task), `role` (empty if unnamed) | An enabled category. A final unconditional override makes category selection rules-only. |
+| `route` | Same as `category`, plus `category` | `workflow` (`direct`, `delegate`, `parallel`, `review`) and/or `prefer` (ordered ordinary model registrations). |
 | `specialty` | Routing facts below | A specialty name. Under `specialization`, prefer exceptional members listing that name. |
 | `escalation` | Routing facts below | `{promote: reason}` or `{skip: true}`. Optional `deduplicate_by: answer` identifies repeats by the prior answer instead of the task. An optional `judge` requires a second local decision. |
 | `promoted_label` | Routing facts below | An enabled classification to report after successful promotion. No match keeps the original classification. |

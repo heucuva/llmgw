@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -42,7 +43,7 @@ var internalTools = []planTool{
 	}},
 }
 
-func (policy planningPolicy) workflow(work Workload, task taskInput, body map[string]json.RawMessage) string {
+func (policy planningPolicy) workflow(work Workload, task taskInput, body map[string]json.RawMessage, preferred string) string {
 	if len(task.turns) == 0 || task.turns[len(task.turns)-1].role != "user" ||
 		body["n"] != nil && string(body["n"]) != "1" {
 		return directFlow
@@ -83,11 +84,7 @@ func (policy planningPolicy) workflow(work Workload, task taskInput, body map[st
 		}
 	}
 
-	if flow := policy.Workflows[work]; flow != "" {
-		return flow
-	}
-
-	return directFlow
+	return cmp.Or(preferred, policy.Workflows[work], directFlow)
 }
 
 func planningRequest(api string, body map[string]json.RawMessage) bool {
@@ -167,6 +164,7 @@ func (gateway *router) startPlan(api string, body map[string]json.RawMessage, ow
 		return &planState{
 			API:        api,
 			Work:       control.work,
+			Category:   control.category,
 			Workflow:   control.workflow,
 			Messages:   turns,
 			Tools:      tools,
@@ -374,6 +372,10 @@ func (gateway *router) plan(ctx context.Context, api string, body map[string]jso
 
 	if plan.Workflow != "" {
 		activity.Header().Set(WorkflowHeader, plan.Workflow)
+		if plan.Category != "" {
+			activity.Header().Set(CategoryHeader, plan.Category)
+		}
+
 		if plan.Work != "" {
 			activity.Header().Set(WorkloadHeader, string(plan.Work))
 		}

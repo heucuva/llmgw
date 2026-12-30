@@ -464,6 +464,14 @@ func TestChat(t *testing.T) {
 					t.Errorf("history: %v", messages)
 				}
 
+				out.Header().Set(gateway.WorkloadHeader, "standard")
+				out.Header().Set(gateway.PoolHeader, "standard")
+				out.Header().Set(gateway.EndpointHeader, "local")
+				if len(messages) > 1 {
+					out.Header().Set(gateway.CategoryHeader, "programming")
+					out.Header().Set(gateway.WorkflowHeader, "direct")
+				}
+
 				if api == gateway.ChatAPI {
 					fmt.Fprint(out, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n")
 				} else {
@@ -471,8 +479,8 @@ func TestChat(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			var out strings.Builder
-			chat := conversation{baseURL: server.URL, client: chatClient, api: api, out: &out}
+			var out, status strings.Builder
+			chat := conversation{baseURL: server.URL, client: chatClient, api: api, out: &out, status: &status, showRoute: true}
 			root := newRoot()
 			root.SetContext(t.Context())
 			for _, prompt := range []string{"first", "second"} {
@@ -483,6 +491,10 @@ func TestChat(t *testing.T) {
 
 			if out.String() != "hello\nhello\n" {
 				t.Errorf("output: %q", out.String())
+			}
+
+			if status.String() != "assistant [standard -> local]\nassistant [standard (programming, direct) -> local]\n" {
+				t.Errorf("route: %q", status.String())
 			}
 		})
 	}

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -165,8 +166,77 @@ func TestRoutingRules(t *testing.T) {
 	}
 }
 
+func TestCategoryRoutePolicy(t *testing.T) {
+	data, err := os.ReadFile("../../examples/routing/categories.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	settings, err := codec.YAMLToJSON(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	config := DefaultConfig()
+	testVault(t, &config)
+	large := *config.Model(DefaultName)
+	large.Name = "local-large"
+	config.Models = append(config.Models, large)
+	for _, name := range []string{"standard", "complex"} {
+		group := config.Pool(name)
+		group.Members = append(group.Members, Member{Model: large.Name})
+	}
+
+	config.Pools = append(config.Pools, PoolConfig{Name: plannerPool, Members: []Member{{Model: large.Name}}})
+	if err := codec.Decode(settings, &config); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, extension := range []string{".yaml", ".json"} {
+		config.ExplicitDefaults = extension == ".json"
+		path := filepath.Join(t.TempDir(), "routes"+extension)
+		if err := config.Save(path); err != nil {
+			t.Fatal(err)
+		}
+
+		loaded, err := Load(path)
+		if err != nil || !reflect.DeepEqual(loaded.Classification.Categories, config.Classification.Categories) ||
+			!reflect.DeepEqual(loaded.Rules.Route, config.Rules.Route) || !reflect.DeepEqual(loaded.Rules.Category, config.Rules.Category) {
+			t.Fatal("lost category routing settings", extension, err)
+		}
+
+		if config.ExplicitDefaults && loaded.Classification.CategoryPrompt != defaultCategoryPrompt {
+			t.Fatal("missing explicit category prompt")
+		}
+
+		engine := newPool(loaded).policy
+		facts := categoryFacts{Label: string(Complex), Text: "[code] split this"}
+		category, err := engine.category.Decide(facts)
+		if err != nil || category != "programming" {
+			t.Fatal("missing category override", err)
+		}
+
+		route, err := engine.route.Decide(routeFacts{facts, category})
+		if err != nil || route.Workflow != reviewFlow {
+			t.Fatal("missing workflow override", err)
+		}
+
+		facts.Component, facts.Role, facts.API = true, "testing", ResponsesAPI
+		route, err = engine.route.Decide(routeFacts{facts, category})
+		if err != nil || !reflect.DeepEqual(route.Prefer, []string{DefaultName, large.Name}) {
+			t.Fatal("missing component preference", err)
+		}
+	}
+}
+
 func TestInvalidRules(t *testing.T) {
 	for name, raw := range map[string]string{
+		"unknown category": `{"category":[{"then":"missing"}]}`,
+		"bad workflow":     `{"route":[{"then":{"workflow":"missing"}}]}`,
+		"empty preference": `{"route":[{"then":{}}]}`,
+		"missing worker":   `{"route":[{"then":{"prefer":["missing"]}}]}`,
+		"classifier":       `{"route":[{"then":{"prefer":["classifier"]}}]}`,
+		"duplicate worker": `{"route":[{"then":{"prefer":["local","local"]}}]}`,
 		"wrong fact":       `{"escalation":[{"when":"unknown == 3","then":{"promote":"retry"}}]}`,
 		"wrong type":       `{"specialty":[{"when":"runes + 1","then":"review"}]}`,
 		"bad pattern":      `{"specialty":[{"when":"text matches \"[\"","then":"review"}]}`,

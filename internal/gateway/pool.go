@@ -110,6 +110,8 @@ type contextRetry struct {
 type requirements struct {
 	direct        bool
 	role          string
+	category      string
+	route         *RoutePreference
 	identity      string
 	match         historyKey
 	contextRetry  *contextRetry
@@ -328,6 +330,7 @@ func (cached prefill) compare(other prefill, needs requirements) int {
 type workerGroup struct {
 	PoolConfig
 	slots    []slot
+	byName   map[string]int
 	disabled []Member
 	waiters  []chan struct{}
 	next     int
@@ -436,6 +439,13 @@ func newPool(config Config) *pool {
 			}
 
 		default:
+			if policy.route.Enabled() {
+				group.byName = make(map[string]int, len(group.slots))
+				for index := range group.slots {
+					group.byName[group.slots[index].worker.Name] = index
+				}
+			}
+
 			workers.ordinary = append(workers.ordinary, group)
 			if definition.Name == config.Classification.RetryPool {
 				workers.retry = group
@@ -948,8 +958,23 @@ func (group *workerGroup) selectWorker(api string, needs requirements, now time.
 	firstHealthy := -1
 	result := ErrUnsupported
 	affinity := needs.identity != "" && !needs.retry && group.Name != exceptionalPool && group.Name != classifierPool
-	for offset := range len(group.slots) {
-		index := (group.next + offset) % len(group.slots)
+	var preferred []string
+	if needs.route != nil && group.byName != nil && !needs.retry && !needs.compacting {
+		preferred = needs.route.Prefer
+	}
+
+	for offset := range len(preferred) + len(group.slots) {
+		var index int
+		if offset < len(preferred) {
+			var found bool
+			index, found = group.byName[preferred[offset]]
+			if !found {
+				continue
+			}
+		} else {
+			index = (group.next + offset - len(preferred)) % len(group.slots)
+		}
+
 		entry := &group.slots[index]
 		candidate := entry.worker
 		if needs.contextRetry != nil && needs.contextRetry.rejected[candidate.Name] {
@@ -983,7 +1008,7 @@ func (group *workerGroup) selectWorker(api string, needs requirements, now time.
 			continue
 		}
 
-		if group.Strategy == roundRobinStrategy {
+		if offset < len(preferred) || group.Strategy == roundRobinStrategy {
 			return index, nil
 		}
 

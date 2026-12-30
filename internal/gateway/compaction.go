@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -312,9 +313,14 @@ func (policy CompactionPolicy) compact(messages []planTurn) ([]planTurn, int) {
 	return result, saved
 }
 
-func (plan *planState) compactRetry(policy CompactionPolicy, messages []planTurn, limit *completionLimitError, activity *requestLog) []planTurn {
+func (plan *planState) compactRetry(ctx context.Context, policy CompactionPolicy, messages []planTurn, limit *completionLimitError, activity *requestLog) []planTurn {
 	if plan.Compactions >= *policy.Retries {
 		return nil
+	}
+
+	if progress := taskProgress(ctx); progress != nil {
+		progress.report(progressStage{Stage: "compacting", Pool: limit.worker.Pool, Pass: plan.Compactions + 1})
+		defer progress.report(progressStage{Stage: "planning"})
 	}
 
 	short, saved := policy.compact(messages)

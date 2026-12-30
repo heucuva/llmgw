@@ -96,6 +96,7 @@ func (request *generationRequest) prepare(ctx context.Context, worker Endpoint, 
 
 func (gateway *router) preflight(ctx context.Context, selected *reservation, needs *requirements, body map[string]json.RawMessage, history *responseHistory, activity *requestLog) (generationRequest, int, error) {
 	for {
+		taskProgress(ctx).report(progressStage{Stage: "checking_input", Pool: selected.worker.Pool})
 		request := generationRequest{api: selected.facts.API, body: maps.Clone(body)}
 		if history == nil {
 			request.reads = gateway.readLoop.direct(request.api, request.body)
@@ -163,6 +164,7 @@ func (request *generationRequest) recount(ctx context.Context, worker Endpoint, 
 
 	recounts, previous := 0, 0
 	for pass := 1; pass <= policy.InputRecounts && ctx.Err() == nil; pass++ {
+		taskProgress(ctx).report(progressStage{Stage: "compacting", Pool: worker.Pool, Pass: pass})
 		if activity.logger != nil {
 			activity.printf("#%d context_compaction endpoint=%q pool=%q trigger=input state=compacting pass=%d/%d excerpt_runes=%d reason=%q",
 				activity.id,

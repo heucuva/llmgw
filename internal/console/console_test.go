@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -104,6 +105,8 @@ func TestConsole(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	generating := make(chan struct{}, 1)
+	resume := make(chan struct{})
 	model := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		if req.Header.Get("Authorization") != "" || req.Header.Get("X-LLMGW-Key") != "" {
 			t.Error("browser credentials reached a model")
@@ -112,6 +115,13 @@ func TestConsole(t *testing.T) {
 		if strings.HasPrefix(req.URL.Path, "/classifier/") {
 			io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
 			return
+		}
+
+		select {
+		case generating <- struct{}{}:
+			<-resume
+
+		case <-resume:
 		}
 
 		out.Header().Set("Content-Type", "text/event-stream")
@@ -156,6 +166,10 @@ func TestConsole(t *testing.T) {
 	request("GET", "/api/cache/missing", "", key, nil, 404)
 	request("GET", "/api/profile", "", key, map[string]string{"Origin": "https://example.org"}, 403)
 	status := request("GET", "/api/status", "", key, nil, 200).Body.String()
+	if !strings.Contains(status, `"progress":[]`) {
+		t.Fatal("expected an empty progress list on the idle console")
+	}
+
 	for _, field := range []string{"queue_full", "queue_timeout", "queue_disabled", "pool_inactive", "capacity_recoveries", "gateway_busy", "assignments", "continuations", "retries"} {
 		if !strings.Contains(status, `"`+field+`":0`) {
 			t.Errorf("missing console status metric %s", field)
@@ -180,8 +194,54 @@ func TestConsole(t *testing.T) {
 
 	const create = `{"action":"create","username":"test","name":"editor","duration":"1h"}`
 	token := request("POST", "/api/keys", create, key, nil, 200).Body.String()
+	request("GET", "/api/status", "", token, nil, 401)
 	request("GET", "/api/keys", "", token, nil, 401)
 	request("GET", "/api/cache", "", token, nil, 401)
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	const input = `{"stream":true,"messages":[{"role":"user","content":"private prompt"}]}`
+	call := httptest.NewRequest(http.MethodPost, "/v1/"+gateway.ChatAPI, strings.NewReader(input))
+	call.Header.Set("Authorization", "Bearer "+token)
+	call.Header.Set(gateway.ProgressIDHeader, "39ae4d27-3430-4cc3-9393-b57e1804f905")
+	done := make(chan int, 1)
+	go func() {
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, call)
+		done <- out.Code
+	}()
+	select {
+	case <-generating:
+	case code := <-done:
+		t.Fatalf("inference ended before the monitor check: HTTP %d", code)
+	}
+
+	live := request("GET", "/api/status", "", key, nil, 200).Body.Bytes()
+	var snapshot struct {
+		Progress []gateway.RequestProgress `json:"progress"`
+	}
+	if json.Unmarshal(live, &snapshot) != nil || len(snapshot.Progress) != 1 || snapshot.Progress[0].Stage != "generating" || snapshot.Progress[0].API != gateway.ChatAPI {
+		t.Fatal("missing active inference in the admin console")
+	}
+
+	for _, private := range []string{token, "private prompt", "client_id", "username", "editor"} {
+		if bytes.Contains(live, []byte(private)) {
+			t.Fatal("unexpected client data in admin status")
+		}
+	}
+
+	public := httptest.NewRequest(http.MethodGet, "/v1/status", nil)
+	public.Header.Set("Authorization", "Bearer "+token)
+	reply := httptest.NewRecorder()
+	handler.ServeHTTP(reply, public)
+	if reply.Code != http.StatusOK || strings.Contains(reply.Body.String(), `"progress"`) || strings.Contains(reply.Body.String(), snapshot.Progress[0].ID) {
+		t.Fatal("listener status must remain aggregate only")
+	}
+
+	release()
+	if code := <-done; code != http.StatusOK || !strings.Contains(request("GET", "/api/status", "", key, nil, 200).Body.String(), `"progress":[]`) {
+		t.Fatal("completed inference remained visible in admin status")
+	}
+
 	for _, action := range []Action{Start, Stop, Restart} {
 		path := "/api/" + string(action)
 		request("POST", path, "", "", nil, 401)

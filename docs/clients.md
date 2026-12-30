@@ -82,6 +82,7 @@ to chat in a browser.
 | `POST /v1/chat/completions` | Send `messages`. Set `stream: true` for server-sent events. |
 | `POST /v1/responses` | Send `input` with the full history. Streaming is supported. Do not send `previous_response_id` or `conversation`. |
 | `GET /v1/status` | Inspect [traffic and capacity](operations.md#watch-routing-and-performance) without running inference. |
+| `GET /v1/progress` | Poll or stream [active requests for this listener key](#agent-progress). Requires a keyed profile. |
 
 Try Chat Completions with the default keyless profile:
 
@@ -105,6 +106,59 @@ use the function-tool adapter instead.
 Inspect `X-LLMGW-Workload`, `X-LLMGW-Pool` and `X-LLMGW-Endpoint` for the route.
 Request bodies default to a 16 MiB limit (`runtime.request_bytes`). For a
 failed call, check the [error code](operations.md#troubleshooting) first.
+
+## Agent progress
+
+Use a separate `GET /v1/progress` connection with the **same listener key**
+as the inference POST. It covers streaming and non-streaming Chat Completions
+and Responses. It sends no model input, chat messages, reasoning, tool data or
+credentials. Other keys, even for the same username, cannot see these requests.
+Keyless listeners do not register this route.
+
+By default the response is a JSON array. For periodic updates, send
+`Accept: text/event-stream`. For example, with a listener key in the environment:
+
+```sh
+curl -N http://127.0.0.1:8080/v1/progress \
+  -H "Authorization: Bearer $LLMGW_API_KEY" \
+  -H 'Accept: text/event-stream'
+```
+
+Each `progress` event contains the **full current array**, immediately and
+then every `runtime.progress_interval` (default `5s`):
+
+```text
+event: progress
+data: [{"id":"6HTNZDYSJYR7TLUMBNQZL3HXHA","api":"responses","elapsed_ms":28100,"stage":"queued","pool":"planner","phase":"coordinator","round":2,"position":1,"queued_ms":25000,"reason":"cooldown","cooldown_ms":35000}]
+
+event: progress
+data: []
+```
+
+- Update one temporary indicator per `id`, not per array position. To match a
+  concurrent call before its first response byte, send a fresh UUID as
+  `X-LLMGW-Progress-ID` on the POST. It appears as `client_id` in progress only.
+  A malformed or repeated header on a keyed listener returns HTTP 400.
+- `stage` is `routing`, `queued`, `classifying`, `checking_input`, `compacting`,
+  `planning` or `generating`. `pass` identifies a compaction attempt. Planner
+  `phase` and `round` can accompany other stages. `workers` lists active
+  delegated tasks with their own stage and queue details.
+- For `queued`, `reason` is `capacity`, `schedule` or `cooldown`. `position`
+  is one-based at the last scheduler check. Compatible requests may pass
+  others. `queued_ms` measures this wait. `cooldown_ms`, when present, is
+  time until the earliest known allowance in the selected pool, not a start
+  time. Short stages may fall between snapshots.
+- Clear missing IDs on each update and clear the indicator when the POST
+  ends. Success, failure and cancellation all remove the entry; only the
+  inference response tells you the outcome. There is no progress history.
+- Subscriptions end at `runtime.request_timeout` or on disconnect. Reconnect
+  while needed. The gateway rechecks the credential before each subsequent
+  update and closes the feed if it is no longer valid.
+
+This is an llmgw API, not an OpenAI chat event. Clients must consume it to
+display progress. The stock VS Code Custom Endpoint does not do so automatically.
+To watch Copilot without changing its settings or retrieving its listener key,
+open [Live requests](operations.md#live-requests) in the admin console.
 
 ## VS Code and Copilot CLI
 

@@ -20,6 +20,7 @@ type Runtime struct {
 	ParameterBytes        units.ByteSize `json:"parameter_bytes,omitempty"`
 	IdentifierBytes       units.ByteSize `json:"identifier_bytes,omitempty"`
 	RequestTimeout        units.Duration `json:"request_timeout,omitempty"`
+	ProgressInterval      units.Duration `json:"progress_interval,omitempty"`
 	ReadTimeout           units.Duration `json:"read_timeout,omitempty"`
 	HeaderTimeout         units.Duration `json:"header_timeout,omitempty"`
 	IdleTimeout           units.Duration `json:"idle_timeout,omitempty"`
@@ -62,6 +63,7 @@ func (settings Runtime) WithDefaults() Runtime {
 		defaultHeaders             = units.Duration(5 * time.Second)
 		defaultIdle                = units.Duration(2 * time.Minute)
 		defaultProbe               = units.Duration(3 * time.Second)
+		defaultProgressInterval    = units.Duration(5 * time.Second)
 		defaultFastestSamples      = 8
 		defaultFastestRefresh      = units.Duration(5 * time.Minute)
 		defaultEstimateImageTokens = 4096
@@ -82,6 +84,7 @@ func (settings Runtime) WithDefaults() Runtime {
 	settings.ParameterBytes = cmp.Or(settings.ParameterBytes, defaultParameterBytes)
 	settings.IdentifierBytes = cmp.Or(settings.IdentifierBytes, defaultIdentifierBytes)
 	settings.RequestTimeout = cmp.Or(settings.RequestTimeout, units.Duration(RequestTimeout))
+	settings.ProgressInterval = cmp.Or(settings.ProgressInterval, defaultProgressInterval)
 	settings.ReadTimeout = cmp.Or(settings.ReadTimeout, units.Duration(time.Minute))
 	settings.HeaderTimeout = cmp.Or(settings.HeaderTimeout, defaultHeaders)
 	settings.IdleTimeout = cmp.Or(settings.IdleTimeout, defaultIdle)
@@ -147,6 +150,10 @@ func (settings Runtime) Validate() error {
 
 	if settings.ProfileInterval <= 0 {
 		return errors.New("runtime.profile_interval must be positive")
+	}
+
+	if settings.ProgressInterval < units.Duration(time.Second) {
+		return errors.New("runtime.progress_interval must be at least 1s")
 	}
 
 	if settings.EstimateImageTokens < 1 || *settings.EstimateMarginPercent < 0 || *settings.EstimateMarginPercent > 100 {

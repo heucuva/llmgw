@@ -377,6 +377,7 @@ func TestSaveYAML(t *testing.T) {
 		"# planner:",
 		"#   soft_rounds: 16",
 		"# runtime:",
+		"#   progress_interval: 5s",
 		"#   chat_reserve: 1024",
 		"#   status_minutes: 60",
 		"#   fastest_samples: 8",

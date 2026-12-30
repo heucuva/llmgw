@@ -62,7 +62,7 @@ func profileDiff(current, next Config) ProfileChange {
 
 		change.Fields = append(change.Fields, name)
 		switch name {
-		case "rules.queue", "runtime.profile_interval", "runtime.profile_indent", "runtime.help_width", "runtime.probe_timeout",
+		case "rules.queue", "runtime.profile_interval", "runtime.progress_interval", "runtime.profile_indent", "runtime.help_width", "runtime.probe_timeout",
 			"runtime.console_bytes", "runtime.console_key_bytes", "runtime.refresh_interval", "runtime.refresh_timeout", "runtime.scroll_margin":
 		case "listen", "api_keys", "admin", "runtime.header_bytes", "runtime.header_timeout", "runtime.read_timeout", "runtime.idle_timeout", "runtime.ollama_binary":
 			change.State = "restart"

@@ -197,8 +197,10 @@ file cache retain full results. Later turns use the full history again.
 When eligible planner slots are busy, each planner turn waits in a separate
 FIFO queue governed by `rules.queue` (default: eight waiters, 15 seconds).
 Releasing a shared slot in another pool also wakes the planner. Disconnects
-remove waiters. A full queue, timeout, or closed schedule or cooldown with no
-other eligible planner returns `gateway_busy` with `Retry-After: 1` by default.
+remove waiters. To wait through a cooldown or until a schedule opens, set
+[`wait_inactive: true`](routing.md#waiting-for-capacity) in the queue rule.
+Otherwise an inactive planner returns `gateway_busy` immediately. Full queues
+and expired waits also return `gateway_busy` with `Retry-After: 1` by default.
 `pool=planner` identifies a failed planner reservation. A resumed
 component can be waiting for its original worker even after its siblings ran.
 
@@ -336,6 +338,8 @@ Clients may ignore comments. Planned text and tool arguments remain buffered.
 After the first comment, HTTP 200 is committed: subsequent errors use stream
 error frames and `X-LLMGW-Endpoint` and `X-LLMGW-Resume` use HTTP trailers.
 Leave this off for clients that require status-based retries or regular headers.
+The separate [agent progress API](clients.md#agent-progress) works with this
+setting off and does not commit the inference response headers.
 
 ## Tool results after a restart
 

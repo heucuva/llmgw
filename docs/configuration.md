@@ -95,6 +95,7 @@ planner:
 | Runtime settings | Defaults and use |
 | --- | --- |
 | `request_timeout`, `probe_timeout`, `retry_after` | 15m inference and CLI deadline, 3s CLI probe/status deadline, 1s busy response hint (rounded up to HTTP seconds). Nested deadlines cannot extend their parent. |
+| `progress_interval` | `5s` between [agent progress](clients.md#agent-progress) events, minimum `1s`. Applies to new subscriptions. Each connection lasts at most `request_timeout`. |
 | `busy_status` | HTTP `503` for unavailable gateway capacity. Set to `429` only for clients that require it. |
 | `header_timeout`, `read_timeout`, `idle_timeout`, `header_bytes` | 5s, 1m, 2m, 1 MiB for local HTTP servers. |
 | `request_bytes`, `reply_bytes`, `event_bytes` | 16 MiB each for incoming inference, buffered planner/worker generations and CLI input events/status. |

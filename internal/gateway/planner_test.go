@@ -1075,7 +1075,7 @@ func TestContextCompaction(t *testing.T) {
 
 	policy.Retries = new(0)
 	plan := planState{}
-	if plan.compactRetry(policy, messages, nil, &requestLog{}) != nil || plan.Compactions != 0 {
+	if plan.compactRetry(t.Context(), policy, messages, nil, &requestLog{}) != nil || plan.Compactions != 0 {
 		t.Fatal("disabled compaction consumed a retry")
 	}
 

@@ -434,6 +434,7 @@ func (gateway *router) plan(ctx context.Context, api string, body map[string]jso
 	}
 
 	progress := func(stage string) error {
+		taskProgress(ctx).report(progressStage{Stage: "planning", Phase: stage, Round: activity.planRound})
 		if plan.Workflow == "" || !*policy.StreamProgress || string(body["stream"]) != "true" {
 			return nil
 		}
@@ -590,7 +591,7 @@ func (gateway *router) plannerTurn(ctx context.Context, plan *planState, needs r
 				continue
 			}
 
-			messages = plan.compactRetry(policy.Compaction, messages, limit, activity)
+			messages = plan.compactRetry(ctx, policy.Compaction, messages, limit, activity)
 			if messages == nil {
 				return planTurn{}, status, err
 			}

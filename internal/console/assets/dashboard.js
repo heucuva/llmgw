@@ -94,6 +94,43 @@ function poolLink(name) {
   return link;
 }
 
+function renderProgress(requests) {
+  byID('live-requests').hidden = !requests.length;
+  if (!requests.length) {
+    byID('progress-rows').replaceChildren();
+    return;
+  }
+
+  const elapsed = ms => ms < 60000 ? duration(ms) : `${Math.floor(ms / 60000)}m ${Math.floor(ms / 1000) % 60}s`;
+  const rows = [];
+  function addTask(label, task) {
+    const stage = node('span', task.stage.replaceAll('_', ' '));
+    stage.className = task.stage === 'queued' ? 'pill waiting' : 'pill';
+    const details = [];
+    if (task.round) details.push(`Round ${number(task.round)}`);
+    if (task.phase) details.push(task.phase);
+    if (task.pass) details.push(`Pass ${number(task.pass)}`);
+    if (task.stage === 'queued') {
+      details.push(`#${number(task.position)} in queue`, `Waiting ${elapsed(task.queued_ms || 0)}`);
+      if (task.reason === 'cooldown') details.push(task.cooldown_ms ? `Cooldown ${elapsed(task.cooldown_ms)}` : 'Cooldown');
+      if (task.reason === 'schedule') details.push('Outside schedule');
+      if (task.reason === 'capacity') details.push('At capacity');
+    }
+    rows.push([label, stage, task.pool ? poolLink(task.pool) : '', details.join(' / '),
+      task.elapsed_ms == null ? '' : elapsed(task.elapsed_ms)]);
+    for (const [index, worker] of (task.workers || []).entries()) addTask(node('small', `Worker ${index + 1}`), worker);
+  }
+  for (const request of requests.toSorted((left, right) => right.elapsed_ms - left.elapsed_ms || left.id.localeCompare(right.id))) {
+    const label = node('span', request.api === 'responses' ? 'Responses' : 'Chat');
+    const id = node('small', request.id.slice(0, 8));
+    id.className = 'mono';
+    id.title = request.id;
+    label.append(' ', id);
+    addTask(label, request);
+  }
+  table('progress-rows', rows);
+}
+
 function renderPoolSummary(pools) {
   const rows = [];
   for (const pool of pools) {
@@ -424,6 +461,7 @@ export function dashboard(status, page, controlling) {
     for (const key of ['completed', 'failed', 'canceled', 'active']) text(key, number(status[key]));
     text('queued', number(queued));
     text('slots', usedSlots({active: used, available}));
+    renderProgress(status.progress || []);
     text('latency', completed ? duration(status.mean_ms) : 'N/A');
     text('percentile', completed ? duration(status.p95_ms) : 'N/A');
     text('first', status.first_output_ms ? duration(status.first_output_ms) : 'N/A');

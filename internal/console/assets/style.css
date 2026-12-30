@@ -170,6 +170,13 @@ dialog .section-title { margin-top: 0 }
 .figures b { color: var(--ink); font-size: 18px; font-weight: 720 }
 .figures span:first-child b { font-size: 26px; font-weight: 790 }
 #requests, #success { color: var(--accent) }
+#live-requests .scroll { max-height: 40vh }
+#live-requests th { position: sticky; top: 0 }
+#live-requests :is(th, td):nth-child(4) { text-align: left; white-space: normal; min-width: 170px }
+#progress-rows td:first-child > small { padding-left: 18px }
+#progress-rows .pill { display: inline-block; font-weight: 720 }
+#progress-rows .pill::first-letter { text-transform: uppercase }
+#progress-rows .waiting { color: var(--ink); background: var(--warning-tint) }
 .metrics { gap: 14px; margin-top: 14px }
 .metrics a { border: 1px solid var(--rule); background: var(--surface); border-radius: 6px; padding: 13px 18px 8px }
 .metrics a:hover { border-color: var(--accent) }
@@ -351,6 +358,16 @@ article strong { display: block; margin-bottom: 6px; color: var(--accent); font-
   .graphs { gap: 20px }
 }
 @media(max-width: 740px) {
+  #live-requests table, #progress-rows { display: block }
+  #live-requests thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+  #progress-rows tr {
+    display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); align-items: center;
+    gap: 4px 8px; padding: 9px 12px; border-bottom: 1px solid var(--rule);
+  }
+  #live-requests #progress-rows td { min-width: 0; white-space: normal; overflow-wrap: anywhere; padding: 0; border: 0 }
+  #progress-rows td:nth-child(5) { grid-area: 1 / 2 }
+  #progress-rows td:nth-child(4) { grid-area: 3 / 1 / auto / -1; color: var(--muted) }
+  #progress-rows td:first-child > small { padding-left: 8px }
   .workflow-layout { grid-template-columns: minmax(0, 1fr); gap: 12px }
   #workflow-inspector { border: none; padding: 0 }
   #workflow-storage { margin-left: 0 }

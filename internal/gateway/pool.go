@@ -27,9 +27,16 @@ const (
 
 var (
 	ErrBusy        = errors.New("all eligible endpoints are temporarily unavailable")
-	errInactive    = errors.New("no matching endpoint is currently open for reservations")
 	ErrUnsupported = errors.New("no enabled endpoint supports the requested workload, API, vision and reasoning requirements")
 )
+
+type inactivePool struct {
+	cooldown time.Duration
+}
+
+func (inactivePool) Error() string {
+	return "no matching endpoint is currently open for reservations"
+}
 
 const (
 	capacityCode  = "gateway_busy"
@@ -472,9 +479,8 @@ func (workers *pool) resumeComponent(ctx context.Context, groupName, model strin
 
 		mode := reservationMode{pinned: true, retry: needs.planRetry}
 		return workers.waitForSlot(ctx, facts, mode, func(now time.Time) (*workerGroup, int, error) {
-			timer := entry.worker.modelCooldown
-			if !entry.schedule.Open(now) || timer.remaining(now) == 0 {
-				return group, -1, errInactive
+			if reason, closed := entry.inactive(now, entry.worker.modelCooldown); closed {
+				return group, -1, reason
 			}
 
 			if !entry.available(group) {
@@ -649,7 +655,8 @@ func (workers *pool) waitForSlot(ctx context.Context, facts requestFacts, mode r
 	var ready chan struct{}
 	var queued *workerGroup
 	var notified bool
-	var deadline time.Time
+	var started, deadline time.Time
+	progress := taskProgress(ctx)
 	delay := time.Duration(limits.InitialBackoff)
 	maximum := time.Duration(limits.MaxBackoff)
 	factor := time.Duration(limits.BackoffFactor)
@@ -660,16 +667,20 @@ func (workers *pool) waitForSlot(ctx context.Context, facts requestFacts, mode r
 
 		now := workers.now()
 		group, index, err := pick(now)
-		switch err {
-		case nil:
+		inactive, closed := err.(inactivePool)
+		switch {
+		case err == nil:
 			fifo := group == workers.classifiers || group == workers.planner
 			if mode.pinned || !fifo || len(group.waiters) == 0 || group.waiters[0] == ready {
 				return workers.reserve(group, index, now, mode)
 			}
-		case errInactive:
-			return Endpoint{}, nil, workers.stats.unavailable(group.Name, poolInactive, 0)
-		case ErrBusy:
-		default:
+
+		case closed:
+			if !limits.WaitInactive {
+				return Endpoint{}, nil, workers.stats.unavailable(group.Name, poolInactive, 0)
+			}
+
+		case err != ErrBusy:
 			return Endpoint{}, nil, err
 		}
 
@@ -687,7 +698,9 @@ func (workers *pool) waitForSlot(ctx context.Context, facts requestFacts, mode r
 			group.waiters = append(group.waiters, ready)
 			defer group.dequeue(ready)
 
-			deadline = time.Now().Add(time.Duration(limits.Timeout))
+			started = time.Now()
+			deadline = started.Add(time.Duration(limits.Timeout))
+			defer progress.report(progressStage{Stage: "routing"})
 		} else if notified && queued != workers.classifiers && queued != workers.planner {
 			queued.notify(slices.Index(queued.waiters, ready) + 1)
 		}
@@ -695,6 +708,20 @@ func (workers *pool) waitForSlot(ctx context.Context, facts requestFacts, mode r
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			return Endpoint{}, nil, workers.stats.unavailable(group.Name, queueTimeout, time.Duration(limits.Timeout))
+		}
+
+		if progress != nil {
+			stage := progressStage{Stage: "queued", Pool: queued.Name, Reason: "capacity", queuedAt: started}
+			stage.Position = slices.Index(queued.waiters, ready) + 1
+			if closed {
+				stage.Reason = "schedule"
+				if inactive.cooldown > 0 {
+					stage.Reason = "cooldown"
+					stage.cooldownUntil = time.Now().Add(inactive.cooldown)
+				}
+			}
+
+			progress.report(stage)
 		}
 
 		workers.mu.Unlock()
@@ -740,7 +767,7 @@ func (workers *pool) acquire(work Workload, api string, needs requirements) (End
 
 	now := workers.now()
 	group, best, err := workers.pick(work, api, needs, now)
-	if err == errInactive {
+	if _, closed := err.(inactivePool); closed {
 		return Endpoint{}, nil, ErrBusy
 	}
 
@@ -801,6 +828,18 @@ func (workers *pool) reserve(group *workerGroup, best int, now time.Time, mode r
 	return worker, release, nil
 }
 
+func (entry *slot) inactive(now time.Time, timer *cooldown) (inactivePool, bool) {
+	if !entry.schedule.Open(now) {
+		return inactivePool{}, true
+	}
+
+	if timer.remaining(now) == 0 {
+		return inactivePool{cooldown: timer.history[0].Add(timer.interval).Sub(now)}, true
+	}
+
+	return inactivePool{}, false
+}
+
 func (entry *slot) allowance(now time.Time) int {
 	if !entry.schedule.Open(now) {
 		return 0
@@ -848,9 +887,10 @@ func (group *workerGroup) selectWorker(api string, needs requirements, now time.
 			continue
 		}
 
-		if entry.allowance(now) == 0 {
-			if result == ErrUnsupported {
-				result = errInactive
+		if reason, closed := entry.inactive(now, entry.cooldown); closed {
+			prior, inactive := result.(inactivePool)
+			if result == ErrUnsupported || (inactive && reason.cooldown > 0 && (prior.cooldown == 0 || reason.cooldown < prior.cooldown)) {
+				result = reason
 			}
 
 			continue

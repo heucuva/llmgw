@@ -205,6 +205,7 @@ func (rules decisionRules) input(text string, limit int) []map[string]string {
 }
 
 func (workers *pool) classify(ctx context.Context, worker Endpoint, input classificationInput, facts requestFacts, activity *requestLog) (Workload, error) {
+	taskProgress(ctx).report(progressStage{Stage: "classifying", Pool: worker.Pool})
 	pass := "primary"
 	if !worker.IsClassifier() {
 		pass = "retry"

@@ -93,8 +93,13 @@ func TestPlannerQueue(t *testing.T) {
 
 			results <- err
 		}
-		go wait(t.Context())
+		var progress progressTask
+		go wait(context.WithValue(t.Context(), progressKey{}, &progress))
 		synctest.Wait()
+		if stage := progress.snapshot(); stage.Reason != "capacity" || stage.Position != 1 || stage.Pool != plannerPool {
+			t.Fatalf("busy planner progress: %+v", stage)
+		}
+
 		if len(results) != 0 {
 			t.Fatal("busy planner did not wait for shared capacity")
 		}
@@ -132,6 +137,117 @@ func TestPlannerQueue(t *testing.T) {
 		index := slices.IndexFunc(status.Pools, func(pool PoolStatus) bool { return pool.Name == plannerPool })
 		if index < 0 || status.Pools[index].Queued != 0 || status.Pools[index].QueueStats != want || status.QueueStats != want {
 			t.Fatalf("unexpected planner queue counts after releases, retries and cancellation: %+v", status.Pools)
+		}
+	})
+}
+
+func TestPlannerWaitInactive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const cooldown = 15 * time.Minute
+		config := DefaultConfig()
+		model := config.Model(DefaultName)
+		model.Cooldown, model.CooldownRequests = units.Duration(cooldown), new(1)
+		config.Pools = append(config.Pools, PoolConfig{Name: plannerPool, Members: []Member{{Model: DefaultName}}})
+		config.Rules.Queue = []decision.Rule[QueueLimits]{{Then: QueueLimits{
+			MaxWaiters: 1, Timeout: units.Duration(16 * time.Minute), WaitInactive: true,
+		}}}
+
+		workers := newPool(config)
+		_, release, err := workers.acquirePlanner(t.Context(), ResponsesAPI, requirements{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		release()
+		start := time.Now()
+		result := make(chan error, 1)
+		var progress progressTask
+		progress.report(progressStage{Stage: "planning", Phase: "coordinator", Round: 2})
+		watch := context.WithValue(t.Context(), progressKey{}, &progress)
+		go func() {
+			worker, done, err := workers.acquirePlanner(watch, ResponsesAPI, requirements{})
+			if err == nil {
+				err = worker.beginRequest()
+				done()
+			}
+
+			result <- err
+		}()
+		synctest.Wait()
+		handler := &Handler{router: &router{workers: workers}}
+		status := handler.Status()
+		index := slices.IndexFunc(status.Pools, func(pool PoolStatus) bool { return pool.Name == plannerPool })
+		if index < 0 || status.Pools[index].Queued != 1 || status.Pools[index].Active != 0 || status.PoolInactive != 0 {
+			t.Fatal("inactive planner must queue without occupying a slot")
+		}
+
+		const elapsed = 10 * time.Second
+		time.Sleep(elapsed)
+		if stage := progress.snapshot(); stage.Stage != "queued" || stage.Reason != "cooldown" || stage.Position != 1 || stage.Round != 2 || stage.Phase != "coordinator" || stage.QueuedMS != elapsed.Milliseconds() || stage.CooldownMS != (cooldown-elapsed).Milliseconds() {
+			t.Fatalf("incorrect cooldown progress: %+v", stage)
+		}
+
+		var busy *capacityError
+		if _, _, err := workers.acquirePlanner(t.Context(), ResponsesAPI, requirements{}); !errors.As(err, &busy) || busy.reason != queueFull {
+			t.Fatal("an inactive pool must still enforce its waiter limit")
+		}
+
+		if err := <-result; err != nil || time.Since(start) < cooldown || time.Since(start) >= 16*time.Minute {
+			t.Fatalf("planner resumed after %s: %v",
+				time.Since(start),
+				err)
+		}
+
+		if len(workers.planner.waiters) != 0 || workers.planner.active != 0 || progress.snapshot().Stage == "queued" {
+			t.Fatal("planner left a waiter or reservation after the cooldown")
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() {
+			_, _, err := workers.acquirePlanner(ctx, ResponsesAPI, requirements{})
+			result <- err
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) || len(workers.planner.waiters) != 0 {
+			t.Fatal("client cancellation did not remove an inactive planner waiter")
+		}
+	})
+}
+
+func TestQueueScheduleOpening(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := DefaultConfig()
+		config.Model(DefaultName).Schedule = testSchedule(t, `{"timezone":"UTC","hours":["08:00-18:00"]}`)
+		config.Rules.Queue = []decision.Rule[QueueLimits]{
+			{When: `api == "responses"`, Then: QueueLimits{MaxWaiters: 1, Timeout: units.Duration(time.Minute), WaitInactive: true}},
+			{Then: QueueLimits{MaxWaiters: 1, Timeout: units.Duration(time.Minute)}},
+		}
+
+		workers := newPool(config)
+		start := time.Now()
+		opening := time.Date(2026, time.December, 29, 8, 0, 0, 0, time.UTC)
+		workers.now = func() time.Time { return opening.Add(time.Since(start) - 90*time.Second) }
+		acquire := func(api string) error {
+			_, release, err := workers.acquireWorker(t.Context(), Standard, api, requestFacts{API: api}, requirements{})
+			if err == nil {
+				release()
+			}
+
+			return err
+		}
+
+		var busy *capacityError
+		if err := acquire(ChatAPI); !errors.As(err, &busy) || busy.reason != poolInactive || !time.Now().Equal(start) {
+			t.Fatal("a rule without wait_inactive must still reject a closed schedule immediately")
+		}
+
+		if err := acquire(ResponsesAPI); !errors.As(err, &busy) || busy.reason != queueTimeout || time.Since(start) != time.Minute {
+			t.Fatalf("closed schedule did not respect queue timeout: %v", err)
+		}
+
+		if err := acquire(ResponsesAPI); err != nil || workers.now().Before(opening) || workers.now().After(opening.Add(2*time.Second)) {
+			t.Fatalf("scheduled worker did not resume on reopening: %v", err)
 		}
 	})
 }

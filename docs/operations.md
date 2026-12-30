@@ -21,6 +21,11 @@ the same authentication as inference. All authorized callers see gateway-wide
 counts and registration and pool names, not prompts, users, keys or provider
 URLs. Polls and failed authentication attempts do not count as inference.
 
+For individual requests, [agent progress](clients.md#agent-progress) shows
+the calling key's live stages, queue positions and cooldowns. Reading it does
+not reserve a worker or count as inference. Administrators can
+[monitor all listener keys](#live-requests) without the clients' credentials.
+
 ### Read the counters
 
 Statistics stay in memory, reset on restart and also work with `--quiet`.
@@ -172,6 +177,33 @@ tabs for this console address. Select **System** to resume automatic changes.
 - **Chat** streams through the running gateway. Keyed listeners require a
   separate listener API key. The console key is not a chat credential. The
   conversation stays in the tab and prior messages accompany each new prompt.
+
+### Live requests
+
+Start the gateway with `serve --web` and the same profile your clients use.
+Open the printed console URL in a browser, including VS Code's integrated
+browser, sign in as an administrator and select **Home**. You do not need
+the listener key used by Copilot or any other client.
+
+On a keyed listener, **Live requests** appears below the activity counts
+while requests are in flight. It lists the oldest first. Each row shows a
+short request ID, API, stage, pool and elapsed time. Queued requests show
+position, wait time and the reason for waiting. A cooldown countdown is not
+a guaranteed start time. Planner phases, rounds, compaction passes and
+parallel workers appear when applicable. Select a pool to inspect capacity.
+
+Rows disappear on the first refresh after completion, failure or cancellation.
+Updates use `runtime.refresh_interval` (default `3s`); short stages can fall
+between refreshes. **Pause updates** freezes the display, not the requests.
+
+The authenticated console's `GET /api/status` includes these snapshots in
+`progress` (`[]` when idle or detached). They omit prompt and response text,
+tool data, usernames, key identities and caller-supplied `client_id` values.
+This does not change the listener's aggregate `GET /v1/status` or the
+per-key scope of `GET /v1/progress`. Keep admin credentials on the console
+port; never configure them as model credentials.
+
+### Console automation
 
 For automation, send an empty `POST /api/start`, `POST /api/restart` or
 `POST /api/stop` to the loopback **console** address, not the inference port.

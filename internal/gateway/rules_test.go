@@ -10,9 +10,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/heucuva/llmgw/internal/codec"
 	"github.com/heucuva/llmgw/internal/decision"
+	"github.com/heucuva/llmgw/internal/units"
 )
 
 func TestRoutingRules(t *testing.T) {
@@ -44,6 +46,9 @@ func TestRoutingRules(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	config.Rules.Queue = []decision.Rule[QueueLimits]{{Then: QueueLimits{
+		MaxWaiters: 8, Timeout: units.Duration(16 * time.Minute), WaitInactive: true,
+	}}}
 	config.Rules.Specialty = []decision.Rule[string]{{When: `first_word == "ship"`, Then: "release"}}
 	var judged atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
@@ -117,6 +122,13 @@ func TestRoutingRules(t *testing.T) {
 	}
 
 	workers := newPool(config)
+	limits, err := workers.policy.queue.Decide(requestFacts{API: ResponsesAPI})
+	if err != nil || !limits.WaitInactive || limits.MaxWaiters != 8 {
+		t.Fatalf("inactive queue policy did not round trip: %+v %v",
+			limits,
+			err)
+	}
+
 	_, release, err := workers.acquire(Standard, ChatAPI, requirements{})
 	if err != nil {
 		t.Fatal(err)

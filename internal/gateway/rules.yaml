@@ -3,6 +3,7 @@ rules:
     - then:
         max_waiters: 8
         timeout: 15s
+        wait_inactive: false
         initial_backoff: 100ms
         max_backoff: 2s
         backoff_factor: 2

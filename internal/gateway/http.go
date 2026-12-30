@@ -101,6 +101,7 @@ func authenticated(keys *apikey.Store, next http.Handler) http.Handler {
 		headers := req.Header.Values("Authorization")
 		req.Header.Del("Authorization")
 		var entry apikey.Entry
+		var recheck func() bool
 		if len(headers) == 1 {
 			scheme, token, ok := strings.Cut(headers[0], " ")
 			if ok && strings.EqualFold(scheme, "Bearer") {
@@ -109,6 +110,13 @@ func authenticated(keys *apikey.Store, next http.Handler) http.Handler {
 				if err != nil {
 					writeError(out, http.StatusServiceUnavailable, "API key vault unavailable")
 					return
+				}
+
+				if req.Method == http.MethodGet && req.URL.Path == progressPath && strings.EqualFold(req.Header.Get("Accept"), "text/event-stream") {
+					recheck = func() bool {
+						current, err := keys.Authenticate(token)
+						return err == nil && current.ID == entry.ID
+					}
 				}
 			}
 		}
@@ -120,6 +128,10 @@ func authenticated(keys *apikey.Store, next http.Handler) http.Handler {
 		}
 
 		ctx := context.WithValue(req.Context(), identityKey{}, entry)
+		if recheck != nil {
+			ctx = context.WithValue(ctx, progressCheckKey{}, recheck)
+		}
+
 		next.ServeHTTP(out, req.WithContext(ctx))
 	})
 }
@@ -131,6 +143,7 @@ type router struct {
 	readLoop    ReadLoopPolicy
 	documents   *documents.Cache
 	working     sync.Map
+	progress    sync.Map
 	history     classificationHistory
 	historyMu   sync.Mutex
 	historyTick uint64
@@ -231,6 +244,7 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 	api.workers.stats.start = time.Now()
 	mux.HandleFunc("GET /v1/status", handler.serveStatus)
 	if options.Keys != nil {
+		mux.HandleFunc("GET "+progressPath, handler.serveProgress)
 		mux.HandleFunc("GET /v1/keys", api.listKeys)
 		mux.HandleFunc("GET /v1/cache", handler.serveCache)
 		mux.HandleFunc("GET /v1/cache/{ref}", handler.serveCache)
@@ -315,6 +329,18 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 
 	ctx, cancel := context.WithTimeout(req.Context(), time.Duration(settings.RequestTimeout))
 	defer cancel()
+	if entry.ID != "" {
+		ids := req.Header.Values(ProgressIDHeader)
+		if len(ids) > 1 || (len(ids) == 1 && !progressID.MatchString(ids[0])) {
+			writeError(out, http.StatusBadRequest, ProgressIDHeader+" must be a single UUID")
+			return
+		}
+
+		progress := gateway.track(entry.ID, api, req.Header.Get(ProgressIDHeader), activity.start)
+		defer gateway.progress.Delete(progress.id)
+		ctx = context.WithValue(ctx, progressKey{}, &progress.main)
+	}
+
 	needs.identity = entry.ID
 	var control planControl
 	if gateway.workers.planner != nil {

@@ -32,6 +32,7 @@ type watchedReply struct {
 }
 
 func (gateway *router) postGeneration(ctx context.Context, selected reservation, api string, body map[string]json.RawMessage, budget int, activity *requestLog) (*http.Response, error) {
+	taskProgress(ctx).report(progressStage{Stage: "generating", Pool: selected.worker.Pool})
 	worker := selected.worker
 	watchLoop := api == ChatAPI && selected.limits.MinRepeats > 0
 	if !worker.watchReasoning && !watchLoop {

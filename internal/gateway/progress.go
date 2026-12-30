@@ -1,0 +1,192 @@
+package gateway
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"regexp"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/heucuva/llmgw/internal/apikey"
+)
+
+const (
+	progressPath     = "/v1/progress"
+	ProgressIDHeader = "X-LLMGW-Progress-ID"
+)
+
+var progressID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+type progressKey struct{}
+type progressCheckKey struct{}
+
+type requestProgress struct {
+	id       string
+	clientID string
+	owner    string
+	api      string
+	start    time.Time
+	main     progressTask
+}
+
+type progressTask struct {
+	mu      sync.Mutex
+	current progressStage
+	workers []*progressTask
+}
+
+type progressStage struct {
+	Stage      string          `json:"stage"`
+	Pool       string          `json:"pool,omitempty"`
+	Pass       int             `json:"pass,omitempty"`
+	Phase      string          `json:"phase,omitempty"`
+	Round      int             `json:"round,omitempty"`
+	Workers    []progressStage `json:"workers,omitempty"`
+	Reason     string          `json:"reason,omitempty"`
+	Position   int             `json:"position,omitempty"`
+	QueuedMS   int64           `json:"queued_ms,omitempty"`
+	CooldownMS int64           `json:"cooldown_ms,omitempty"`
+
+	queuedAt      time.Time
+	cooldownUntil time.Time
+}
+
+type RequestProgress struct {
+	ID        string `json:"id"`
+	API       string `json:"api"`
+	ElapsedMS int64  `json:"elapsed_ms"`
+	progressStage
+}
+
+type progressItem struct {
+	RequestProgress
+	ClientID string `json:"client_id,omitempty"`
+}
+
+func (gateway *router) track(owner, api, clientID string, start time.Time) *requestProgress {
+	progress := &requestProgress{id: rand.Text(), owner: owner, api: api, clientID: clientID, start: start}
+	progress.main.current.Stage = "routing"
+	gateway.progress.Store(progress.id, progress)
+	return progress
+}
+
+func taskProgress(ctx context.Context) *progressTask {
+	task, _ := ctx.Value(progressKey{}).(*progressTask)
+	return task
+}
+
+func (task *progressTask) report(stage progressStage) {
+	if task == nil {
+		return
+	}
+
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if stage.Round == 0 {
+		stage.Round, stage.Phase = task.current.Round, task.current.Phase
+	}
+
+	task.current = stage
+}
+
+func (task *progressTask) worker(ctx context.Context) (context.Context, func()) {
+	worker := &progressTask{current: progressStage{Stage: "routing"}}
+	task.mu.Lock()
+	task.workers = append(task.workers, worker)
+	task.mu.Unlock()
+	return context.WithValue(ctx, progressKey{}, worker), func() {
+		task.mu.Lock()
+		defer task.mu.Unlock()
+		index := slices.Index(task.workers, worker)
+		task.workers = slices.Delete(task.workers, index, index+1)
+	}
+}
+
+func (task *progressTask) snapshot() progressStage {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	stage := task.current
+	if !stage.queuedAt.IsZero() {
+		stage.QueuedMS = time.Since(stage.queuedAt).Milliseconds()
+		stage.CooldownMS = max(0, time.Until(stage.cooldownUntil).Milliseconds())
+	}
+
+	for _, worker := range task.workers {
+		stage.Workers = append(stage.Workers, worker.snapshot())
+	}
+
+	return stage
+}
+
+func (progress *requestProgress) snapshot() RequestProgress {
+	return RequestProgress{
+		ID: progress.id, API: progress.api, ElapsedMS: time.Since(progress.start).Milliseconds(),
+		progressStage: progress.main.snapshot(),
+	}
+}
+
+func (handler *Handler) AdminProgress() []RequestProgress {
+	items := []RequestProgress{}
+	handler.router.progress.Range(func(_, value any) bool {
+		items = append(items, value.(*requestProgress).snapshot())
+		return true
+	})
+
+	return items
+}
+
+func (gateway *router) progressItems(owner string) []progressItem {
+	items := []progressItem{}
+	gateway.progress.Range(func(_, value any) bool {
+		progress := value.(*requestProgress)
+		if progress.owner == owner {
+			items = append(items, progressItem{RequestProgress: progress.snapshot(), ClientID: progress.clientID})
+		}
+
+		return true
+	})
+
+	return items
+}
+
+func (handler *Handler) serveProgress(out http.ResponseWriter, req *http.Request) {
+	entry := req.Context().Value(identityKey{}).(apikey.Entry)
+	out.Header().Set("Vary", "Accept")
+	recheck, stream := req.Context().Value(progressCheckKey{}).(func() bool)
+	if !stream {
+		out.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(out).Encode(handler.router.progressItems(entry.ID))
+		return
+	}
+
+	settings := handler.Runtime()
+	ctx, cancel := context.WithTimeout(req.Context(), time.Duration(settings.RequestTimeout))
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	controller := http.NewResponseController(out)
+	_ = controller.SetWriteDeadline(deadline)
+	defer controller.SetWriteDeadline(time.Time{})
+	out.Header().Set("Content-Type", "text/event-stream")
+	ticker := time.NewTicker(time.Duration(settings.ProgressInterval))
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		items := handler.router.progressItems(entry.ID)
+		if _, err := fmt.Fprintf(out, "event: progress\ndata: %s\n\n", planJSON(items)); err != nil || controller.Flush() != nil {
+			return
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+
+		case <-ticker.C:
+			if !recheck() {
+				return
+			}
+		}
+	}
+}

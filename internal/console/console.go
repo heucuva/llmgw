@@ -282,9 +282,11 @@ func (console *Console) cache(out http.ResponseWriter, req *http.Request) {
 func (console *Console) status(out http.ResponseWriter, req *http.Request) {
 	settings := console.runtime()
 	status := gateway.Status{History: []gateway.Minute{}, Models: []gateway.ModelStatus{}, Pools: []gateway.PoolStatus{}}
+	progress := []gateway.RequestProgress{}
 	var cache documents.Usage
 	if console.gateway != nil {
 		status = console.gateway.Status()
+		progress = console.gateway.AdminProgress()
 		cache = console.gateway.CacheUsage()
 	}
 
@@ -293,19 +295,20 @@ func (console *Console) status(out http.ResponseWriter, req *http.Request) {
 	console.controlMu.Unlock()
 	respond(out, struct {
 		gateway.Status
-		Cache        documents.Usage `json:"cache"`
-		State        string          `json:"server_state"`
-		Listen       string          `json:"listen"`
-		Revision     string          `json:"profile_revision,omitempty"`
-		Profile      string          `json:"profile"`
-		Keyed        bool            `json:"keyed"`
-		Workflows    bool            `json:"workflows"`
-		RefreshMS    int64           `json:"refresh_ms"`
-		TimeoutMS    int64           `json:"timeout_ms"`
-		ScrollMargin int             `json:"scroll_margin"`
+		Progress     []gateway.RequestProgress `json:"progress"`
+		Cache        documents.Usage           `json:"cache"`
+		State        string                    `json:"server_state"`
+		Listen       string                    `json:"listen"`
+		Revision     string                    `json:"profile_revision,omitempty"`
+		Profile      string                    `json:"profile"`
+		Keyed        bool                      `json:"keyed"`
+		Workflows    bool                      `json:"workflows"`
+		RefreshMS    int64                     `json:"refresh_ms"`
+		TimeoutMS    int64                     `json:"timeout_ms"`
+		ScrollMargin int                       `json:"scroll_margin"`
 	}{
 		Status: status, Revision: status.Change.Revision, Profile: filepath.Base(console.profile), Keyed: keyed,
-		State: state, Listen: listen, Cache: cache,
+		State: state, Listen: listen, Cache: cache, Progress: progress,
 		Workflows:    console.workflows != nil,
 		RefreshMS:    time.Duration(settings.RefreshInterval).Milliseconds(),
 		TimeoutMS:    time.Duration(settings.RefreshTimeout).Milliseconds(),

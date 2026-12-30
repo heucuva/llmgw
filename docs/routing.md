@@ -85,7 +85,7 @@ the requested `effort`. The stages have these additional inputs and actions:
 
 | Stage | Additional facts | `then` |
 |---|---|---|
-| `queue` | None | `max_waiters` (zero rejects when busy), `timeout`, and optional `initial_backoff`, `max_backoff` and `backoff_factor`. |
+| `queue` | None | `max_waiters` (zero disables waiting), `timeout`, and optional `wait_inactive`, `initial_backoff`, `max_backoff` and `backoff_factor`. |
 | `classify` | `classifier` (registry name), `mode` (`history`, `delta`, `replay`), `pass` (`primary`, `retry`, `judge`) | `timeout`, `sample_runes`, `max_tokens`, `max_response_bytes`, optional `effort_order` for local retries, and optional `watch_npu` and `npu_retries` for managed classifiers. |
 | `specialty` | Routing facts below | A specialty name. Under `specialization`, prefer exceptional members listing that name. |
 | `escalation` | Routing facts below | `{promote: reason}` or `{skip: true}`. Optional `deduplicate_by: answer` identifies repeats by the prior answer instead of the task. An optional `judge` requires a second local decision. |
@@ -106,6 +106,29 @@ The last wait is shortened to fit the original deadline (15 seconds by
 default). Set `backoff_factor: 1` for fixed intervals. The request deadline
 and client cancellation take precedence.
 
+By default, a pool with no matching worker open under its schedule or
+cooldown returns `pool_inactive` immediately. Set `wait_inactive: true` in
+the matching queue action to wait for a slot to reopen. For example, to
+allow one full 15-minute cooldown plus time for generation, merge these
+settings into the existing profile:
+
+```yaml
+runtime:
+  request_timeout: 30m
+rules:
+  queue:
+    - then:
+        max_waiters: 8
+        timeout: 16m
+        wait_inactive: true
+```
+
+This rule applies to all reservations, including the planner. A waiting
+request appears in `queued` and holds no worker slot. A schedule closure
+longer than the wait budget still times out. An unsupported request never
+enters the queue. The client must keep the connection open; the gateway
+does not run the request in the background after a disconnect.
+
 Only the reservation is retried while waiting. Waiting does not repeat
 classification, completed components, tool execution or a provider request.
 If capacity recovery is unavailable, the gateway returns `gateway_busy`
@@ -119,7 +142,8 @@ delay is a hint, not a reservation. Check the indicated pool in `status`:
   Increasing the timeout does not create more waiting positions.
 - `queue_disabled`: `max_waiters: 0` rejects busy requests immediately.
 - `pool_inactive`: matching workers are outside their schedules or cooling
-  down. A longer queue will not open them.
+  down and waiting is disabled for inactive pools. The schedule and cooldown
+  are also checked on model sends, even after a successful reservation.
 
 ### Promotion conditions
 

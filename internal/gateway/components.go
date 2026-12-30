@@ -237,6 +237,12 @@ func (gateway *router) complete(ctx context.Context, selected *reservation, body
 }
 
 func (gateway *router) runComponent(ctx context.Context, owner string, plan *planState, part *component, messages []planTurn, compacted bool, activity requestLog) (int, error) {
+	if parent := taskProgress(ctx); parent != nil {
+		var done func()
+		ctx, done = parent.worker(ctx)
+		defer done()
+	}
+
 	tools := plan.Tools
 	if plan.Workflow != "" {
 		tools = slices.DeleteFunc(slices.Clone(tools), func(tool planTool) bool {
@@ -410,7 +416,7 @@ func (gateway *router) runComponents(ctx context.Context, owner string, plan *pl
 					part.Messages = append(part.Messages, textTurn("assistant", string(report)))
 					result.err = nil
 				} else {
-					short := plan.compactRetry(gateway.planning.Compaction, requests[position], limit, &activity)
+					short := plan.compactRetry(ctx, gateway.planning.Compaction, requests[position], limit, &activity)
 					if short == nil {
 						return result.status, result.err
 					}

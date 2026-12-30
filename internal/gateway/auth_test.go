@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,12 +10,16 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/documents"
+	"github.com/heucuva/llmgw/internal/units"
 )
 
 func testVault(t *testing.T, config *Config) *apikey.Store {
@@ -97,6 +102,338 @@ func TestListenerAuth(t *testing.T) {
 	}
 
 	check("models", http.StatusServiceUnavailable, bearer)
+}
+
+func TestProgressScopes(t *testing.T) {
+	config := DefaultConfig()
+	keyless, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reply := httptest.NewRecorder()
+	keyless.ServeHTTP(reply, httptest.NewRequest(http.MethodGet, "/v1/progress", nil))
+	if reply.Code != http.StatusNotFound {
+		t.Fatalf("keyless progress returned HTTP %d", reply.Code)
+	}
+
+	store := testVault(t, &config)
+	handler, err := NewWithOptions(config, Options{Keys: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.Close()
+
+	issue := func(name string) string {
+		t.Helper()
+		token, err := store.IssueFor("alice", name, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return string(token)
+	}
+	first, second := issue("editor"), issue("shell")
+	owner, err := store.Authenticate(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	read := func(token string, want int) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/v1/progress", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		reply := httptest.NewRecorder()
+		handler.ServeHTTP(reply, req)
+		if reply.Code != want || reply.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("progress HTTP %d, want %d with no-store", reply.Code, want)
+		}
+
+		return strings.TrimSpace(reply.Body.String())
+	}
+	read("", http.StatusUnauthorized)
+	active := handler.router.track(owner.ID, ResponsesAPI, "", time.Now())
+	var items []progressItem
+	if json.Unmarshal([]byte(read(first, http.StatusOK)), &items) != nil || len(items) != 1 || items[0].ID != active.id || items[0].API != ResponsesAPI {
+		t.Fatal("missing active request")
+	}
+
+	if read(second, http.StatusOK) != "[]" {
+		t.Fatal("sibling key saw active request")
+	}
+
+	sibling, err := store.Authenticate(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	other := handler.router.track(sibling.ID, ChatAPI, "8accf7d0-03c2-4386-a3e7-2600762a4966", time.Now())
+	other.main.report(progressStage{Stage: "queued", Pool: plannerPool, Position: 2, Reason: "capacity"})
+	admin := handler.AdminProgress()
+	if len(admin) != 2 || !slices.ContainsFunc(admin, func(item RequestProgress) bool {
+		return item.ID == other.id && item.Stage == "queued" && item.Position == 2
+	}) || strings.Contains(read(first, http.StatusOK), other.id) || strings.Contains(read(second, http.StatusOK), active.id) {
+		t.Fatal("admin and listener progress scopes differ from expected")
+	}
+
+	encoded, err := json.Marshal(admin)
+	if err != nil || strings.Contains(string(encoded), other.clientID) || strings.Contains(string(encoded), owner.ID) || strings.Contains(string(encoded), sibling.ID) {
+		t.Fatal("admin progress exposed client or key identifiers")
+	}
+
+	handler.router.progress.Delete(other.id)
+	handler.router.progress.Delete(active.id)
+	if read(first, http.StatusOK) != "[]" || len(handler.AdminProgress()) != 0 {
+		t.Fatal("retained finished request")
+	}
+}
+
+func TestProgressStream(t *testing.T) {
+	const interval = 2 * time.Second
+	config := DefaultConfig()
+	config.Runtime.ProgressInterval = units.Duration(-interval)
+	if config.Validate() == nil {
+		t.Fatal("accepted a negative progress interval")
+	}
+
+	config.Runtime.ProgressInterval = units.Duration(interval)
+	store := testVault(t, &config)
+	handler, err := NewWithOptions(config, Options{Keys: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.Close()
+	token, err := store.IssueFor("alice", "agent", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entry, err := store.Authenticate(string(token))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/progress", nil)
+		req.Header.Set("Authorization", "Bearer "+string(token))
+		req.Header.Set("Accept", "text/event-stream")
+		reply := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handler.ServeHTTP(reply, req)
+		}()
+		synctest.Wait()
+		const idle = "event: progress\ndata: []\n\n"
+		if !reply.Flushed || reply.Header().Get("Content-Type") != "text/event-stream" || reply.Body.String() != idle {
+			t.Fatal("missing initial empty progress snapshot")
+		}
+
+		active := handler.router.track(entry.ID, ChatAPI, "", time.Now())
+		active.main.report(progressStage{Stage: "planning", Phase: "workers", Round: 1})
+		first, endFirst := active.main.worker(ctx)
+		second, endSecond := active.main.worker(ctx)
+		taskProgress(first).report(progressStage{Stage: "compacting", Pass: 2})
+		taskProgress(second).report(progressStage{Stage: "generating"})
+		time.Sleep(interval)
+		synctest.Wait()
+		body := reply.Body.String()
+		if strings.Count(body, "event: progress") != 2 || !strings.Contains(body, `"elapsed_ms":2000`) || !strings.Contains(body, `"workers":[{"stage":"compacting","pass":2},{"stage":"generating"}]`) {
+			t.Fatal("missing parallel worker progress at the requested interval")
+		}
+
+		endFirst()
+		endSecond()
+		handler.router.progress.Delete(active.id)
+		time.Sleep(interval)
+		synctest.Wait()
+		if reply.Body.String() != body+idle {
+			t.Fatal("completed requests must disappear from the next snapshot")
+		}
+
+		if _, err := store.IssueFor("alice", "agent", 0, true); err != nil {
+			t.Fatal(err)
+		}
+
+		time.Sleep(interval)
+		synctest.Wait()
+		select {
+		case <-done:
+			if reply.Body.String() != body+idle {
+				t.Fatal("rotated key received another frame")
+			}
+
+		default:
+			t.Fatal("stream continued after credential rotation")
+		}
+	})
+}
+
+func TestRequestProgress(t *testing.T) {
+	for _, api := range []string{ChatAPI, ResponsesAPI} {
+		t.Run(api, func(t *testing.T) {
+			ready := make(chan struct{})
+			classified := make(chan string, 1)
+			generated := make(chan string, 1)
+			var read func() []progressItem
+			handler, auth := adaptiveHandler(t, func(out http.ResponseWriter, req *http.Request) {
+				<-ready
+				items := read()
+				if len(items) != 1 || items[0].API != api || items[0].ID == "" {
+					t.Error("missing live request")
+					return
+				}
+
+				item := items[0]
+				if strings.HasPrefix(req.URL.Path, "/classify/") {
+					if item.Stage != "classifying" {
+						t.Errorf("classifier stage %q", item.Stage)
+					}
+
+					classified <- item.ID
+					io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
+					return
+				}
+
+				if item.Stage != "generating" || item.Pool != "simple" {
+					t.Errorf("unexpected generation progress: %+v", item)
+				}
+
+				generated <- item.ID
+				if api == ResponsesAPI {
+					out.Header().Set("Content-Type", "text/event-stream")
+					io.WriteString(out, "data: {\"type\":\"response.completed\"}\n\n")
+					return
+				}
+
+				io.WriteString(out, `{"choices":[{"message":{"content":"answer"}}]}`)
+			})
+			read = func() []progressItem {
+				req := httptest.NewRequest(http.MethodGet, "/v1/progress", nil)
+				req.Header.Set("Authorization", auth)
+				reply := httptest.NewRecorder()
+				handler.ServeHTTP(reply, req)
+				var items []progressItem
+				if json.Unmarshal(reply.Body.Bytes(), &items) != nil || strings.Contains(reply.Body.String(), "private") {
+					t.Error("invalid or sensitive progress")
+				}
+
+				return items
+			}
+			close(ready)
+			body := `{"messages":[{"role":"user","content":"private task"}]}`
+			if api == ResponsesAPI {
+				body = `{"input":"private task","stream":true}`
+			}
+			req := httptest.NewRequest(http.MethodPost, "/v1/"+api, strings.NewReader(body))
+			req.Header.Set("Authorization", auth)
+			reply := httptest.NewRecorder()
+			handler.ServeHTTP(reply, req)
+			if reply.Code != http.StatusOK || len(classified) != 1 || len(generated) != 1 || len(read()) != 0 {
+				t.Fatalf("unexpected inference or retained progress: HTTP %d", reply.Code)
+			}
+
+			if id := <-classified; id != <-generated || strings.Contains(reply.Body.String(), id) {
+				t.Fatal("request ID changed or appeared in the inference response")
+			}
+		})
+	}
+}
+
+func TestConcurrentProgress(t *testing.T) {
+	const first = "91fdf465-3577-4532-9c36-b586353556ae"
+	const second = "e2bf7c78-f369-4f48-83ce-a09242b80913"
+	started := make(chan struct{}, 1)
+	fail := make(chan struct{})
+	release := sync.OnceFunc(func() { close(fail) })
+	defer release()
+	handler, auth := adaptiveHandler(t, func(out http.ResponseWriter, req *http.Request) {
+		io.Copy(io.Discard, req.Body)
+		if req.Header.Get(ProgressIDHeader) != "" {
+			t.Error("forwarded progress identifier")
+		}
+
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+
+		select {
+		case <-req.Context().Done():
+		case <-fail:
+			http.Error(out, "unavailable", http.StatusBadRequest)
+		}
+	})
+	start := func(ctx context.Context, clientID string) <-chan int {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", strings.NewReader(`{"input":"private task"}`))
+		req.Header.Set("Authorization", auth)
+		req.Header.Set(ProgressIDHeader, clientID)
+		done := make(chan int, 1)
+		go func() {
+			reply := httptest.NewRecorder()
+			handler.ServeHTTP(reply, req)
+			done <- reply.Code
+		}()
+
+		return done
+	}
+	read := func() []progressItem {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/v1/progress", nil)
+		req.Header.Set("Authorization", auth)
+		reply := httptest.NewRecorder()
+		handler.ServeHTTP(reply, req)
+		var items []progressItem
+		if json.Unmarshal(reply.Body.Bytes(), &items) != nil || strings.Contains(reply.Body.String(), "private") {
+			t.Fatal("unexpected progress snapshot")
+		}
+
+		return items
+	}
+
+	if code := <-start(t.Context(), "private task"); code != http.StatusBadRequest {
+		t.Fatalf("invalid correlation ID returned HTTP %d", code)
+	}
+
+	const timeout = 5 * time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	active := start(ctx, first)
+	select {
+	case <-started:
+	case <-active:
+		t.Fatal("request ended before reaching the provider")
+	}
+
+	otherCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	other := start(otherCtx, second)
+	items := read()
+	for len(items) < 2 && ctx.Err() == nil {
+		items = read()
+	}
+
+	slices.SortFunc(items, func(left, right progressItem) int { return strings.Compare(left.ClientID, right.ClientID) })
+	if len(items) != 2 || items[0].ClientID != first || items[1].ClientID != second || items[0].ID == items[1].ID {
+		t.Fatal("missing or ambiguous concurrent request identifiers")
+	}
+
+	stop()
+	<-other
+	if items := read(); len(items) != 1 || items[0].ClientID != first {
+		t.Fatal("cancellation did not remove just the second request")
+	}
+
+	release()
+	if code := <-active; code == http.StatusOK || ctx.Err() != nil {
+		t.Fatal("failed provider request reported success")
+	}
+
+	if len(read()) != 0 {
+		t.Fatal("retained failed request")
+	}
 }
 
 func TestCacheScopes(t *testing.T) {

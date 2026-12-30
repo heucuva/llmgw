@@ -1,0 +1,207 @@
+package console
+
+import (
+	"bytes"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/heucuva/llmgw/internal/apikey"
+	"github.com/heucuva/llmgw/internal/gateway"
+)
+
+const testHost = "127.0.0.1:8081"
+
+func TestConsole(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test.yaml")
+	config := gateway.DefaultConfig()
+	config.APIKeys = &apikey.Config{Vault: filepath.Join(dir, "keys"), UnlockFile: filepath.Join(dir, "unlock")}
+	if err := config.APIKeys.Init(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := config.APIKeys.Open(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	model := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		if req.Header.Get("Authorization") != "" || req.Header.Get("X-LLMGW-Key") != "" {
+			t.Error("browser credentials reached a model")
+		}
+
+		if strings.HasPrefix(req.URL.Path, "/classifier/") {
+			io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
+			return
+		}
+
+		out.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(out, "data: {\"choices\":[{\"delta\":{\"content\":\"sample answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer model.Close()
+	config.Model("classifier").BaseURL = model.URL + "/classifier"
+	config.Model(gateway.DefaultName).BaseURL = model.URL + "/worker"
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	handler, err := gateway.NewWithOptions(config, gateway.Options{Keys: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.Close()
+	console, key := New(testHost, path, handler, store, config.APIKeys, time.ParseDuration)
+	console.Profiles = gateway.WatchProfile(handler, path, nil, nil)
+	_, anotherKey := New(testHost, path, handler, store, config.APIKeys, time.ParseDuration)
+	request := func(method, route, body, auth string, headers map[string]string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "http://"+testHost+route, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+auth)
+		for name, value := range headers {
+			req.Header.Set(name, value)
+		}
+
+		out := httptest.NewRecorder()
+		console.ServeHTTP(out, req)
+		if out.Code != want || out.Header().Get("Cache-Control") != "no-store" || strings.Contains(out.Body.String(), key) {
+			t.Fatalf("unexpected %s %s result: %d", method, route, out.Code)
+		}
+
+		return out
+	}
+	request("GET", "/api/status", "", "", nil, 401)
+	request("GET", "/api/status", "", anotherKey, nil, 401)
+	request("GET", "/api/cache", "", "", nil, 401)
+	request("GET", "/api/cache/missing", "", anotherKey, nil, 401)
+	request("GET", "/api/cache", "", key, nil, 200)
+	request("GET", "/api/cache/missing", "", key, nil, 404)
+	request("GET", "/api/profile", "", key, map[string]string{"Origin": "https://example.org"}, 403)
+	status := request("GET", "/api/status", "", key, nil, 200).Body.String()
+	for _, field := range []string{"queue_full", "queue_timeout", "queue_disabled", "pool_inactive", "capacity_recoveries", "gateway_busy", "assignments", "continuations", "retries"} {
+		if !strings.Contains(status, `"`+field+`":0`) {
+			t.Errorf("missing console status metric %s", field)
+		}
+	}
+
+	initial := request("GET", "/api/profile", "", key, nil, 200)
+	version := map[string]string{"If-Match": initial.Header().Get("ETag")}
+	request("PUT", "/api/profile", "listen: invalid", key, version, 422)
+	updated := initial.Body.String() + "\n# keep this comment\n"
+	request("PUT", "/api/profile", updated, key, version, 200)
+	request("PUT", "/api/profile", initial.Body.String(), key, version, 412)
+	backups, err := filepath.Glob(path + ".pre-web-*.bak")
+	if err != nil || len(backups) != 1 {
+		t.Fatal("expected a single backup")
+	}
+
+	before, err := os.ReadFile(backups[0])
+	if err != nil || !bytes.Equal(before, initial.Body.Bytes()) || request("GET", "/api/profile", "", key, nil, 200).Body.String() != updated {
+		t.Fatal("backup or edited profile did not round trip")
+	}
+
+	const create = `{"action":"create","username":"test","name":"editor","duration":"1h"}`
+	token := request("POST", "/api/keys", create, key, nil, 200).Body.String()
+	request("GET", "/api/keys", "", token, nil, 401)
+	request("GET", "/api/cache", "", token, nil, 401)
+	for _, action := range []Action{Start, Stop, Restart} {
+		path := "/api/" + string(action)
+		request("POST", path, "", "", nil, 401)
+		request("POST", path, "", token, nil, 401)
+		request("GET", path, "", key, nil, 405)
+		request("POST", path, "", key, map[string]string{"Origin": "https://example.org"}, 403)
+	}
+
+	list := request("GET", "/api/keys", "", key, nil, 200).Body.String()
+	if !strings.Contains(list, `"username":"test"`) || strings.Contains(list, token) || strings.Contains(list, `"id"`) {
+		t.Error("expected key metadata only")
+	}
+
+	const chat = `{"messages":[{"role":"user","content":"test"}]}`
+	request("POST", "/api/chat", chat, key, nil, 401)
+	credentials := map[string]string{"X-LLMGW-Key": token}
+	if result := request("POST", "/api/chat", chat, key, credentials, 200); !strings.Contains(result.Body.String(), "sample answer") {
+		t.Error("no assistant response")
+	}
+
+	request("POST", "/api/keys", strings.Replace(create, "create", "rotate", 1), key, nil, 200)
+	request("POST", "/api/chat", chat, key, credentials, 401)
+	request("POST", "/api/keys", strings.Replace(create, "create", "delete", 1), key, nil, 204)
+	if entries, err := store.List(); err != nil || len(entries) != 0 {
+		t.Fatal("deleted key still present")
+	}
+
+	version["If-Match"] = revision([]byte(updated))
+	changed := updated + "\nplanner: {soft_rounds: 3}\n"
+	saved := request("PUT", "/api/profile", changed, key, version, 200)
+	if !strings.Contains(saved.Body.String(), `"state":"pending"`) || !strings.Contains(request("GET", "/api/status", "", key, nil, 200).Body.String(), `"profile_revision"`) {
+		t.Fatal("web save did not flag a pending profile")
+	}
+
+	request("POST", "/api/reload", "", token, version, 401)
+	request("POST", "/api/reload", "", key, version, 409)
+	version["If-Match"] = saved.Header().Get("ETag")
+	request("POST", "/api/reload", "", key, version, 202)
+	request("POST", "/api/reload", "", key, version, 409)
+	if handler.Status().Change.State != "draining" {
+		t.Fatal("reload did not close inference admission")
+	}
+
+	request("POST", "/api/start", "", key, nil, 409)
+	request("POST", "/api/restart", "", key, nil, 202)
+	if action := <-console.Actions(); action != Restart {
+		t.Fatalf("unexpected action %q", action)
+	}
+
+	request("POST", "/api/stop", "", key, nil, 409)
+	console.Detach("stopping")
+	if !strings.Contains(request("GET", "/api/status", "", key, nil, 200).Body.String(), `"server_state":"restarting"`) {
+		t.Fatal("lost restart state during worker shutdown")
+	}
+
+	console.Detach("stopped")
+	request("GET", "/api/cache", "", key, nil, 503)
+	request("GET", "/api/cache/missing", "", key, nil, 503)
+	if !strings.Contains(request("GET", "/api/status", "", key, nil, 200).Body.String(), `"server_state":"stopped"`) {
+		t.Fatal("missing stopped state")
+	}
+
+	stopped := request("GET", "/api/profile", "", key, nil, 200)
+	version["If-Match"] = stopped.Header().Get("ETag")
+	edited := strings.Replace(stopped.Body.String(), config.Listen, "127.0.0.1:19090", 1)
+	request("PUT", "/api/profile", edited, key, version, 200)
+	if !strings.Contains(request("GET", "/api/status", "", key, nil, 200).Body.String(), `"listen":"127.0.0.1:19090"`) {
+		t.Fatal("saved listener not shown while stopped")
+	}
+
+	request("POST", "/api/chat", chat, key, nil, 503)
+	request("GET", "/api/keys", "", key, nil, 503)
+	request("POST", "/api/start", "", key, nil, 202)
+	request("POST", "/api/start", "", key, nil, 409)
+	if action := <-console.Actions(); action != Start {
+		t.Fatalf("unexpected action %q", action)
+	}
+
+	console.Attach(config, handler, nil, store)
+	request("POST", "/api/stop", "", key, nil, 202)
+	console.Detach("failed")
+	request("POST", "/api/start", "", key, nil, 202)
+	if action := <-console.Actions(); action != Start {
+		t.Fatal("unexpected stale action after failure")
+	}
+
+	for _, auth := range []string{"", key} {
+		req := httptest.NewRequest("GET", "/v1/status", nil)
+		req.Header.Set("Authorization", "Bearer "+auth)
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, req)
+		if out.Code != http.StatusUnauthorized {
+			t.Error("public status must require a listener key")
+		}
+	}
+}

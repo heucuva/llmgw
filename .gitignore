@@ -27,4 +27,5 @@
 *.token
 *.bak
 .llmgw-*
+*.runs/
 planner-v1/

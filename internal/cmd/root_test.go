@@ -37,6 +37,40 @@ func TestKeyDurationUnits(t *testing.T) {
 	}
 }
 
+func TestWorkflowCommands(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "profile.json")
+	config := gateway.DefaultConfig()
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	invoke := func(args ...string) (string, error) {
+		root := newRoot()
+		var result strings.Builder
+		root.SetOut(&result)
+		root.SetArgs(append([]string{"-c", path}, append(args, "--dir", dir, "--output", "json")...))
+		err := root.ExecuteContext(t.Context())
+		return result.String(), err
+	}
+	if _, err := invoke("init", "--project"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := invoke("validate", "ask"); err == nil {
+		t.Fatal("trusted project by default")
+	}
+
+	text, err := invoke("run", "ask", "question=hello", "--dry-run", "--allow-project-workflows")
+	if err != nil || !json.Valid([]byte(text)) || !strings.Contains(text, `"prompt":"hello"`) {
+		t.Fatalf("dry run: %s %v", text, err)
+	}
+
+	if _, err := invoke("runs", "list"); err == nil {
+		t.Fatal("expected keyless history error")
+	}
+}
+
 func TestKeyCommands(t *testing.T) {
 	dir := t.TempDir()
 	config := gateway.DefaultConfig()

@@ -2,6 +2,7 @@ package console
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,9 +14,81 @@ import (
 
 	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/gateway"
+	"github.com/heucuva/llmgw/internal/workflow"
 )
 
 const testHost = "127.0.0.1:8081"
+
+func TestWorkflowApproval(t *testing.T) {
+	project, dir := t.TempDir(), t.TempDir()
+	config := gateway.DefaultConfig()
+	handler, err := gateway.NewWithOptions(config, gateway.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer handler.Close()
+	console, key := New(testHost, filepath.Join(dir, "config.json"), handler, nil, nil, time.ParseDuration)
+	post := func(path, body, auth string, code int) string {
+		t.Helper()
+		req := httptest.NewRequest("POST", "http://"+testHost+"/api/workflows/"+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+auth)
+		out := httptest.NewRecorder()
+		console.ServeHTTP(out, req)
+		if out.Code != code {
+			t.Fatalf("%s: %d %s", path, out.Code, out.Body.String())
+		}
+
+		return out.Body.String()
+	}
+	const input = `{"name":"demo"}`
+	post("preview", input, key, 404)
+	if err := console.EnableWorkflows(workflow.Options{Directory: project}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+
+	post("preview", input, "inference", 401)
+	post("preview", `{"name":"demo","run":"echo arbitrary"}`, key, 400)
+	if err := os.Mkdir(filepath.Join(dir, "workflows"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	preview := func(value string) string {
+		definition := `{"name":"demo","steps":[{"name":"write","type":"shell","run":"echo ` + value + ` >> marker"}]}`
+		if err := os.WriteFile(filepath.Join(dir, "workflows", "demo.json"), []byte(definition), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		var result struct{ Approval string }
+		if err := json.Unmarshal([]byte(post("preview", input, key, 200)), &result); err != nil || result.Approval == "" {
+			t.Fatal("no approval", err)
+		}
+
+		return `{"approval":"` + result.Approval + `"}`
+	}
+	stale := preview("first")
+	if err := os.WriteFile(filepath.Join(dir, "workflows", "demo.json"), []byte(`{"name":"demo","steps":[{"name":"write","type":"shell","run":"echo changed >> marker"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	post("run", stale, key, 409)
+	expired := preview("second")
+	console.workflows.pending.expires = time.Now().Add(-time.Minute)
+	post("run", expired, key, 409)
+	valid := preview("third")
+	if _, err := os.Stat(filepath.Join(project, "marker")); !os.IsNotExist(err) {
+		t.Fatal("preview or rejected run created a marker")
+	}
+
+	if text := post("run", valid, key, 200); !strings.Contains(text, `"state":"completed"`) {
+		t.Fatal(text)
+	}
+
+	post("run", valid, key, 409)
+	if _, err := os.Stat(filepath.Join(project, "marker")); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestConsole(t *testing.T) {
 	dir := t.TempDir()

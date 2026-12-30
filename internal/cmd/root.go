@@ -73,6 +73,7 @@ func (application *app) root() *cobra.Command {
 	root.PersistentFlags().Bool("admin-passphrase", false, "Prompt for the separate admin vault passphrase, or add a recovery slot during setup")
 	root.AddCommand(adminCommand())
 	root.AddCommand(application.setup(), application.cli(), application.serve(), application.status(), application.cache(), npuCommand())
+	application.workflowCommands(root)
 	rootCommands.addTo(root)
 	return root
 }

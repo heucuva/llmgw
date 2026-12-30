@@ -104,6 +104,7 @@ entire conversation, including images and tool results.
 | Protect the listener, sign in or manage credentials | [Security](docs/security.md) |
 | Monitor requests, use the console or reload a profile | [Operations](docs/operations.md) |
 | Delegate tasks and resume work after tool calls | [Planning](docs/planning.md) |
+| Run multi-model reviews, verify edits or resume encrypted runs | [Local workflows](docs/workflows.md) |
 | Detect repeated reads, stalled reasoning and looping answers | [Guardrails](docs/guardrails.md) |
 | Set up a local Qwen4 pool with optional LAN and paid overflow | [Qwen4 walkthrough](examples/qwen4/README.md) |
 | Run a classifier on supported NPU hardware | [WinNPU](docs/npu.md) |

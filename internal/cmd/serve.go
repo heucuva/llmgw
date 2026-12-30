@@ -15,6 +15,7 @@ import (
 	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/console"
 	"github.com/heucuva/llmgw/internal/gateway"
+	"github.com/heucuva/llmgw/internal/workflow"
 	"github.com/spf13/cobra"
 )
 
@@ -46,6 +47,9 @@ func (application *app) serve() *cobra.Command {
 	cmd.Flags().Bool("web", false, "Start the loopback management console with the profile's admin policy")
 	cmd.Flags().Bool("console-only", false, "Start the web console and wait for an administrator to start inference")
 	cmd.Flags().Uint16("web-port", adminauth.WebPort, "Loopback console port (0 selects a free port)")
+	cmd.Flags().String("workflow-dir", "", "Enable administrator workflows pinned to an absolute project directory")
+	cmd.Flags().Duration("workflow-approval-timeout", console.DefaultApprovalTimeout, "Lifetime of one workflow preview approval")
+	workflowFlags(cmd, new(workflow.Options))
 	cmd.Flags().Bool("request-usage", false, "Ask streaming Chat workers for usage if the client did not specify it")
 	cmd.MarkFlagsMutuallyExclusive("quiet", "request-usage")
 	return cmd
@@ -97,6 +101,11 @@ func (application *app) run(cmd *cobra.Command, startChat func(*conversation) er
 		web = policy.Web
 	}
 
+	workDir, _ := cmd.Flags().GetString("workflow-dir")
+	if workDir != "" && !web && !consoleOnly {
+		return errors.New("--workflow-dir requires the web console")
+	}
+
 	if !web && !consoleOnly {
 		return application.runOnce(cmd, nil, &session)
 	}
@@ -129,6 +138,17 @@ func (application *app) run(cmd *cobra.Command, startChat func(*conversation) er
 	}
 
 	admin, key := console.NewManager(host, application.path, config, keyDuration, login)
+	if workDir != "" {
+		options := workflow.Options{Directory: workDir}
+		options.Team, _ = cmd.Flags().GetString("team")
+		options.ProjectWorkflows, _ = cmd.Flags().GetBool("allow-project-workflows")
+		options.ProjectBackends, _ = cmd.Flags().GetBool("allow-project-backends")
+		timeout, _ := cmd.Flags().GetDuration("workflow-approval-timeout")
+		if err := admin.EnableWorkflows(options, timeout); err != nil {
+			return err
+		}
+	}
+
 	session.admin, session.actions = admin, admin.Actions()
 	admin.CheckRestart = func() error {
 		next, err := gateway.Load(application.path)

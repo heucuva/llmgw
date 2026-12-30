@@ -4,6 +4,7 @@ go 1.27.4
 
 require (
 	github.com/awnumar/memguard v0.23.0
+	github.com/bluekeyes/go-gitdiff v0.9.0
 	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/expr-lang/expr v1.18.2
 	github.com/go-jose/go-jose/v4 v4.1.8

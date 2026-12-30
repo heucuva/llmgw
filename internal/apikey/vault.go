@@ -396,7 +396,14 @@ func (config Config) Open(passphrase []byte) (*Store, error) {
 }
 
 func (store *Store) PlannerCipher() (cipher.AEAD, error) {
-	const purpose = "llmgw/planner-cache/v1"
+	return store.deriveCipher("llmgw/planner-cache/v1")
+}
+
+func (store *Store) WorkflowCipher() (cipher.AEAD, error) {
+	return store.deriveCipher("llmgw/workflow-history/v1")
+}
+
+func (store *Store) deriveCipher(purpose string) (cipher.AEAD, error) {
 	key, err := store.key.Open()
 	if err != nil {
 		return nil, err

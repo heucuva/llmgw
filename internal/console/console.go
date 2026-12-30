@@ -42,6 +42,7 @@ type Console struct {
 	keyConfig    *apikey.Config
 	lifetime     func(string) (time.Duration, error)
 	api          http.ServeMux
+	workflows    *workflowControl
 }
 
 func New(host, path string, handler *gateway.Handler, store *apikey.Store, config *apikey.Config, lifetime func(string) (time.Duration, error)) (*Console, string) {
@@ -114,6 +115,13 @@ func (console *Console) Detach(state string) {
 	console.controlMu.Lock()
 	if console.state == "running" {
 		console.state = "stopping"
+	}
+
+	if control := console.workflows; control != nil {
+		control.pending = nil
+		if control.cancel != nil {
+			control.cancel()
+		}
 	}
 
 	console.controlMu.Unlock()
@@ -220,6 +228,11 @@ func (console *Console) ServeHTTP(out http.ResponseWriter, req *http.Request) {
 	req.Header.Del("Authorization")
 	console.bindings.RLock()
 	defer console.bindings.RUnlock()
+	if req.URL.Path == "/api/workflows" || strings.HasPrefix(req.URL.Path, "/api/workflows/") {
+		console.workflowHTTP(out, req, sha256.Sum256([]byte(key)))
+		return
+	}
+
 	switch req.URL.Path {
 	case "/api/chat", "/api/keys", "/api/reload":
 		console.controlMu.Lock()
@@ -286,12 +299,14 @@ func (console *Console) status(out http.ResponseWriter, req *http.Request) {
 		Revision     string          `json:"profile_revision,omitempty"`
 		Profile      string          `json:"profile"`
 		Keyed        bool            `json:"keyed"`
+		Workflows    bool            `json:"workflows"`
 		RefreshMS    int64           `json:"refresh_ms"`
 		TimeoutMS    int64           `json:"timeout_ms"`
 		ScrollMargin int             `json:"scroll_margin"`
 	}{
 		Status: status, Revision: status.Change.Revision, Profile: filepath.Base(console.profile), Keyed: keyed,
 		State: state, Listen: listen, Cache: cache,
+		Workflows:    console.workflows != nil,
 		RefreshMS:    time.Duration(settings.RefreshInterval).Milliseconds(),
 		TimeoutMS:    time.Duration(settings.RefreshTimeout).Milliseconds(),
 		ScrollMargin: settings.ScrollMargin,

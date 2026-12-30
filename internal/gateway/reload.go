@@ -282,13 +282,15 @@ func (handler *Handler) generate(out http.ResponseWriter, req *http.Request) {
 
 	handler.active++
 	handler.mu.Unlock()
-	defer func() {
-		handler.mu.Lock()
-		defer handler.mu.Unlock()
-		handler.active--
-		if handler.drained != nil && handler.active == 0 {
-			close(handler.drained)
-		}
-	}()
+	defer handler.finishRequest()
 	handler.router.route(out, req)
+}
+
+func (handler *Handler) finishRequest() {
+	handler.mu.Lock()
+	defer handler.mu.Unlock()
+	handler.active--
+	if handler.drained != nil && handler.active == 0 {
+		close(handler.drained)
+	}
 }

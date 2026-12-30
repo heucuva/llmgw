@@ -1,12 +1,14 @@
 import { icons, createParser } from './vendor.js';
 import { cacheDetails, cacheTables, dashboard, resetGraphs } from './dashboard.js';
 import { signIn } from './signin.js';
+import { workflowView } from './workflows.js';
 
 const byID = id => document.getElementById(id);
 const show = (id, visible) => { byID(id).hidden = !visible; };
 const text = (id, value) => { byID(id).textContent = value; };
 const date = value => value ? new Date(value).toLocaleDateString() : 'Never';
-const pages = ['overview', 'models', 'pools', 'cache', 'telemetry', 'chat', 'profile', 'keys', 'administration'];
+const pages = ['overview', 'models', 'pools', 'cache', 'telemetry', 'chat', 'workflows', 'profile', 'keys', 'administration'];
+const workflows = workflowView({ api, byID, show, text, element });
 let adminKey = '';
 let snapshot;
 let currentPage;
@@ -77,6 +79,8 @@ async function refresh() {
     document.querySelectorAll('.profile-name').forEach(node => { node.textContent = snapshot.profile; });
     text('identity', `${status.profile} / ${status.listen}`);
     show('listener-field', running && snapshot.keyed);
+    show('workflow-link', running && status.workflows);
+    if (currentPage === 'workflows' && byID('workflow-link').hidden) navigate();
     byID('listener').required = running && snapshot.keyed;
     byID('send').disabled = byID('message').disabled = !running;
     byID('message').placeholder = running ? 'Message llmgw' : 'Chat unavailable while the gateway is offline';
@@ -504,6 +508,7 @@ function navigate() {
   }
   const [target] = location.hash.slice(1).split('?');
   currentPage = pages.includes(target) ? target : 'overview';
+  if (currentPage === 'workflows' && byID('workflow-link').hidden) currentPage = 'overview';
   for (const page of pages) {
     show(page, currentPage === page);
     const link = document.querySelector(`nav a[href="#${page}"]`);
@@ -516,6 +521,7 @@ function navigate() {
   if (currentPage === 'profile' && !revision) loadProfile().catch(report);
   if (currentPage === 'cache') loadCache();
   if (currentPage === 'keys') loadKeys().catch(report);
+  if (currentPage === 'workflows') workflows.load();
   if (currentPage === 'chat') thread.scrollTop = thread.scrollHeight;
 }
 async function connect(key) {

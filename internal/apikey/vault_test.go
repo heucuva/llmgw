@@ -52,6 +52,15 @@ func TestPlannerCipher(t *testing.T) {
 
 		if index == 0 {
 			sealed = planner.Seal(nil, nil, []byte("saved turn"), nil)
+			history, err := store.WorkflowCipher()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := history.Open(nil, nil, sealed, nil); err == nil {
+				t.Fatal("workflow history must use a separate key")
+			}
+
 			continue
 		}
 

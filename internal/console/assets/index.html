@@ -34,6 +34,7 @@
       <a href="#cache"><i data-lucide="database"></i>Cache</a>
       <a href="#telemetry"><i data-lucide="chart-spline"></i>Telemetry</a>
       <a href="#chat"><i data-lucide="message-square"></i>Chat</a>
+      <a href="#workflows" id="workflow-link" hidden><i data-lucide="play"></i>Workflows</a>
       <a href="#profile"><i data-lucide="file-cog"></i>Configuration</a>
       <a href="#keys"><i data-lucide="key-round"></i>API keys</a>
       <a href="#administration"><i data-lucide="server"></i>Administration</a>
@@ -221,6 +222,41 @@
           <button class="icon primary" id="send" title="Send message" aria-label="Send message"><i data-lucide="arrow-up"></i></button>
           <button class="icon" id="stop" type="button" hidden title="Stop generating" aria-label="Stop generating"><i data-lucide="square"></i></button>
         </form>
+      </div>
+    </section>
+
+    <section id="workflows" hidden>
+      <div class="heading"><h1>Workflows</h1><span class="mono" id="workflow-dir"></span><span class="muted" id="workflow-storage"></span></div>
+      <div class="workflow-layout">
+        <div>
+          <form id="workflow-form" autocomplete="off">
+            <fieldset id="workflow-fields" disabled>
+              <label>Workflow<select id="workflow-name"></select></label>
+              <label id="workflow-team-field" hidden>Team<select id="workflow-team"></select></label>
+              <div id="review-options">
+                <label>Base revision<input id="review-base" class="mono" placeholder="HEAD" spellcheck="false"></label>
+                <label>Scope<input id="review-scope" class="mono" placeholder="Entire project" spellcheck="false"></label>
+                <label class="apply-choice"><input id="review-apply" type="checkbox">Apply and verify edits</label>
+              </div>
+              <label id="workflow-args-field" hidden>Arguments<textarea id="workflow-args" class="mono" rows="5" placeholder="name=value" spellcheck="false"></textarea></label>
+              <button class="primary" type="submit"><i data-lucide="search"></i>Preview</button>
+            </fieldset>
+          </form>
+          <div id="workflow-history" hidden>
+            <div class="section-title"><h2>Run history</h2><button class="icon" id="workflow-reload" title="Refresh history" aria-label="Refresh history"><i data-lucide="refresh-cw"></i></button></div>
+            <select id="workflow-runs" aria-label="Past runs"></select>
+          </div>
+          <details id="workflow-config"><summary>Roles and backends</summary><pre></pre></details>
+        </div>
+        <div id="workflow-inspector">
+          <div class="actions"><h2 id="workflow-title" role="status">Backends</h2><button id="workflow-cancel" hidden><i data-lucide="square"></i>Cancel run</button></div>
+          <p id="workflow-error" class="error" role="alert"></p>
+          <p id="workflow-meta" class="muted"></p>
+          <div id="workflow-inventory" class="scroll inventory"><table aria-label="Workflow backends"><thead><tr><th>Backend</th><th>Model or command</th><th>Availability</th></tr></thead><tbody id="workflow-backends"></tbody></table></div>
+          <div id="workflow-steps"></div>
+          <button id="workflow-approve" class="primary" hidden><i data-lucide="shield-check"></i>Approve and run</button>
+          <button id="workflow-resume" hidden><i data-lucide="rotate-cw"></i>Preview resume</button>
+        </div>
       </div>
     </section>
 

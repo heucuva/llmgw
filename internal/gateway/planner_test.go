@@ -1501,6 +1501,71 @@ func testStallHandoff(t *testing.T, loopFirst bool) {
 	}
 }
 
+func TestPlannedInputCompaction(t *testing.T) {
+	const marker = "[trimmed]"
+	result := "head" + strings.Repeat(" private result", 8192) + "tail"
+	var generations atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		var body map[string]json.RawMessage
+		if req.URL.Path != "/"+ResponsesAPI || json.NewDecoder(req.Body).Decode(&body) != nil {
+			t.Errorf("expected only local counting and a Responses generation, got %s", req.URL.Path)
+			return
+		}
+
+		generations.Add(1)
+		input := string(body["input"])
+		if !strings.Contains(input, "private-replay") || strings.Count(input, `"call_id":"read-1"`) != 2 ||
+			!strings.Contains(input, "head"+marker+"tail") || !strings.Contains(input, "inspect") || string(body["max_output_tokens"]) != "127" {
+			t.Error("compacted turn lost the tool relationship, replay, user request or output cap")
+		}
+
+		fmt.Fprint(out, `{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}`)
+	}))
+	defer server.Close()
+
+	config := DefaultConfig()
+	worker := config.Model(DefaultName)
+	worker.BaseURL, worker.PlanningAPI = server.URL, ResponsesAPI
+	worker.ContextTokens, worker.MaxOutputTokens, worker.TokenCounter = 8192, 512, openai.O200kCount
+	config.Pools = append(config.Pools, PoolConfig{Name: plannerPool, Members: []Member{{Model: DefaultName}}})
+	config.Planner.Compaction = CompactionPolicy{Omission: marker, ExcerptRunes: 8, Methods: []string{compactTools}}
+	gateway := router{workers: newPool(config), planning: planningPolicy{PlannerPolicy: config.Planner.withDefaults()}}
+	call := readLoopCall("read_file", string(planJSON(fileSpan{"/example", 1, 1})))
+	call.ID = "read-1"
+	turns := []planTurn{
+		textTurn("user", "inspect"), {Role: "assistant", ToolCalls: []functionCall{call}},
+		{Role: "tool", ToolCallID: call.ID, Content: planJSON(result)},
+	}
+	replay := []json.RawMessage{
+		json.RawMessage(`{"type":"reasoning","encrypted_content":"private-replay"}`),
+		planJSON(map[string]string{"type": "function_call", "call_id": call.ID, "name": call.Function.Name, "arguments": call.Function.Arguments}),
+	}
+	plan := planState{
+		API: ChatAPI, Options: map[string]json.RawMessage{"max_completion_tokens": planJSON(127)},
+		Tools: fileTools(), Messages: turns,
+		Replay: responseHistory{Worker: DefaultName, Turns: map[int][]json.RawMessage{2: replay}},
+	}
+	activity := requestLog{ResponseWriter: httptest.NewRecorder()}
+	answer, status, err := gateway.plannerTurn(t.Context(), &plan, requirements{}, &activity, false)
+	if err != nil || turnText(answer) != "done" || turnText(plan.Messages[2]) != result {
+		t.Fatalf("planner status=%d, error=%v",
+			status,
+			err)
+	}
+
+	part := component{
+		Pool: "simple", Worker: DefaultName, Work: Simple, Messages: turns,
+		Replay: responseHistory{Worker: DefaultName, Turns: map[int][]json.RawMessage{1: replay}},
+	}
+	status, err = gateway.runComponent(t.Context(), "owner", &plan, &part, part.Messages, false, requestLog{})
+	if err != nil || generations.Load() != 2 || turnText(part.Messages[2]) != result || plan.Compactions != 0 || plan.OutputRecoveries != 0 {
+		t.Fatalf("component status=%d, error=%v, generations=%d",
+			status,
+			err,
+			generations.Load())
+	}
+}
+
 func TestComponentCompaction(t *testing.T) {
 	var calls, counts atomic.Int32
 	const marker = "[excerpt]"

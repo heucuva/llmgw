@@ -1609,8 +1609,16 @@ func TestContextRetryLimits(t *testing.T) {
 		{"cooling alternative", http.StatusRequestEntityTooLarge, 1, DefaultName},
 		{"counter failed", http.StatusBadGateway, 1, DefaultName},
 		{"unsupported vision", http.StatusRequestEntityTooLarge, 1, DefaultName},
+		{"compaction then larger worker", http.StatusOK, 3, "large"},
+		{"compaction still too large", http.StatusRequestEntityTooLarge, 2, DefaultName},
+		{"compaction recount budget", http.StatusRequestEntityTooLarge, 3, DefaultName},
+		{"compaction recount failed", http.StatusBadGateway, 2, DefaultName},
+		{"compaction disabled", http.StatusRequestEntityTooLarge, 1, DefaultName},
+		{"compaction insufficient savings", http.StatusRequestEntityTooLarge, 1, DefaultName},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			withHistory := strings.HasPrefix(test.name, "compaction ")
+			history := strings.Repeat("private history ", 300)
 			var counts, generations atomic.Int32
 			upstream := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 				switch req.URL.Path {
@@ -1623,7 +1631,20 @@ func TestContextRetryLimits(t *testing.T) {
 						return
 					}
 
-					if test.name == "counter failed" {
+					if withHistory {
+						data, err := io.ReadAll(req.Body)
+						original := counts.Load() == 1 || req.URL.Path == "/large/"+openai.CountAPI
+						if err != nil || strings.Contains(string(data), history) != original {
+							t.Error("only the same-worker recount should use shorter history")
+						}
+					}
+
+					if test.name == "compaction recount budget" {
+						fmt.Fprintf(out, `{"input_tokens":%d}`, 112869-counts.Load())
+						return
+					}
+
+					if test.name == "counter failed" || (test.name == "compaction recount failed" && counts.Load() == 2) {
 						out.WriteHeader(http.StatusUnauthorized)
 						return
 					}
@@ -1631,6 +1652,13 @@ func TestContextRetryLimits(t *testing.T) {
 					io.WriteString(out, `{"input_tokens":112866}`)
 				case "/large/" + ChatAPI:
 					generations.Add(1)
+					if withHistory {
+						data, err := io.ReadAll(req.Body)
+						if err != nil || !strings.Contains(string(data), history) {
+							t.Error("alternative worker did not receive the original history")
+						}
+					}
+
 					io.WriteString(out, `{"choices":[{"message":{"content":"ok"}}]}`)
 				default:
 					t.Errorf("unexpected generation or exceptional overflow: %s", req.URL.Path)
@@ -1640,8 +1668,17 @@ func TestContextRetryLimits(t *testing.T) {
 
 			config := DefaultConfig()
 			config.Runtime.ChatReserve, config.Runtime.ItemReserve = new(2760), new(0)
-			if test.name == "disabled" {
+			if test.name == "disabled" || withHistory && test.target == DefaultName {
 				config.Runtime.RetryContext = new(false)
+			}
+
+			switch test.name {
+			case "compaction disabled":
+				config.Planner.Compaction.OnInputOverflow = new(false)
+			case "compaction recount budget":
+				config.Planner.Compaction.InputRecounts = 2
+			case "compaction insufficient savings":
+				config.Planner.Compaction.MinSavingsBytes = units.ByteSize(len(history))
 			}
 
 			config.Rules.Queue = []decision.Rule[QueueLimits]{{Then: QueueLimits{Timeout: testCooldown}}}
@@ -1669,7 +1706,8 @@ func TestContextRetryLimits(t *testing.T) {
 			config.Pool(exceptionalPool).Members = []Member{{Model: special.Name}}
 			config.Pool(exceptionalPool).Classifications = []Workload{Standard}
 			config.Rules.Overflow = []decision.Rule[bool]{{Then: true}}
-			handler, err := New(config)
+			var logs strings.Builder
+			handler, err := NewWithOptions(config, Options{Logger: log.New(&logs, "", 0)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1683,6 +1721,10 @@ func TestContextRetryLimits(t *testing.T) {
 			}
 
 			input := `{"messages":[{"role":"user","content":"private input"}]}`
+			if withHistory {
+				input = `{"messages":[{"role":"assistant","content":"` + history + `"},{"role":"user","content":"private input"}]}`
+			}
+
 			if test.name == "unsupported vision" {
 				input = `{"messages":[{"role":"user","content":[{"type":"text","text":"private input"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}}]}]}`
 			}
@@ -1708,9 +1750,39 @@ func TestContextRetryLimits(t *testing.T) {
 					out.Header().Get("Retry-After") != "" || handler.Status().GatewayBusy != 0 {
 					t.Fatalf("expected a context error without capacity backoff: %s", out.Body.String())
 				}
+
+				switch test.name {
+				case "compaction recount budget":
+					if !strings.Contains(failure.Error.Message, "original_input=112868 recounts=2") {
+						t.Error("missing exhausted compaction diagnostics")
+					}
+				case "compaction insufficient savings":
+					if !strings.Contains(failure.Error.Message, "no eligible history") {
+						t.Error("missing skipped compaction diagnostics")
+					}
+				case "compaction disabled":
+					if !strings.Contains(failure.Error.Message, "compaction is disabled") {
+						t.Error("missing disabled compaction diagnostics")
+					}
+				}
 			}
 
-			if test.status == http.StatusServiceUnavailable && out.Header().Get("Retry-After") == "" || strings.Contains(out.Body.String(), "private") {
+			switch test.name {
+			case "compaction insufficient savings":
+				if !strings.Contains(logs.String(), "trigger=input state=skipped") {
+					t.Error("missing skipped compaction log")
+				}
+			case "compaction recount failed":
+				if !strings.Contains(logs.String(), "state=failed") {
+					t.Error("missing failed recount log")
+				}
+			case "compaction disabled":
+				if strings.Contains(logs.String(), "state=compacting") {
+					t.Error("reported compaction while disabled")
+				}
+			}
+
+			if test.status == http.StatusServiceUnavailable && out.Header().Get("Retry-After") == "" || strings.Contains(out.Body.String(), "private") || strings.Contains(logs.String(), "private") {
 				t.Fatal("missing or unsafe failure details")
 			}
 
@@ -1718,6 +1790,235 @@ func TestContextRetryLimits(t *testing.T) {
 				if group.Active != 0 || group.Queued != 0 {
 					t.Fatalf("preflight leaked a slot or waiter: %+v", group)
 				}
+			}
+		})
+	}
+}
+
+func TestInputCompaction(t *testing.T) {
+	const marker = "[shortened history]"
+	for _, test := range []struct {
+		name, api string
+		counts    []int
+	}{
+		{"chat", ChatAPI, []int{272918, 271000}},
+		{"responses", ResponsesAPI, []int{272918, 271000}},
+		{"second recount", ResponsesAPI, []int{310000, 289220, 271000}},
+		{"minimum excerpt", ChatAPI, []int{310000, 289220, 274000, 272000}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			api := test.api
+			excerpts := []int{64, 32, 24}
+			edge := strings.Repeat("history ", 400)
+			lines := make(logLines, 16)
+			var counts, generations atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+				data, err := io.ReadAll(req.Body)
+				if err != nil {
+					t.Error(err)
+				}
+
+				text := string(data)
+				switch req.URL.Path {
+				case "/classifier/" + ChatAPI:
+					io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"standard\"}"}}]}`)
+				case "/worker/" + openai.CountAPI:
+					index := int(counts.Add(1)) - 1
+					if index >= len(test.counts) {
+						t.Error("unexpected extra count")
+						out.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+
+					if index == 0 {
+						if !strings.Contains(text, "old middle") {
+							t.Error("compacted before detecting an overage")
+						}
+					} else {
+						var progress strings.Builder
+						for len(lines) > 0 {
+							progress.WriteString(<-lines)
+						}
+
+						start := fmt.Sprintf("trigger=input state=compacting pass=%d/%d excerpt_runes=%d",
+							index,
+							len(excerpts),
+							excerpts[index-1])
+						if !strings.Contains(progress.String(), start) {
+							t.Errorf("missing progress log before recount %d", index)
+						}
+
+						half := excerpts[index-1] / 2
+						want := edge[:half] + marker + edge[len(edge)-half:]
+						if strings.Count(text, marker) != 1 || strings.Contains(text, "old middle") || !strings.Contains(text, `"`+want+`"`) {
+							t.Error("did not recount the expected excerpt of the original input")
+						}
+					}
+
+					fmt.Fprintf(out, `{"input_tokens":%d}`, test.counts[index])
+				case "/worker/" + api:
+					generations.Add(1)
+					if int(counts.Load()) != len(test.counts) || !strings.Contains(text, marker) || !strings.Contains(text, "current question") || strings.Contains(text, "old middle") {
+						t.Error("generated without a successful compacted preflight")
+					}
+
+					if api == ResponsesAPI {
+						io.WriteString(out, `{"status":"completed","output":[]}`)
+					} else {
+						io.WriteString(out, `{"choices":[{"message":{"content":"ok"}}]}`)
+					}
+				default:
+					t.Errorf("unexpected request %s", req.URL.Path)
+				}
+			}))
+			defer upstream.Close()
+
+			config := DefaultConfig()
+			config.Runtime.ChatReserve, config.Runtime.ItemReserve = new(0), new(0)
+			config.Runtime.RetryContext = new(false)
+			config.Planner.Compaction = CompactionPolicy{Omission: marker, ExcerptRunes: 64, InputMinExcerptRunes: 24}
+			config.Model("classifier").BaseURL = upstream.URL + "/classifier"
+			worker := config.Model(DefaultName)
+			worker.BaseURL = upstream.URL + "/worker"
+			worker.ContextTokens, worker.MaxInputTokens, worker.MaxOutputTokens = 1050000, 272000, 128000
+			var logs strings.Builder
+			handler, err := NewWithOptions(config, Options{Logger: log.New(io.MultiWriter(&logs, lines), "", 0)})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			defer handler.Close()
+			field := "messages"
+			if api == ResponsesAPI {
+				field = "input"
+			}
+
+			input := `{"` + field + `":[{"role":"user","content":"prior question"},{"role":"assistant","content":"` + edge + "old middle" + edge + `"},{"role":"user","content":"current question"}]}`
+			out := httptest.NewRecorder()
+			handler.ServeHTTP(out, httptest.NewRequest(http.MethodPost, "/v1/"+api, strings.NewReader(input)))
+			if out.Code != http.StatusOK || int(counts.Load()) != len(test.counts) || generations.Load() != 1 {
+				t.Fatalf("HTTP %d counts=%d generations=%d: %s",
+					out.Code,
+					counts.Load(),
+					generations.Load(),
+					out.Body.String())
+			}
+
+			if strings.Count(logs.String(), "state=compacting") != len(test.counts)-1 || strings.Count(logs.String(), "trigger=input saved_bytes=") != len(test.counts)-1 ||
+				strings.Count(logs.String(), "state=over_limit") != len(test.counts)-2 || strings.Count(logs.String(), "state=fit") != 1 || strings.Contains(logs.String(), "old middle") {
+				t.Error("expected compaction progress and outcomes without private history")
+			}
+		})
+	}
+}
+
+func TestInputCompactionManyShortResults(t *testing.T) {
+	const reported = 289220
+	const ceiling = 272000
+	const margin = 10
+	config := DefaultConfig()
+	config.Runtime.RetryContext = new(false)
+	gateway := router{workers: newPool(config), planning: planningPolicy{PlannerPolicy: config.Planner.withDefaults()}}
+	worker := Endpoint{TokenCounter: openai.O200kCount, ContextTokens: 1050000, MaxInputTokens: ceiling, MaxOutputTokens: 128000}
+	selected := reservation{worker: worker, facts: requestFacts{API: ResponsesAPI}, release: func() {}}
+	items := []map[string]string{{"role": "user", "content": "inspect"}}
+	for index := range 300 {
+		id := fmt.Sprintf("call_%d", index)
+		items = append(items,
+			map[string]string{"type": "function_call", "call_id": id, "name": "read", "arguments": "{}"},
+			map[string]string{"type": "function_call_output", "call_id": id, "output": id + strings.Repeat(" x", 800)})
+	}
+
+	items = append(items, map[string]string{"role": "user", "content": "current question"})
+	body := map[string]json.RawMessage{"model": planJSON(worker.Model), "input": planJSON(items)}
+	base, err := openai.EstimateInput(t.Context(), worker.TokenCounter, body, 1000, 0)
+	if err != nil || base >= reported*100/(100+margin) {
+		t.Fatalf("unexpected base estimate %d: %v",
+			base,
+			err)
+	}
+
+	items[0]["content"] += strings.Repeat(" y", reported*100/(100+margin)-base)
+	body["input"] = planJSON(items)
+	count, err := openai.EstimateInput(t.Context(), worker.TokenCounter, body, 1000, margin)
+	if err != nil || count != reported {
+		t.Fatalf("expected the reported overage, got %d: %v",
+			count,
+			err)
+	}
+
+	request, status, err := gateway.preflight(t.Context(), &selected, &requirements{}, body, nil, &requestLog{})
+	if err != nil || int(worker.ContextTokens)-request.budget.remaining > ceiling {
+		t.Fatalf("short results exceeded the aggregate budget: HTTP %d: %v",
+			status,
+			err)
+	}
+
+	var sent []map[string]string
+	if json.Unmarshal(request.body["input"], &sent) != nil || len(sent) != len(items) || !reflect.DeepEqual(sent[0], items[0]) ||
+		!reflect.DeepEqual(sent[len(sent)-1], items[len(items)-1]) || string(body["input"]) != string(planJSON(items)) {
+		t.Fatal("compaction changed a user turn, original history, or item count")
+	}
+
+	for index := 1; index < len(sent)-1; index += 2 {
+		if !reflect.DeepEqual(sent[index], items[index]) || sent[index+1]["call_id"] != sent[index]["call_id"] {
+			t.Fatal("compaction broke a tool exchange")
+		}
+	}
+}
+
+func TestInputCompactionContent(t *testing.T) {
+	const excerpt = "head[...]tail"
+	long := "head" + strings.Repeat("large result ", 1024) + "tail"
+	for _, test := range []struct {
+		api, field, history string
+	}{
+		{ChatAPI, "messages", `[
+			{"role":"system","content":"protected"},
+			{"role":"developer","content":"protected"},
+			{"role":"assistant","content":"protected","tool_calls":[{"type":"function","id":"a","function":{"name":"read","arguments":"{}"}}]},
+			{"role":"tool","tool_call_id":"a","content":[{"type":"text","text":"eligible"}]},
+			{"role":"user","content":"protected"}
+		]`},
+		{ResponsesAPI, "input", `[
+			{"type":"reasoning","encrypted_content":"protected"},
+			{"type":"function_call","id":"fc","call_id":"a","name":"read","arguments":"{}"},
+			{"type":"function_call_output","id":"out","call_id":"a","output":[{"type":"input_text","text":"eligible"},{"type":"input_image","image_url":"image"}]},
+			{"type":"message","role":"assistant","id":"m","status":"completed","content":[
+				{"type":"output_text","annotations":[],"text":"eligible"},
+				{"type":"output_text","annotations":[{"start_index":5,"end_index":100}],"text":"protected"}
+			]},
+			{"role":"user","content":"protected"}
+		]`},
+	} {
+		t.Run(test.api, func(t *testing.T) {
+			history := strings.ReplaceAll(test.history, "protected", long)
+			original := strings.ReplaceAll(history, "eligible", long)
+			body := map[string]json.RawMessage{test.field: json.RawMessage(original)}
+			config := DefaultConfig()
+			config.Runtime.RetryContext = new(false)
+			config.Planner.Compaction = CompactionPolicy{Omission: "[...]", ExcerptRunes: 8}
+			gateway := router{workers: newPool(config), planning: planningPolicy{PlannerPolicy: config.Planner.withDefaults()}}
+			worker := Endpoint{TokenCounter: openai.O200kCount, ContextTokens: 32768, MaxOutputTokens: 512}
+			selected := reservation{worker: worker, facts: requestFacts{API: test.api}, release: func() {}}
+			request, status, err := gateway.preflight(t.Context(), &selected, &requirements{}, body, nil, &requestLog{})
+			if err != nil || string(request.body[test.field]) != original {
+				t.Fatalf("an in-budget request changed: status=%d error=%v",
+					status,
+					err)
+			}
+
+			selected.worker.MaxInputTokens = worker.ContextTokens - units.Count(request.budget.remaining) - 1
+			request, status, err = gateway.preflight(t.Context(), &selected, &requirements{}, body, nil, &requestLog{})
+			if err != nil || string(body[test.field]) != original {
+				t.Fatalf("failed overage recovery or changed source: status=%d error=%v",
+					status,
+					err)
+			}
+
+			var got, want []any
+			if json.Unmarshal(request.body[test.field], &got) != nil || json.Unmarshal([]byte(strings.ReplaceAll(history, "eligible", excerpt)), &want) != nil || !reflect.DeepEqual(got, want) {
+				t.Error("changed protected messages, tool pairings, content parts or provider metadata")
 			}
 		})
 	}

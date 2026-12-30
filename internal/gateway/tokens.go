@@ -25,6 +25,7 @@ func (worker Endpoint) settings() Runtime {
 }
 
 type completionBudget struct {
+	input     int
 	requested int
 	remaining int
 	limit     int
@@ -101,6 +102,15 @@ func (gateway *router) preflight(ctx context.Context, selected *reservation, nee
 		}
 
 		status, err := request.prepare(ctx, selected.worker, needs.effort, history)
+		if status == http.StatusRequestEntityTooLarge && ctx.Err() == nil {
+			policy := gateway.planning.Compaction.withDefaults()
+			if *policy.OnInputOverflow {
+				status, err = request.recount(ctx, selected.worker, needs.effort, body, history, policy, activity, err)
+			} else {
+				err = fmt.Errorf("%w; automatic input compaction is disabled", err)
+			}
+		}
+
 		if err == nil {
 			needs.effort = cmp.Or(request.toolEffort, needs.effort)
 			return request, 0, nil
@@ -142,6 +152,101 @@ func (gateway *router) preflight(ctx context.Context, selected *reservation, nee
 		*selected = next
 		needs.effort = next.worker.mappedEffort(next.facts.Effort)
 	}
+}
+
+func (request *generationRequest) recount(ctx context.Context, worker Endpoint, effort string, body map[string]json.RawMessage, history *responseHistory, policy CompactionPolicy, activity *requestLog, overage error) (int, error) {
+	original := request.budget.input
+	api := ChatAPI
+	if history == nil {
+		api, body = request.api, request.body
+	}
+
+	recounts, previous := 0, 0
+	for pass := 1; pass <= policy.InputRecounts && ctx.Err() == nil; pass++ {
+		if activity.logger != nil {
+			activity.printf("#%d context_compaction endpoint=%q pool=%q trigger=input state=compacting pass=%d/%d excerpt_runes=%d reason=%q",
+				activity.id,
+				worker.Name,
+				worker.Pool,
+				pass,
+				policy.InputRecounts,
+				policy.ExcerptRunes,
+				overage.Error())
+		}
+
+		candidate := maps.Clone(body)
+		saved, longest := policy.compactInput(api, candidate)
+		if saved > previous {
+			recounts++
+			previous = saved
+			before := request.budget.input
+			request.body, request.budget = candidate, completionBudget{}
+			var status int
+			var err error
+			if history != nil {
+				status, err = request.prepare(ctx, worker, effort, history)
+			} else {
+				status, err = request.budget.apply(ctx, worker, api, candidate)
+			}
+
+			if activity.logger != nil {
+				state := "fit"
+				if status == http.StatusRequestEntityTooLarge {
+					state = "over_limit"
+				} else if err != nil {
+					state = "failed"
+				}
+
+				activity.printf("#%d context_compaction endpoint=%q pool=%q trigger=input saved_bytes=%d methods=%s recount=%d excerpt_runes=%d original_input=%d input=%d state=%s",
+					activity.id,
+					worker.Name,
+					worker.Pool,
+					saved,
+					strings.Join(policy.Methods, ","),
+					recounts,
+					policy.ExcerptRunes,
+					original,
+					request.budget.input,
+					state)
+			}
+
+			if status != http.StatusRequestEntityTooLarge {
+				return status, err
+			}
+
+			overage = err
+			if request.budget.input >= before {
+				break
+			}
+		} else if activity.logger != nil {
+			activity.printf("#%d context_compaction endpoint=%q pool=%q trigger=input state=skipped pass=%d/%d reason=insufficient_savings",
+				activity.id,
+				worker.Name,
+				worker.Pool,
+				pass,
+				policy.InputRecounts)
+		}
+
+		if longest <= policy.InputMinExcerptRunes {
+			break
+		}
+
+		policy.ExcerptRunes = max(policy.InputMinExcerptRunes, longest/2)
+		if pass+1 == policy.InputRecounts {
+			policy.ExcerptRunes = policy.InputMinExcerptRunes
+		}
+	}
+
+	if recounts == 0 {
+		return http.StatusRequestEntityTooLarge, fmt.Errorf("%w; no eligible history saved at least %d bytes",
+			overage,
+			policy.MinSavingsBytes)
+	}
+
+	return http.StatusRequestEntityTooLarge, fmt.Errorf("%w; input compaction exhausted (original_input=%d recounts=%d)",
+		overage,
+		original,
+		recounts)
 }
 
 func (worker Endpoint) limitTokens(ctx context.Context, api string, body map[string]json.RawMessage) (int, error) {
@@ -209,6 +314,7 @@ func (budget *completionBudget) apply(ctx context.Context, worker Endpoint, api 
 			}
 		}
 
+		budget.input = input
 		if worker.MaxInputTokens > 0 && input > int(worker.MaxInputTokens)-reserve {
 			message := fmt.Sprintf("input exceeds max_input_tokens=%d (token_counter=%s input=%d reserve=%d)",
 				worker.MaxInputTokens,

@@ -100,7 +100,7 @@ planner:
 | `request_bytes`, `reply_bytes`, `event_bytes` | 16 MiB each for incoming inference, buffered planner/worker generations and CLI input events/status. |
 | `metric_bytes`, `count_bytes`, `error_bytes` | 1 MiB inspection window, 4096-byte token count response, 16 KiB diagnostic input. |
 | `identifier_bytes`, `parameter_bytes` | 64 and 128 bytes for filtered diagnostic fields. Free-form provider messages are never logged. |
-| `retry_context` | `true`: try another eligible worker when a context check leaves no output space. Set `false` to return 413 on the first such rejection. |
+| `retry_context` | `true`: try another eligible worker if the input still exceeds the budget after [automatic compaction](planning.md#context-compaction). Set `false` to disable switching workers, independently of compaction. |
 | `chat_reserve`, `item_reserve` | 1024 tokens plus 8 per converted input item/tool for Chat preflight. Explicit zero is honored. Native Responses has no conversion reserve. |
 | `estimate_image_tokens`, `estimate_margin_percent` | For local counting only: 4096 tokens per image, then 10% extra on the estimated input. Image allowance must be positive; the margin accepts 0 through 100. |
 | `history_users`, `history_prefixes`, `loop_retries` | 128 recent identities, 512 classification prefixes per identity, 512 retry markers. |
@@ -570,18 +570,27 @@ separate check. Leave room for [client-side estimation differences](clients.md#v
 - `max_input_tokens` optionally limits input independently of the total context.
   It requires `context_tokens` and cannot exceed it. The input count including
   any Chat formatting reserve may equal the cap. Larger requests follow the
-  same `retry_context` rules as a full context. For example, `context_tokens: 1.05M`,
+  same compaction and routing rules as a full context. For example, `context_tokens: 1.05M`,
   `max_input_tokens: 272k` and `max_output_tokens: 128k` allow the full 128,000
   output tokens at the input ceiling. Omit the input cap for no separate limit.
   Local counters enforce the estimate including its safety margin, not the
   provider's billed count. They cannot guarantee a particular pricing tier.
 - `context_tokens` requires a positive output cap below the context budget.
   After reserving a worker, llmgw limits output to the remaining space.
-  If there is no room, the gateway releases that slot and tries another
-  eligible worker for the same workload, using its own counter, reserves,
-  effort mapping and limits. Logs identify the switch with `context_retry`.
-  A rejected registration is skipped for the rest of that turn. No input is
-  truncated, no reclassification occurs, and no watchdog attempt is spent.
+  If there is no room or the input cap is exceeded, llmgw first tries
+  [automatic compaction](planning.md#context-compaction) on that worker.
+  By default, eligible tool results and assistant text can be shortened.
+  Each smaller copy must pass a fresh count. By default a provider counter
+  can see the original request plus up to three recounts per worker. Set
+  `planner.compaction.input_recounts: 1` to allow only the initial excerpt
+  pass. Set `planner.compaction.on_input_overflow`
+  to `false` to keep full history on every attempt.
+
+  If the request still cannot fit, `runtime.retry_context` lets llmgw release
+  the slot and try the **original history** on another eligible worker for
+  the same workload, using its own counter, reserves, effort mapping and limits.
+  Logs identify the switch with `context_retry`. A rejected registration is
+  skipped for the rest of that turn. There is no reclassification or watchdog retry.
   Without `context_tokens` a worker remains eligible, but its context cannot
   be verified in advance. Its output cap still applies.
 
@@ -592,8 +601,8 @@ separate check. Leave room for [client-side estimation differences](clients.md#v
   replay stays with the original model. Watchdog retries stay restricted to
   monitored members of the same pool.
 
-  If no eligible alternative remains, including when the remaining models
-  are off schedule or cooling down, the last context check returns HTTP 413
+  If switching is disabled or no eligible alternative remains, including when
+  other models are off schedule or cooling down, the last check returns HTTP 413
   with `context_length_exceeded`. Compact the conversation or send less input.
   Occupied alternatives use the normal queue and can return `gateway_busy`.
   This only retries a failed context preflight, not an oversized HTTP request,

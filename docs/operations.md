@@ -322,7 +322,7 @@ can need different fixes.
 | `status` cannot connect | Start `serve`. Check the listener address and `-c` path in both terminals. A private `cli` session has no HTTP listener. |
 | CLI reports a profile mismatch | Use the same profile and classifier overrides. Approve any [pending reload](#reloading-profiles) before reconnecting. |
 | `401` on the inference port | Supply a current [listener key](security.md#listener-api-keys), not the web console key. |
-| `413` with `context_length_exceeded` | Shorten the history or lower the client's input limit. Check [model budgets](configuration.md#optional-worker-controls), including room for output, tools and image estimates. |
+| `413` with `context_length_exceeded` | No attempted worker could fit the input. Check [compaction settings](planning.md#context-compaction) and [model budgets](configuration.md#optional-worker-controls), then shorten the history or lower the client's input limit. |
 | `413` with a byte limit | Reduce the serialized request, especially inline images. This is `runtime.request_bytes`, not a token limit. |
 | `503` or `429` with `gateway_busy` | Check `error.pool` and `error.reason`. Look for [queue pressure](routing.md#routing-rules), closed schedules or an exhausted [cooldown](configuration.md#cooldowns-and-schedules). |
 | Upstream `429` | Respect the provider's `Retry-After` and check its quota. More gateway slots will not raise that quota. |
@@ -358,6 +358,18 @@ Example output:
   logged `reason`. With `runtime.busy_status: 429`, clients may display
   "Rate limit exceeded". Direct upstream `429` responses keep the
   provider's original status, body and `Retry-After`.
+- `context_compaction` with `trigger=input state=compacting` appears before
+  each pass. `pass=1/3` means the first of up to three passes. The next
+  compaction line for that request and worker reports `state=fit`,
+  `state=over_limit`, `state=failed` (recount error), or `state=skipped`
+  (too little saved to recount). Compare `original_input` with `input`
+  for each successful `recount`.
+  `excerpt_runes` is the text limit for that pass; `saved_bytes` measures
+  JSON bytes saved relative to the original, not tokens. `context_retry`
+  means llmgw switched workers and started again with the full history.
+  A final `413` reports the last count and either the original count and
+  number of recounts, or why compaction was skipped. When protected content
+  alone exceeds the limit, shorten the client history or attachments.
 - A `400` with `error.code: completion_token_limit` means a planner or
   component exhausted its output budget and no recovery remains. This is
   not a content-filter decision. A preceding `output_recovery` line

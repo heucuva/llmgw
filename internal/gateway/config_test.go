@@ -75,8 +75,8 @@ func TestYAMLPlannerUnits(t *testing.T) {
 func TestCompactionProfile(t *testing.T) {
 	config := DefaultConfig()
 	config.Planner.Compaction = CompactionPolicy{
-		Retries: new(0), Methods: []string{compactDuplicates, compactJSON},
-		ExcerptRunes: 512, MinSavingsBytes: 4096, Omission: "[snip]",
+		Retries: new(0), OnInputOverflow: new(true), InputRecounts: 2, Methods: []string{compactDuplicates, compactJSON},
+		ExcerptRunes: 512, InputMinExcerptRunes: 80, MinSavingsBytes: 4096, Omission: "[snip]",
 	}
 	path := filepath.Join(t.TempDir(), "profile.yaml")
 	if err := config.Save(path); err != nil {
@@ -88,8 +88,13 @@ func TestCompactionProfile(t *testing.T) {
 		t.Fatal("compaction profile did not round trip", err)
 	}
 
+	if !*loaded.Planner.Compaction.withDefaults().OnInputOverflow || *(CompactionPolicy{Retries: new(0)}).withDefaults().OnInputOverflow {
+		t.Fatal("an explicit input override must take precedence over the legacy compaction opt-out")
+	}
+
 	for _, invalid := range []CompactionPolicy{
-		{Retries: new(-1)}, {ExcerptRunes: -1}, {MinSavingsBytes: -1}, {Omission: " "},
+		{Retries: new(-1)}, {InputRecounts: -1}, {ExcerptRunes: -1}, {MinSavingsBytes: -1}, {Omission: " "},
+		{InputMinExcerptRunes: -1}, {ExcerptRunes: 32, InputMinExcerptRunes: 33},
 		{Methods: []string{"unknown"}}, {Methods: []string{compactJSON, compactJSON}},
 	} {
 		config.Planner.Compaction = invalid

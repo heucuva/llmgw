@@ -90,6 +90,7 @@ adaptive planner. Set `disabled: true` on the planner pool or remove it with
 
 | Failure | Setting | Default scope |
 | --- | --- | --- |
+| Input exceeds a worker's budget | `planner.compaction.on_input_overflow`, `input_recounts` | Up to 3 compacted recounts per worker per turn |
 | No worker slot for a component | `planner.capacity_recoveries` | 1 recovery per plan |
 | Truncated generation | `planner.output_recoveries` | 1 recovery per plan |
 | Still truncated after recovery | `planner.compaction.retries` | 1 compacted attempt per plan |
@@ -129,17 +130,29 @@ raises token limits or treats a content filter as an output cutoff.
 
 ### Context compaction
 
-If a planner or component still hits the output limit after ordinary
-recovery is exhausted, llmgw tries a smaller
-copy of just that turn's history. The methods run locally in the listed order.
-There is no summarizer call. Only the failed generation is retried, subject to
-normal capacity, context, token and timeout checks. The retry can be billable.
+**Before generation**, llmgw checks the full request first. If it exceeds
+`max_input_tokens` or leaves no room for output in `context_tokens`, llmgw
+tries a smaller copy of that turn's history. This applies to direct Chat and
+Responses requests, planner turns and delegated components. Each pass starts
+from the original history. The gateway recounts a candidate only if it saves
+at least `min_savings_bytes` and is smaller than the last counted copy. It
+uses the same counter, reserves and safety margin. The first copy that fits
+proceeds to generation. If none fits, normal [context routing](configuration.md#optional-worker-controls)
+continues with the original history.
+
+**After generation**, a planner or component that still hits the output
+limit after ordinary recovery can retry that generation with a smaller copy.
+That retry can be billable. Both paths run the methods locally in the listed
+order, without a summarizer call.
 
 ```yaml
 planner:
   capacity_recoveries: 1
   output_recoveries: 1
   compaction:
+    on_input_overflow: true
+    input_recounts: 3
+    input_min_excerpt_runes: 128
     retries: 1
     methods: [json, deduplicate, tool_excerpts, assistant_excerpts]
     excerpt_runes: 2048
@@ -152,18 +165,32 @@ planner:
   to an earlier call ID. Arguments, calls and result IDs stay paired.
 - `tool_excerpts` and `assistant_excerpts` keep the beginning and end of long
   results and earlier assistant prose. `excerpt_runes` is the total number of
-  retained characters per result, excluding the omission marker. To avoid
+  retained characters per text part, excluding the omission marker. To avoid
   dropping middle sections, use `methods: [json, deduplicate]`.
 
 User, system and developer messages, images, tool definitions, assistant
 tool calls and provider replay are preserved. The encrypted transcript and
 file cache retain full results. Later turns use the full history again.
-`retries` is a plan-wide budget across all components, handoffs and checkpoints,
-with at most one compacted attempt for a given turn. If there is too little
-to shrink, LLMGW returns the original error without another generation.
-Set `compaction.retries: 0` to disable this fallback; set both budgets to
-zero to fail immediately. Compaction can free context space, but cannot
-increase a client or provider output cap. It does not apply to direct requests.
+
+- `on_input_overflow` defaults to `true` unless `retries` is zero. Set it
+  explicitly to enable or disable input compaction independently. A recount
+  spends no output recovery or generation retry budget.
+- `input_recounts` limits passes per worker, excluding the original count.
+  Set it to `1` for the original fixed-size pass. With the default `3`, the
+  first pass uses `excerpt_runes`. The next halves the longest eligible text
+  length, capped at the previous excerpt size before halving. This also works
+  when many short results together exceed the budget. The last pass uses
+  `input_min_excerpt_runes`. For long results the default sequence is 2,048,
+  1,024, then 128 characters. If a recount does not reduce the token count,
+  the gateway stops trying that worker.
+- `input_min_excerpt_runes` sets the smallest input excerpt, counting both
+  ends together. It defaults to `128` or `excerpt_runes`, whichever is
+  smaller. Set a positive value no larger than `excerpt_runes`. This does
+  not enable excerpt methods that you excluded from `methods`.
+- `retries` limits compacted **output** retries across the whole plan,
+  including components, handoffs and checkpoints, with at most one per turn.
+  Set it to `0` to disable that fallback. Direct requests never retry a
+  truncated generation. Compaction never raises a client or model token cap.
 
 ## How a turn works
 

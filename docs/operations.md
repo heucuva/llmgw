@@ -543,9 +543,17 @@ Example output:
 - Each `generation` line identifies one planner or component call under that
   request ID. `elapsed` measures the upstream call and response handling,
   excluding classification, capacity waits and token preflight. `slot_wait`
-  measures the separate wait for a resumed worker. `upstream_status=0` means
-  no response was received. Model calls can overlap. The gateway buffers
-  planned results before replying, so `first_byte` can be close to `total`.
+  measures the separate wait for a resumed worker. Model calls can overlap.
+  The gateway buffers planned results before replying, so `first_byte` can
+  be close to `total`.
+- For `upstream_status=0`, the HTTP client did not return a usable response.
+  Check the matching `failed` line for a `cause` such as `missing_api_key`,
+  `redirect_rejected`, `dns`, `dial`, `tls_certificate`, `timeout` or
+  `connection_closed`. The log omits raw transport errors. An upstream
+  `200` can still end in a client `502`: `cause=invalid_stream` means a
+  watched reply was incomplete, invalid, oversized or contained an error.
+  A recognized budget error in a stream uses the same `insufficient_quota`
+  handling as an HTTP rejection.
 - `in` and `out` are provider token counts. `avg_out` divides output tokens by
   `elapsed` on a generation line or total gateway time on a direct request's
   `done` line. `prefill` and `decode` appear only when the provider supplies

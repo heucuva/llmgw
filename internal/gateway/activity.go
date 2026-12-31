@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -102,10 +104,48 @@ func readProviderFailure(body io.Reader, limit int64) (providerFailure, io.Reade
 	return parseProviderFailure(data), replay
 }
 
+func upstreamRequestCause(err error) string {
+	var dns *net.DNSError
+	var certificate *tls.CertificateVerificationError
+	var network net.Error
+	var operation *net.OpError
+	var request *url.Error
+	switch {
+	case errors.Is(err, errInsufficientQuota):
+		return quotaCode
+	case errors.Is(err, errMissingUpstreamKey):
+		return "missing_api_key"
+	case errors.Is(err, errUpstreamRedirect):
+		return "redirect_rejected"
+	case errors.Is(err, errWatchStream):
+		return "invalid_stream"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.As(err, &dns):
+		return "dns"
+	case errors.As(err, &certificate):
+		return "tls_certificate"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &network) && network.Timeout():
+		return "timeout"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "connection_closed"
+	case errors.As(err, &operation):
+		switch operation.Op {
+		case "dial", "read", "write", "proxyconnect":
+			return operation.Op
+		}
+		return "network"
+	case errors.As(err, &request):
+		return "http_client"
+	default:
+		return "unknown"
+	}
+}
+
 func (worker Endpoint) upstreamFailure(api string, response *http.Response, cause error) error {
 	reason := fmt.Sprintf("model %q %s", worker.Name, api)
 	if response == nil {
-		return worker.failure(cause, reason+" request failed")
+		return worker.failure(cause, reason+" request failed cause="+upstreamRequestCause(cause))
 	}
 
 	reason += fmt.Sprintf(" returned HTTP %d", response.StatusCode)

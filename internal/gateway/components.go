@@ -201,12 +201,16 @@ func (gateway *router) generateTurn(ctx context.Context, selected reservation, r
 		Usage   *tokenUsage
 		Timings *modelTimings
 	}
-	var upstreamStatus int
 	completed := false
 	start := time.Now()
 	response, err := gateway.postGeneration(ctx, selected, api, body, request.budget.limit, activity)
 	if errors.Is(err, ErrBusy) {
 		return planTurn{}, http.StatusServiceUnavailable, err
+	}
+
+	var upstreamStatus int
+	if response != nil {
+		upstreamStatus = response.StatusCode
 	}
 
 	defer func() {
@@ -220,7 +224,6 @@ func (gateway *router) generateTurn(ctx context.Context, selected reservation, r
 	}()
 
 	if err == errReasoningStalled || err == errResponseLoop {
-		upstreamStatus = http.StatusOK
 		return planTurn{}, http.StatusUnprocessableEntity, err
 	}
 
@@ -229,7 +232,6 @@ func (gateway *router) generateTurn(ctx context.Context, selected reservation, r
 	}
 	defer response.Body.Close()
 
-	upstreamStatus = response.StatusCode
 	if response.StatusCode != http.StatusOK {
 		err := fmt.Errorf("model %q returned HTTP %d", worker.Name, response.StatusCode)
 		return planTurn{}, http.StatusBadGateway, worker.upstreamFailure(api, response, err)

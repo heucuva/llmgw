@@ -75,7 +75,7 @@ func (gateway *router) postGeneration(ctx context.Context, selected reservation,
 	defer response.Body.Close()
 	data, err := reply.read(response, api, stream, gateway.workers.runtime)
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return response, ctx.Err()
 	}
 
 	if reply.reasoningWatch != nil && reply.warned {
@@ -92,7 +92,7 @@ func (gateway *router) postGeneration(ctx context.Context, selected reservation,
 	}
 
 	if err != nil {
-		return nil, err
+		return response, err
 	}
 
 	response.Body = io.NopCloser(bytes.NewReader(data))
@@ -386,8 +386,9 @@ func (reply *watchedReply) read(response *http.Response, api string, stream bool
 		data := []byte(event.Data)
 		if api == ResponsesAPI {
 			var part struct {
-				Type string
-				Item struct {
+				Type  string
+				Error *json.RawMessage
+				Item  struct {
 					Type string
 				}
 				Delta    json.RawMessage
@@ -397,6 +398,15 @@ func (reply *watchedReply) read(response *http.Response, api string, stream bool
 				return nil, errWatchStream
 			}
 
+			if event.Type == "error" || part.Type == "error" || part.Error != nil {
+				if parseProviderFailure(data).insufficientQuota() {
+					return nil, errInsufficientQuota
+				}
+
+				return nil, errWatchStream
+			}
+
+			part.Type = cmp.Or(part.Type, event.Type)
 			reply.progress.responseOutput(part.Type, part.Item.Type)
 			switch part.Type {
 			case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
@@ -424,12 +434,6 @@ func (reply *watchedReply) read(response *http.Response, api string, stream bool
 						return nil, err
 					}
 				}
-			case "error":
-				if parseProviderFailure(data).insufficientQuota() {
-					return nil, errInsufficientQuota
-				}
-
-				return nil, errWatchStream
 			}
 
 			continue

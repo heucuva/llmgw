@@ -1,15 +1,53 @@
 package gateway
 
 import (
+	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"testing/iotest"
 	"time"
 )
+
+func TestUpstreamRequestFailure(t *testing.T) {
+	worker := Endpoint{Name: "planner"}
+	for _, test := range []struct {
+		cause error
+		want  string
+	}{
+		{fmt.Errorf("%w private", errMissingUpstreamKey), "missing_api_key"},
+		{errUpstreamRedirect, "redirect_rejected"},
+		{errWatchStream, "invalid_stream"},
+		{context.Canceled, "canceled"},
+		{context.DeadlineExceeded, "timeout"},
+		{&net.OpError{Op: "dial", Err: &net.DNSError{Name: "private.invalid"}}, "dns"},
+		{&tls.CertificateVerificationError{Err: errors.New("private")}, "tls_certificate"},
+		{&net.OpError{Op: "dial", Err: errors.New("private")}, "dial"},
+		{&net.OpError{Op: "private", Err: errors.New("private")}, "network"},
+		{&url.Error{Op: "Post", URL: "https://private.invalid", Err: io.EOF}, "connection_closed"},
+		{&url.Error{Op: "Post", URL: "https://private.invalid", Err: errors.New("private")}, "http_client"},
+		{errors.New("private detail"), "unknown"},
+	} {
+		err := worker.upstreamFailure(ResponsesAPI, nil, test.cause)
+		var failure *routeFailure
+		if !errors.As(err, &failure) || !errors.Is(err, test.cause) {
+			t.Fatalf("lost original failure: %v", err)
+		}
+
+		if want := `model "planner" responses request failed cause=` + test.want; failure.reason != want {
+			t.Errorf("got %q, want %q", failure.reason, want)
+		}
+	}
+}
 
 func TestRequestStreamUsage(t *testing.T) {
 	for _, test := range []struct{ input, want string }{

@@ -33,6 +33,11 @@ const (
 	maxRequestSize = 16 << 20
 )
 
+var (
+	errMissingUpstreamKey = errors.New("missing API key environment variable")
+	errUpstreamRedirect   = errors.New("upstream redirect rejected")
+)
+
 var client = &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -63,7 +68,7 @@ func (target Endpoint) post(ctx context.Context, api string, payload any) (*http
 	if target.KeyEnv != "" {
 		key := os.Getenv(target.KeyEnv)
 		if key == "" {
-			return nil, fmt.Errorf("missing API key environment variable %s", target.KeyEnv)
+			return nil, fmt.Errorf("%w %s", errMissingUpstreamKey, target.KeyEnv)
 		}
 
 		request.Header.Set("Authorization", "Bearer "+key)
@@ -80,7 +85,7 @@ func (target Endpoint) post(ctx context.Context, api string, payload any) (*http
 
 	if response.StatusCode >= http.StatusMultipleChoices && response.StatusCode < http.StatusBadRequest {
 		response.Body.Close()
-		return nil, errors.New("upstream redirect rejected")
+		return nil, errUpstreamRedirect
 	}
 
 	return response, nil

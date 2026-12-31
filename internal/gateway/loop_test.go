@@ -512,10 +512,23 @@ func TestWatchedReply(t *testing.T) {
 	for _, test := range []struct{ api, event string }{
 		{ChatAPI, `{"error":{"code":"insufficient_quota","message":"private"}}`},
 		{ResponsesAPI, `{"type":"error","code":"insufficient_quota","message":"private"}`},
+		{ResponsesAPI, `{"error":{"type":"budget_exceeded","code":"user_budget_exceeded","message":"private"}}`},
 		{ResponsesAPI, `{"type":"response.failed","response":{"error":{"code":"insufficient_quota"}}}`},
 	} {
 		if data, err := read(test.api, "data: "+test.event+"\n\n", false); err != errInsufficientQuota || len(data) != 0 {
 			t.Fatalf("%s lost streamed quota failure: %v", test.api, err)
+		}
+	}
+
+	for _, test := range []struct {
+		event string
+		want  error
+	}{
+		{`{"code":"user_budget_exceeded","message":"private"}`, errInsufficientQuota},
+		{`{"error":{"code":"rate_limit_exceeded","message":"private"}}`, errWatchStream},
+	} {
+		if data, err := read(ResponsesAPI, "event: error\ndata: "+test.event+"\n\n", false); err != test.want || len(data) != 0 {
+			t.Errorf("unexpected Responses error event result: %s %v", data, err)
 		}
 	}
 

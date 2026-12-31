@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -952,6 +953,49 @@ func TestAgentPlannerBudgetExceeded(t *testing.T) {
 	body := out.Body.String()
 	if out.Code != http.StatusPaymentRequired || !strings.Contains(body, `"code":"insufficient_quota"`) || !strings.Contains(body, `"retryable":false`) || strings.Contains(body, "private") {
 		t.Fatalf("expected sanitized planner quota error, got HTTP %d %s", out.Code, body)
+	}
+}
+
+func TestAgentPlannerUpstreamStreamFailure(t *testing.T) {
+	for _, test := range []struct {
+		name, data, cause string
+		status            int
+	}{
+		{"budget", `{"error":{"type":"budget_exceeded","code":"user_budget_exceeded","message":"private"}}`, quotaCode, http.StatusPaymentRequired},
+		{"truncated", `{"type":"response.created","response":{"id":"private"}}`, "invalid_stream", http.StatusBadGateway},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			handler, auth := adaptivePlannerHandler(t, ResponsesAPI, func(out http.ResponseWriter, req *http.Request) {
+				var request struct{ Stream bool }
+				if req.URL.Path != "/coordinator/"+ResponsesAPI || json.NewDecoder(req.Body).Decode(&request) != nil || !request.Stream {
+					t.Error("expected a streaming planner request")
+				}
+
+				out.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(out, "data: %s\n\n", test.data)
+			}, func(config *Config) {
+				config.Planner.StreamProgress = new(false)
+			})
+			var logs strings.Builder
+			handler.router.options.Logger = log.New(&logs, "", 0)
+			out := workflowPost(handler, auth, ResponsesAPI, map[string]any{
+				"input":  "inspect",
+				"tools":  []map[string]string{{"type": "function", "name": "runSubagent"}},
+				"stream": true,
+			}, nil)
+			body := out.Body.String()
+			if out.Code != test.status || strings.Contains(body+logs.String(), "private") {
+				t.Fatalf("unexpected planner response: HTTP %d %s\n%s", out.Code, body, logs.String())
+			}
+
+			if test.status == http.StatusPaymentRequired && (!strings.Contains(body, `"code":"insufficient_quota"`) || !strings.Contains(body, `"retryable":false`)) {
+				t.Fatalf("missing non-retryable quota response: %s", body)
+			}
+
+			if !strings.Contains(logs.String(), "upstream_status=200 ") || !strings.Contains(logs.String(), "cause="+test.cause) {
+				t.Errorf("missing upstream status or cause: %s", logs.String())
+			}
+		})
 	}
 }
 

@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"os"
 	"sync"
 	"time"
 
@@ -28,7 +27,7 @@ func WatchProfile(handler *Handler, path string, override func(*Config) error, n
 }
 
 func (profiles *Profiles) read() ([]byte, string) {
-	data, err := os.ReadFile(profiles.path)
+	data, err := readProfileFile(profiles.path)
 	if err != nil {
 		return nil, "missing"
 	}

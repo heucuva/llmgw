@@ -3034,6 +3034,8 @@ func TestProviderQuota(t *testing.T) {
 	}{
 		{402, "private billing message"},
 		{429, `{"error":{"type":"insufficient_quota","code":null,"message":"private"}}`},
+		{429, `{"error":{"type":"budget_exceeded","code":null,"message":"private"}}`},
+		{429, `{"error":{"code":"user_budget_exceeded","message":"private"}}`},
 		{400, `{"error":{"type":"invalid_request_error","code":"billing_hard_limit_reached"}}`},
 	} {
 		server := testGateway(t, func(out http.ResponseWriter, req *http.Request) {

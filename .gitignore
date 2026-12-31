@@ -30,3 +30,4 @@
 .llmgw-*
 *.runs/
 planner-v1/
+.vscode/

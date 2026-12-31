@@ -932,6 +932,29 @@ func TestAdaptiveEditStream(t *testing.T) {
 	}
 }
 
+func TestAgentPlannerBudgetExceeded(t *testing.T) {
+	handler, auth := adaptivePlannerHandler(t, ResponsesAPI, func(out http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/coordinator/"+ResponsesAPI {
+			t.Errorf("unexpected endpoint: %s", req.URL.Path)
+		}
+
+		out.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprint(out, `{"error":{"type":"budget_exceeded","code":"user_budget_exceeded","message":"private account data"}}`)
+	}, func(config *Config) {
+		config.Planner.StreamProgress = new(false)
+	})
+
+	out := workflowPost(handler, auth, ResponsesAPI, map[string]any{
+		"input":  "inspect",
+		"tools":  []map[string]string{{"type": "function", "name": "runSubagent"}},
+		"stream": true,
+	}, nil)
+	body := out.Body.String()
+	if out.Code != http.StatusPaymentRequired || !strings.Contains(body, `"code":"insufficient_quota"`) || !strings.Contains(body, `"retryable":false`) || strings.Contains(body, "private") {
+		t.Fatalf("expected sanitized planner quota error, got HTTP %d %s", out.Code, body)
+	}
+}
+
 func TestAgentQuotaStream(t *testing.T) {
 	for _, api := range []string{ChatAPI, ResponsesAPI} {
 		t.Run(api, func(t *testing.T) {

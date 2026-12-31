@@ -67,7 +67,8 @@ func (failure providerFailure) code() string {
 func (failure providerFailure) insufficientQuota() bool {
 	for _, identifier := range []string{failure.code(), failure.Type} {
 		switch identifier {
-		case quotaCode, "billing_hard_limit_reached", "insufficient_credits", "credits_exhausted":
+		case quotaCode, "billing_hard_limit_reached", "insufficient_credits", "credits_exhausted",
+			"budget_exceeded", "user_budget_exceeded":
 			return true
 		}
 	}

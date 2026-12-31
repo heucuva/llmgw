@@ -427,7 +427,7 @@ can need different fixes.
 | `413` with `context_length_exceeded` | No attempted worker could fit the input. Check [compaction settings](planning.md#context-compaction) and [model budgets](configuration.md#optional-worker-controls), then shorten the history or lower the client's input limit. |
 | `413` with a byte limit | Reduce the serialized request, especially inline images. This is `runtime.request_bytes`, not a token limit. |
 | `503` or `429` with `gateway_busy` | Check `error.pool` and `error.reason`. Look for [queue pressure](routing.md#routing-rules), closed schedules or an exhausted [cooldown](configuration.md#cooldowns-and-schedules). |
-| `402` or `429` with `insufficient_quota` | Check the upstream provider's credit balance, billing limits and project budget. Stop automatic retries until billing is resolved. [Streaming clients](clients.md#provider-credits) can receive this code after HTTP `200`. |
+| `402` or `429` with `insufficient_quota` | Check the upstream provider's credit balance, billing limits and user or project budget. Stop automatic retries until the limit resets or is raised. [Streaming clients](clients.md#provider-credits) can receive this code after HTTP `200`. |
 | Temporary upstream `429` | Respect the provider's `Retry-After` and check its rate limits. More gateway slots will not raise those limits. |
 | `404` from `responses/input_tokens` | The worker may not implement provider counting. Choose a [local token counter](configuration.md#optional-worker-controls) for that model. |
 | `400` with `completion_token_limit` | Inspect the generation's `limit`, `limited_by` and reasoning usage. Reduce the task or adjust the relevant output budget. |
@@ -462,8 +462,9 @@ Example output:
   "Rate limit exceeded". Direct upstream rate limits keep the provider's
   original status, body and `Retry-After`.
 - Provider HTTP `402` or an explicit error code or type of `insufficient_quota`,
-  `billing_hard_limit_reached`, `insufficient_credits` or `credits_exhausted`
-  identifies a billing failure. The gateway uses `runtime.quota_message`
+  `billing_hard_limit_reached`, `insufficient_credits`, `credits_exhausted`,
+  `budget_exceeded` or `user_budget_exceeded` identifies a billing or budget
+  limit. The gateway uses `runtime.quota_message`
   instead of forwarding the provider's private error text. A `429` alone
   does not identify exhausted credits.
 - `context_compaction` with `trigger=input state=compacting` appears before

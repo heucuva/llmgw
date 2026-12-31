@@ -33,7 +33,7 @@ func adaptivePlannerHandler(t *testing.T, plannerAPI string, upstream http.Handl
 	t.Helper()
 	server := httptest.NewServer(upstream)
 	t.Cleanup(server.Close)
-	config := DefaultConfig()
+	config := workloadOnlyConfig()
 	store := testVault(t, &config)
 	config.Model("classifier").BaseURL = server.URL + "/classify"
 	config.Model(DefaultName).BaseURL = server.URL + "/small"
@@ -198,7 +198,7 @@ func TestAdaptiveClients(t *testing.T) {
 			var coordinations, classifications, builds, reviews atomic.Int32
 			var assignment atomic.Value
 			var simple atomic.Bool
-			handler, auth := adaptiveHandler(t, func(out http.ResponseWriter, req *http.Request) {
+			handler, auth := adaptivePlannerHandler(t, ChatAPI, func(out http.ResponseWriter, req *http.Request) {
 				if strings.HasPrefix(req.URL.Path, "/classify/") {
 					label := Complex
 					if simple.Load() {
@@ -296,6 +296,8 @@ func TestAdaptiveClients(t *testing.T) {
 					}
 					reply("private critique")
 				}
+			}, func(config *Config) {
+				config.Router.Rules = []decision.Rule[string]{}
 			})
 
 			field := "messages"
@@ -385,12 +387,13 @@ func TestAdaptiveClients(t *testing.T) {
 				}
 			}
 
-			if !strings.Contains(final, "verified final") || builds.Load() != 1 || reviews.Load() != 1 || classifications.Load() != 4 {
+			if !strings.Contains(final, "verified final") || builds.Load() != 1 || reviews.Load() != 1 || classifications.Load() != 1 {
 				t.Fatalf("wrong workflow: %s; classifications=%d builds=%d reviews=%d", final, classifications.Load(), builds.Load(), reviews.Load())
 			}
 			simple.Store(true)
+			before := classifications.Load()
 			post([]planTurn{user}, false, directFlow)
-			if classifications.Load() != 5 || coordinations.Load() != 4 {
+			if classifications.Load()-before != 1 || coordinations.Load() != 4 {
 				t.Fatal("direct request classified twice or started a planner")
 			}
 		})
@@ -439,6 +442,9 @@ func TestQueuedToolCalls(t *testing.T) {
 			}, func(config *Config) {
 				config.Planner.MaxCalls = 2
 				config.Planner.MaxQueuedCalls = 2
+				config.Workflows = map[string]WorkflowDefinition{agentWorkflow: {
+					ClientDelegation: new(true), Steps: []WorkflowStep{{Name: "plan", Type: plannerPool}},
+				}}
 			})
 
 			user := textTurn("user", "run the three tasks")
@@ -523,12 +529,26 @@ func TestQueuedWorkerCalls(t *testing.T) {
 		case "classify":
 			fmt.Fprint(out, `{"choices":[{"message":{"content":"{\"workload\":\"standard\"}"}}]}`)
 		case "coordinator":
-			if coordinator.Add(1) == 1 {
-				sendPlan(out, ResponsesAPI, false, planTurn{ToolCalls: []functionCall{
-					adaptiveCall("progress", "manage_todo_list", `{"todoList":[]}`),
-					adaptiveCall("delegate", "llmgw_delegate", `{"task":"inspect both","role":"implementation"}`),
-				}})
+			if coordinator.Add(1) != 1 {
+				t.Error("resumed workflow returned to the initial planner")
 				return
+			}
+
+			fmt.Fprint(out, `{"status":"completed","output":[{"type":"reasoning","encrypted_content":"private-plan"},{"type":"function_call","call_id":"progress","name":"manage_todo_list","arguments":"{\"todoList\":[]}"},{"type":"function_call","call_id":"delegate","name":"llmgw_delegate","arguments":"{\"task\":\"inspect both\",\"role\":\"implementation\"}"}]}`)
+		case "critic":
+			coordinator.Add(1)
+			var body struct {
+				Input     json.RawMessage
+				Reasoning struct{ Effort string }
+			}
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				t.Error(err)
+				return
+			}
+
+			input := string(body.Input)
+			if req.URL.Path != "/critic/"+ResponsesAPI || body.Reasoning.Effort != "low" || strings.Contains(input, "private-plan") || !strings.Contains(input, "inspected") || !strings.Contains(input, "output0") {
+				t.Error("follow-up lost the Responses route, mapped effort or public evidence, or replayed private planner reasoning")
 			}
 
 			sendPlan(out, ResponsesAPI, false, textTurn("assistant", "finished"))
@@ -556,7 +576,12 @@ func TestQueuedWorkerCalls(t *testing.T) {
 	}, func(config *Config) {
 		config.Planner.Workflows = map[Workload]string{Standard: parallelFlow}
 		config.Planner.MaxCalls, config.Planner.MaxQueuedCalls = 1, 1
+		config.Planner.FollowupWorkload = Complex
 		config.Model("builder").PlanningAPI = ResponsesAPI
+		config.Model("critic").PlanningAPI = ResponsesAPI
+		config.Model("critic").DisableChatTools = true
+		config.Model("critic").ReasoningEfforts = []string{"low"}
+		config.Pool("complex").ReasoningEffortMap = map[string]string{"default": "low"}
 	})
 
 	tools := []any{map[string]string{"type": "function", "name": "manage_todo_list"}, map[string]string{"type": "function", "name": "inspect"}}
@@ -907,6 +932,43 @@ func TestAdaptiveEditStream(t *testing.T) {
 	}
 }
 
+func TestAgentQuotaStream(t *testing.T) {
+	for _, api := range []string{ChatAPI, ResponsesAPI} {
+		t.Run(api, func(t *testing.T) {
+			handler, auth := adaptiveHandler(t, func(out http.ResponseWriter, req *http.Request) {
+				switch strings.Split(req.URL.Path, "/")[1] {
+				case "coordinator":
+					workflowReply(out, "", adaptiveCall("one", "llmgw_delegate", `{"id":"inspect","task":"inspect","title":"Inspect","role":"research"}`))
+				case "small":
+					out.WriteHeader(http.StatusTooManyRequests)
+					fmt.Fprint(out, `{"error":{"type":"insufficient_quota","message":"private account data"}}`)
+				default:
+					t.Errorf("unexpected endpoint: %s", req.URL.Path)
+				}
+			})
+
+			body := map[string]any{"stream": true}
+			if api == ResponsesAPI {
+				body["input"] = "inspect"
+				body["tools"] = []map[string]string{{"type": "function", "name": "runSubagent"}}
+			} else {
+				body["messages"] = []planTurn{textTurn("user", "inspect")}
+				body["tools"] = []planTool{{Type: "function", Function: functionSpec{Name: "runSubagent"}}}
+			}
+
+			out := workflowPost(handler, auth, api, body, nil)
+			stream := out.Body.String()
+			if out.Code != http.StatusOK || !strings.Contains(stream, ": llmgw stage=") || strings.Count(stream, `"code":"insufficient_quota"`) != 1 || !strings.Contains(stream, `"retryable":false`) {
+				t.Fatalf("missing quota error after progress: HTTP %d %s", out.Code, stream)
+			}
+
+			if strings.Contains(stream, "private") || strings.Contains(stream, "[DONE]") || strings.Contains(stream, "response.completed") || (api == ResponsesAPI) != strings.Contains(stream, "event: error") {
+				t.Fatalf("invalid terminal quota event: %s", stream)
+			}
+		})
+	}
+}
+
 func TestAdaptiveDirectOverride(t *testing.T) {
 	handler, auth := adaptiveHandler(t, func(out http.ResponseWriter, req *http.Request) {
 		switch strings.Split(req.URL.Path, "/")[1] {
@@ -967,7 +1029,7 @@ func TestAdaptiveDelegationRetry(t *testing.T) {
 				}
 
 				last := body.Messages[len(body.Messages)-1]
-				if !strings.HasPrefix(req.URL.Path, "/coordinator/") {
+				if strings.HasPrefix(req.URL.Path, "/small/") {
 					workers.Add(1)
 					if !strings.Contains(turnText(last), `"task":"corrected"`) || !strings.Contains(turnText(last), `"source":"planner/2/1"`) {
 						t.Error("worker received a rejected task or the wrong source")
@@ -975,6 +1037,15 @@ func TestAdaptiveDelegationRetry(t *testing.T) {
 
 					sendPlan(out, ChatAPI, false, textTurn("assistant", "done"))
 					return
+				}
+
+				expected := "/critic/"
+				if attempts.Load() == 0 {
+					expected = "/coordinator/"
+				}
+
+				if !strings.HasPrefix(req.URL.Path, expected) {
+					t.Errorf("unexpected delegation route: %s", req.URL.Path)
 				}
 
 				if last.Role == "tool" {
@@ -1002,6 +1073,7 @@ func TestAdaptiveDelegationRetry(t *testing.T) {
 				sendPlan(out, ChatAPI, false, planTurn{Role: "assistant", ToolCalls: calls})
 			})
 			handler.router.planning.ComponentBytes = 100
+			handler.router.planning.FollowupWorkload = Complex
 			handler.router.planning.DelegationRetryPrompt = "correct this batch"
 			if test.retries != nil {
 				handler.router.planning.DelegationRetries = test.retries
@@ -1015,9 +1087,17 @@ func TestAdaptiveDelegationRetry(t *testing.T) {
 				t.Fatalf("unexpected attempts or leaked call: %d, %s", attempts.Load(), out.Body)
 			}
 
+			if test.attempts > 1 && (out.Header().Get(WorkloadHeader) != string(Complex) || out.Header().Get(PoolHeader) != string(Complex) || out.Header().Get(EndpointHeader) != "critic") {
+				t.Fatalf("incorrect follow-up route: %v", out.Header())
+			}
+
 			for _, pool := range handler.Status().Pools {
-				if pool.Name == plannerPool && pool.Members[0].Retries != int64(test.attempts-1) {
-					t.Fatalf("planner retry count: %+v", pool.Members[0])
+				if pool.Name == plannerPool && (pool.Members[0].Calls != 1 || pool.Members[0].Retries != 0) {
+					t.Fatalf("unexpected initial planner usage: %+v", pool.Members[0])
+				}
+
+				if pool.Name == string(Complex) && pool.Members[0].Retries != int64(test.attempts-1) {
+					t.Fatalf("follow-up retry count: %+v", pool.Members[0])
 				}
 			}
 

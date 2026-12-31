@@ -9,40 +9,50 @@ import (
 	"maps"
 	"net/http"
 	"slices"
-	"sync"
 	"time"
+
+	"github.com/heucuva/llmgw/internal/pipeline"
+	"github.com/heucuva/llmgw/internal/workflow/inference"
 )
 
 type component struct {
-	Source   *assignmentRef  `json:"source,omitempty"`
-	Retry    *assignmentRef  `json:"retry,omitempty"`
-	ID       string          `json:"id,omitempty"`
-	Parent   string          `json:"parent,omitempty"`
-	Role     string          `json:"role,omitempty"`
-	Depends  []string        `json:"depends_on,omitempty"`
-	Criteria string          `json:"criteria,omitempty"`
-	Title    string          `json:"title,omitempty"`
-	CallID   string          `json:"call_id"`
-	Messages []planTurn      `json:"messages"`
-	Replay   responseHistory `json:"replay,omitzero"`
-	Pool     string          `json:"pool"`
-	Worker   string          `json:"worker"`
-	Work     Workload        `json:"workload"`
-	Done     bool            `json:"done"`
-	Failed   bool            `json:"failed,omitempty"`
-	Stalls   int             `json:"reasoning_stalls,omitempty"`
-	Paging   readSequence    `json:"paging,omitzero"`
+	Static     bool            `json:"static,omitempty"`
+	Source     *assignmentRef  `json:"source,omitempty"`
+	Retry      *assignmentRef  `json:"retry,omitempty"`
+	ID         string          `json:"id,omitempty"`
+	Parent     string          `json:"parent,omitempty"`
+	Role       string          `json:"role,omitempty"`
+	Depends    []string        `json:"depends_on,omitempty"`
+	Criteria   string          `json:"criteria,omitempty"`
+	Title      string          `json:"title,omitempty"`
+	CallID     string          `json:"call_id"`
+	Messages   []planTurn      `json:"messages"`
+	Replay     responseHistory `json:"replay,omitzero"`
+	TargetPool string          `json:"target_pool,omitempty"`
+	Pool       string          `json:"pool"`
+	Worker     string          `json:"worker"`
+	Work       Workload        `json:"workload"`
+	Done       bool            `json:"done"`
+	Failed     bool            `json:"failed,omitempty"`
+	Stalls     int             `json:"reasoning_stalls,omitempty"`
+	Paging     readSequence    `json:"paging,omitzero"`
+
+	running bool
 }
 
 type pendingCall struct {
-	Component int          `json:"component"`
-	Call      functionCall `json:"call"`
-	Joined    []string     `json:"joined,omitempty"`
-	ReadAt    time.Time    `json:"read_at,omitzero"`
-	coveredBy int
+	Notification bool         `json:"notification,omitempty"`
+	Component    int          `json:"component"`
+	Call         functionCall `json:"call"`
+	Joined       []string     `json:"joined,omitempty"`
+	ReadAt       time.Time    `json:"read_at,omitzero"`
+	coveredBy    int
 }
 
 type planState struct {
+	todo               string
+	Run                *workflowRun `json:"run,omitempty"`
+	flow               *compiledWorkflow
 	Work               Workload                   `json:"workload,omitempty"`
 	Category           string                     `json:"category,omitempty"`
 	Delegated          bool                       `json:"delegated,omitempty"`
@@ -63,6 +73,7 @@ type planState struct {
 	OutputRecoveries   int                        `json:"output_recoveries,omitempty"`
 	Compactions        int                        `json:"compactions,omitempty"`
 	Checkpoint         bool                       `json:"checkpoint,omitempty"`
+	CheckpointReply    string                     `json:"checkpoint_reply,omitempty"`
 	UntilDone          bool                       `json:"until_done,omitempty"`
 	Goal               string                     `json:"goal,omitempty"`
 	Lookups            int                        `json:"lookups,omitempty"`
@@ -88,6 +99,14 @@ func (policy planningPolicy) callLimit(options map[string]json.RawMessage) int {
 	}
 
 	return policy.MaxCalls
+}
+
+func (policy planningPolicy) batchLimit(options map[string]json.RawMessage, calls []functionCall, private bool) int {
+	if private && !slices.ContainsFunc(calls, func(call functionCall) bool { return call.Function.Name != "llmgw_delegate" }) {
+		return policy.MaxCalls
+	}
+
+	return policy.callLimit(options)
 }
 
 func (policy planningPolicy) retryToolCalls(ctx context.Context, err error, retries int, worker Endpoint, activity *requestLog) bool {
@@ -178,6 +197,7 @@ func (gateway *router) generateTurn(ctx context.Context, selected reservation, r
 	worker := selected.worker
 	api, body := request.api, request.body
 	var metrics struct {
+		Error   *providerFailure
 		Usage   *tokenUsage
 		Timings *modelTimings
 	}
@@ -221,7 +241,10 @@ func (gateway *router) generateTurn(ctx context.Context, selected reservation, r
 		return planTurn{}, http.StatusBadGateway, planFailure("invalid or oversized planner model response")
 	}
 
-	_ = json.Unmarshal(data, &metrics)
+	if json.Unmarshal(data, &metrics) == nil && metrics.Error != nil && metrics.Error.insufficientQuota() {
+		return planTurn{}, http.StatusPaymentRequired, worker.failure(errInsufficientQuota, quotaCode)
+	}
+
 	var turn planTurn
 	if api == ResponsesAPI {
 		turn, err = responsesPlanTurn(data)
@@ -275,7 +298,7 @@ func (gateway *router) generateTurn(ctx context.Context, selected reservation, r
 		return planTurn{}, http.StatusBadGateway, planFailure("model returned neither text nor a tool call")
 	}
 
-	maxCalls := gateway.planning.callLimit(body)
+	maxCalls := gateway.planning.batchLimit(body, turn.ToolCalls, needs.privateDelegation && !needs.toolCallRetry)
 	if len(turn.ToolCalls) > maxCalls {
 		if body["tools"] == nil || string(body["tool_choice"]) == `"none"` {
 			return planTurn{}, http.StatusBadGateway, planFailure("model requested tools when disabled")
@@ -309,6 +332,11 @@ func (gateway *router) generateTurn(ctx context.Context, selected reservation, r
 }
 
 func (gateway *router) runComponent(ctx context.Context, owner string, plan *planState, part *component, messages []planTurn, compacted bool, activity requestLog) (int, error) {
+	if plan.flow != nil && plan.flow.TaskTimeout != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(*plan.flow.TaskTimeout))
+		defer cancel()
+	}
 	if parent := taskProgress(ctx); parent != nil {
 		var done func()
 		ctx, done = parent.worker(ctx)
@@ -316,7 +344,9 @@ func (gateway *router) runComponent(ctx context.Context, owner string, plan *pla
 	}
 
 	tools := plan.Tools
-	if plan.Workflow != "" {
+	if part.Static {
+		tools = nil
+	} else if plan.Workflow != "" {
 		tools = slices.DeleteFunc(slices.Clone(tools), func(tool planTool) bool {
 			return gateway.planning.ClientTools[tool.Function.Name] != ""
 		})
@@ -339,6 +369,21 @@ func (gateway *router) runComponent(ctx context.Context, owner string, plan *pla
 
 	needs.identity = owner
 	needs.role = part.Role
+	needs.targetPool = part.TargetPool
+	needs.workflow, needs.workload = plan.Workflow, part.Work
+	if plan.flow != nil && part.Source != nil {
+		step := plan.flow.program.Stage(inference.Execute)
+		if step != nil && len(step.CategoryPools) != 0 {
+			needs.categoryStep = step
+			if part.Worker == "" {
+				task.user, err = part.Source.task(plan.Messages)
+				if err != nil {
+					return http.StatusBadRequest, err
+				}
+			}
+		}
+	}
+
 	needs.planning = true
 	needs.planRetry = compacted || (part.Worker == "" && part.Retry != nil)
 	activity.component = true
@@ -382,7 +427,7 @@ func (gateway *router) runComponent(ctx context.Context, owner string, plan *pla
 			return status, err
 		}
 
-		part.Work = selected.work
+		part.Work, part.TargetPool = selected.work, needs.targetPool
 	} else if status, err := resume(); err != nil {
 		return status, err
 	}
@@ -436,7 +481,7 @@ func (gateway *router) runComponent(ctx context.Context, owner string, plan *pla
 	}
 
 	for _, call := range answer.ToolCalls {
-		if !plan.accepts(call) || plan.Workflow != "" && gateway.planning.ClientTools[call.Function.Name] != "" {
+		if part.Static || !plan.accepts(call) || plan.Workflow != "" && gateway.planning.ClientTools[call.Function.Name] != "" {
 			return http.StatusBadGateway, planFailure("component requested an undeclared client tool")
 		}
 	}
@@ -466,109 +511,139 @@ func (plan *planState) recoverOutput(policy planningPolicy, limit *completionLim
 
 func (gateway *router) runComponents(ctx context.Context, owner string, plan *planState, activity requestLog) (int, error) {
 	type result struct {
-		status int
-		err    error
+		index    int
+		part     component
+		messages []planTurn
+		status   int
+		err      error
 	}
 
+	pendingStart := len(plan.Pending)
+	messageStart := len(plan.Messages)
 	recovering, capacityRecovery := false, false
-	for {
+	status := http.StatusBadGateway
+	var batch pipeline.Batch[result]
+	batch.Ready = func() []int {
 		waiting := plan.readyComponents(gateway.planning)
-		if len(waiting) == 0 {
-			break
+		if len(waiting) != 0 {
+			gateway.previewPlan(owner, plan)
 		}
 
-		gateway.previewPlan(owner, plan)
-		requests := make([][]planTurn, len(waiting))
-		for position, index := range waiting {
-			messages, err := plan.componentMessages(&plan.Components[index])
-			if err != nil {
-				return http.StatusBadGateway, planFailure(err.Error())
-			}
-
-			requests[position] = messages
+		return waiting
+	}
+	batch.Prepare = func(index int) (func(context.Context) result, error) {
+		messages, err := plan.componentMessages(&plan.Components[index])
+		if err != nil {
+			return nil, planFailure(err.Error())
 		}
 
-		results := make([]result, len(waiting))
-		var batch sync.WaitGroup
-		for position, index := range waiting {
-			batch.Go(func() {
-				part := &plan.Components[index]
-				status, err := gateway.runComponent(ctx, owner, plan, part, requests[position], false, activity)
-				results[position] = result{status: status, err: err}
-			})
-		}
-		batch.Wait()
-
-		for position, result := range results {
-			index := waiting[position]
-			part := &plan.Components[index]
-			var limit *completionLimitError
-			if errors.As(result.err, &limit) && ctx.Err() == nil {
-				if recovering || plan.recoverOutput(gateway.planning, limit, &activity) {
-					recovering = true
-					part.Failed = true
-					report := planJSON(map[string]any{
-						"status": "failed", "code": completionLimitCode, "message": gateway.planning.OutputRecoveryPrompt,
-					})
-					part.Messages = append(part.Messages, textTurn("assistant", string(report)))
-					result.err = nil
-				} else {
-					short := plan.compactRetry(ctx, gateway.planning.Compaction, requests[position], limit, &activity)
-					if short == nil {
-						return result.status, result.err
-					}
-
-					result.status, result.err = gateway.runComponent(ctx, owner, plan, part, short, true, activity)
-				}
-			}
-
-			if result.err != nil {
-				var busy *capacityError
-				if ctx.Err() != nil || !errors.As(result.err, &busy) {
-					return result.status, result.err
-				}
-
-				if !capacityRecovery {
-					if plan.CapacityRecoveries >= *gateway.planning.CapacityRecoveries {
-						return result.status, result.err
-					}
-
-					capacityRecovery = true
-					plan.CapacityRecoveries++
-					gateway.workers.stats.capacityRecovery()
-				}
-
-				if activity.logger != nil {
-					activity.printf("#%d capacity_recovery pool=%q reason=%s round=%d recovery=%d",
-						activity.id,
-						busy.pool,
-						busy.reason,
-						activity.planRound,
-						plan.CapacityRecoveries)
-				}
-
+		part := plan.Components[index]
+		plan.Components[index].running = true
+		return func(ctx context.Context) result {
+			status, err := gateway.runComponent(ctx, owner, plan, &part, messages, false, activity)
+			return result{index: index, part: part, messages: messages, status: status, err: err}
+		}, nil
+	}
+	batch.Progress = func() { plan.publishTasks(ctx) }
+	batch.Complete = func(result result) error {
+		index := result.index
+		plan.Components[index] = result.part
+		part := &plan.Components[index]
+		var limit *completionLimitError
+		if errors.As(result.err, &limit) && ctx.Err() == nil {
+			if recovering || plan.recoverOutput(gateway.planning, limit, &activity) {
+				recovering = true
 				part.Failed = true
-				report := planJSON(map[string]string{
-					"status": "failed", "code": capacityCode, "reason": busy.reason, "message": gateway.planning.CapacityPrompt,
+				report := planJSON(map[string]any{
+					"status": "failed", "code": completionLimitCode, "message": gateway.planning.OutputRecoveryPrompt,
 				})
 				part.Messages = append(part.Messages, textTurn("assistant", string(report)))
-			}
-
-			last := part.Messages[len(part.Messages)-1]
-			for _, call := range last.ToolCalls {
-				plan.Pending = append(plan.Pending, pendingCall{Component: index, Call: call})
-			}
-
-			if len(last.ToolCalls) == 0 {
-				if plan.Workflow != "" && workerBlocked(last) {
-					part.Failed = true
+				result.err = nil
+			} else {
+				short := plan.compactRetry(ctx, gateway.planning.Compaction, result.messages, limit, &activity)
+				if short == nil {
+					status = result.status
+					return result.err
 				}
 
-				part.Done = true
-				part.Replay = responseHistory{}
+				result.status, result.err = gateway.runComponent(ctx, owner, plan, part, short, true, activity)
+			}
+		}
+
+		if result.err != nil {
+			var busy *capacityError
+			if ctx.Err() != nil || !errors.As(result.err, &busy) {
+				status = result.status
+				return result.err
+			}
+
+			if !capacityRecovery {
+				if plan.CapacityRecoveries >= *gateway.planning.CapacityRecoveries {
+					status = result.status
+					return result.err
+				}
+
+				capacityRecovery = true
+				plan.CapacityRecoveries++
+				gateway.workers.stats.capacityRecovery()
+			}
+
+			if activity.logger != nil {
+				activity.printf("#%d capacity_recovery pool=%q reason=%s round=%d recovery=%d",
+					activity.id,
+					busy.pool,
+					busy.reason,
+					activity.planRound,
+					plan.CapacityRecoveries)
+			}
+
+			part.Failed = true
+			report := planJSON(map[string]string{
+				"status": "failed", "code": capacityCode, "reason": busy.reason, "message": gateway.planning.CapacityPrompt,
+			})
+			part.Messages = append(part.Messages, textTurn("assistant", string(report)))
+		}
+
+		last := part.Messages[len(part.Messages)-1]
+		for _, call := range last.ToolCalls {
+			plan.Pending = append(plan.Pending, pendingCall{Component: index, Call: call})
+		}
+
+		if len(last.ToolCalls) == 0 {
+			if plan.Workflow != "" && workerBlocked(last) {
+				part.Failed = true
+			}
+
+			part.Done = true
+			part.Replay = responseHistory{}
+			if !part.Static {
 				plan.Messages = append(plan.Messages, planTurn{Role: "tool", ToolCallID: part.CallID, Content: last.Content})
 			}
 		}
+
+		return nil
+	}
+
+	if err := batch.Run(ctx, plan.concurrency(gateway.planning)); err != nil {
+		if err == ctx.Err() {
+			return http.StatusRequestTimeout, err
+		}
+
+		return status, err
+	}
+
+	slices.SortStableFunc(plan.Pending[pendingStart:], func(left, right pendingCall) int {
+		return left.Component - right.Component
+	})
+	if len(plan.Messages)-messageStart > 1 {
+		order := make(map[string]int, len(plan.Components))
+		for index, part := range plan.Components {
+			order[part.CallID] = index
+		}
+
+		slices.SortStableFunc(plan.Messages[messageStart:], func(left, right planTurn) int {
+			return order[left.ToolCallID] - order[right.ToolCallID]
+		})
 	}
 
 	if len(plan.Pending) == 0 && plan.NextCalls == nil {

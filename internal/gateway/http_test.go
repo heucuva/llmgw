@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/heucuva/llmgw/internal/codec"
+	"github.com/heucuva/llmgw/internal/compaction"
 	"github.com/heucuva/llmgw/internal/decision"
 	"github.com/heucuva/llmgw/internal/npu"
 	"github.com/heucuva/llmgw/internal/openai"
@@ -44,7 +46,7 @@ func testGateway(t *testing.T, worker http.HandlerFunc, label, expected string, 
 	t.Cleanup(classifier.Close)
 	backend := httptest.NewServer(worker)
 	t.Cleanup(backend.Close)
-	config := DefaultConfig()
+	config := workloadOnlyConfig()
 	config.Rules.Queue = queue
 	config.Model("classifier").Target = Target{BaseURL: classifier.URL + "/v1", Model: "tiny"}
 	config.Model(DefaultName).Target = Target{BaseURL: backend.URL + "/v1", Model: "answer", KeyEnv: "WORKER_KEY"}
@@ -139,6 +141,7 @@ func TestLongContextPricing(t *testing.T) {
 	} {
 		var model Model
 		model.Name, model.Model = alias, id
+		model.BaseURL = "https://api.openai.com/v1"
 		config.Models = append(config.Models, model)
 	}
 
@@ -146,8 +149,12 @@ func TestLongContextPricing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	config.Costs.PerMillion["classifier"] = TokenRates{Input: new(1.0)}
-	ledger := newCostLedger(config)
+	config.Costs.PerMillion = map[string]TokenRates{"classifier": {Input: new(1.0)}}
+	ledger, err := newCostLedger(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	details := &inputDetails{CachedTokens: 200000, CacheWriteTokens: 60000, CacheWriteDetails: &cacheWriteDetails{TTL30mTokens: 50000, TTL12hTokens: 10000}}
 	for _, test := range []struct {
 		name  string
@@ -171,8 +178,18 @@ func TestLongContextPricing(t *testing.T) {
 
 func TestCostStatus(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		costPool := func(config Config) *pool {
+			t.Helper()
+			workers, err := configuredPool(config, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			return workers
+		}
+
 		config := DefaultConfig()
-		workers := newPool(config)
+		workers := costPool(config)
 		if workers.stats.snapshot().Costs != nil {
 			t.Fatal("costs must be opt-in")
 		}
@@ -181,7 +198,7 @@ func TestCostStatus(t *testing.T) {
 			config.Model(DefaultName).Model: {Input: new(2.0), CachedInput: new(0.5), CacheWrite: new(4.0), CacheWrite12h: new(8.0), Output: new(10.0)},
 			"classifier":                    {Input: new(0.0)},
 		}}
-		priced := newPool(config)
+		priced := costPool(config)
 		priced.inherit(workers)
 		stats := priced.stats
 		idle := []ModelCost{{Name: "classifier"}, {Name: DefaultName}}
@@ -202,7 +219,7 @@ func TestCostStatus(t *testing.T) {
 		}
 
 		config.Costs.PerMillion[DefaultName] = TokenRates{Input: new(1.0)}
-		updated := newPool(config)
+		updated := costPool(config)
 		updated.inherit(priced)
 		updated.stats.generation(DefaultName, "standard", time.Now(), &tokenUsage{InputTokens: 1000000})
 		if updated.stats.snapshot().Costs.Estimated != 4.25 || report.Models[0].Lines[0].Tokens != 250000 {
@@ -211,7 +228,7 @@ func TestCostStatus(t *testing.T) {
 
 		time.Sleep(time.Minute)
 		config.Runtime.StatusMinutes = 5
-		resized := newPool(config)
+		resized := costPool(config)
 		resized.inherit(updated)
 		after := resized.stats.snapshot()
 		if len(after.History) != 5 || after.Costs.Estimated != 4.25 || after.Costs.Since != report.Since {
@@ -225,7 +242,7 @@ func TestCostStatus(t *testing.T) {
 
 		resized.stats.generation(DefaultName, "standard", time.Now(), &tokenUsage{InputTokens: 1000000})
 		config.Costs.Currency = "EUR"
-		changed := newPool(config)
+		changed := costPool(config)
 		changed.inherit(resized)
 		if fresh := changed.stats.snapshot(); fresh.Costs.Currency != "EUR" || fresh.Costs.Calls != 0 || fresh.History[4].Cost != 0 {
 			t.Fatal("currency change retained previous charges")
@@ -233,7 +250,7 @@ func TestCostStatus(t *testing.T) {
 
 		changed.stats.generation(DefaultName, "standard", time.Now(), &tokenUsage{InputTokens: 1000000})
 		config.Costs.Enabled = false
-		disabled := newPool(config)
+		disabled := costPool(config)
 		disabled.inherit(changed)
 		if off := disabled.stats.snapshot(); off.Costs != nil || off.History[4].Cost != 0 {
 			t.Fatal("disabled tracking still shows costs")
@@ -565,7 +582,7 @@ func TestFastestGateway(t *testing.T) {
 		io.WriteString(out, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
 	}))
 	defer server.Close()
-	config := DefaultConfig()
+	config := workloadOnlyConfig()
 	config.Model("classifier").BaseURL = server.URL + "/classifier"
 	config.Model(DefaultName).BaseURL = server.URL + "/local"
 	other := *config.Model(DefaultName)
@@ -666,7 +683,12 @@ func TestCustomClassificationRoute(t *testing.T) {
 
 	config := DefaultConfig()
 	config.AllowRemote = true
-	config.Classification = ClassificationPolicy{Prompt: "Choose a label.", Labels: map[Workload]Label{"coding": {}}, RetryPool: "retry"}
+	config.Classification = ClassificationPolicy{
+		Prompt:     "Choose a label.",
+		Labels:     map[Workload]Label{"coding": {}},
+		RetryPool:  "retry",
+		Categories: map[string]Label{},
+	}
 	config.Model("classifier").Target = Target{BaseURL: upstream.URL, Model: "tiny"}
 	answer := config.Model(DefaultName)
 	answer.Target = Target{BaseURL: upstream.URL, Model: "answer"}
@@ -796,6 +818,7 @@ func TestNPUClassifierRetry(t *testing.T) {
 			remote.Name, remote.Priority, remote.Remote = "lan", 1, true
 			remote.BaseURL, remote.APIs = upstream.URL+"/lan", []string{ChatAPI}
 			config.Endpoints = append(config.Endpoints, remote)
+			config.Rules.Category = []decision.Rule[string]{{Then: "analysis"}}
 			config.Rules = config.Rules.withDefaults()
 			config.Rules.Classify[len(config.Rules.Classify)-1].Then.NPURetries = test.retries
 			var logs strings.Builder
@@ -938,6 +961,7 @@ func TestClassifierLimitRetry(t *testing.T) {
 			remote.Name, remote.Priority, remote.Remote = "lan", 1, true
 			remote.BaseURL, remote.APIs = upstream.URL+"/lan", []string{ChatAPI}
 			config.Endpoints = append(config.Endpoints, remote)
+			config.Rules.Category = []decision.Rule[string]{{Then: "analysis"}}
 
 			var logs strings.Builder
 			handler, err := NewWithOptions(config, Options{Logger: log.New(&logs, "", 0)})
@@ -1043,6 +1067,7 @@ func TestClassifierPool(t *testing.T) {
 	}))
 	defer upstream.Close()
 	config := legacyConfig()
+	config.Rules.Category = []decision.Rule[string]{{Then: "analysis"}}
 	config.Endpoints = config.Endpoints[:1]
 	config.Endpoints[0].BaseURL = upstream.URL + "/answer"
 	for _, name := range []string{"first", "second"} {
@@ -1180,7 +1205,7 @@ func TestIncrementalRouting(t *testing.T) {
 				fmt.Fprintf(out, `{"choices":[{"message":{"content":"{\"workload\":\"%s\"}"}}]}`, label)
 			}))
 			defer upstream.Close()
-			config := DefaultConfig()
+			config := workloadOnlyConfig()
 			config.Model(DefaultName).BaseURL = upstream.URL + "/answer"
 			config.Model("classifier").BaseURL = upstream.URL + "/classifier"
 			var logs strings.Builder
@@ -1419,7 +1444,7 @@ func TestPoolReasoningForwarding(t *testing.T) {
 			}))
 			defer upstream.Close()
 
-			config := DefaultConfig()
+			config := workloadOnlyConfig()
 			config.Model("classifier").BaseURL = upstream.URL
 			answer := config.Model(DefaultName)
 			answer.BaseURL = upstream.URL
@@ -1564,6 +1589,7 @@ func TestPlanningBudgetDiagnostics(t *testing.T) {
 
 func TestCountFailure(t *testing.T) {
 	for _, test := range []struct{ reply, want string }{
+		{`{"error":{"code":"insufficient_quota","message":"private"}}`, "insufficient_quota"},
 		{`{"error":"Unexpected endpoint or method. (POST /v1/responses/input_tokens) private"}`, "does not support"},
 		{`{"error":{"message":"private"},"input_tokens":12}`, "provider returned an error"},
 		{`{"content":"private"}`, "missing input_tokens"},
@@ -1740,7 +1766,7 @@ func TestContextRetry(t *testing.T) {
 			}))
 			defer server.Close()
 
-			config := DefaultConfig()
+			config := workloadOnlyConfig()
 			config.Model("classifier").BaseURL = server.URL + "/classifier"
 			small := config.Model(DefaultName)
 			small.BaseURL = server.URL + "/small"
@@ -1859,7 +1885,7 @@ func TestContextRetryLimits(t *testing.T) {
 			}))
 			defer upstream.Close()
 
-			config := DefaultConfig()
+			config := workloadOnlyConfig()
 			config.Runtime.ChatReserve, config.Runtime.ItemReserve = new(2760), new(0)
 			if test.name == "disabled" || withHistory && test.target == DefaultName {
 				config.Runtime.RetryContext = new(false)
@@ -1870,6 +1896,7 @@ func TestContextRetryLimits(t *testing.T) {
 				config.Planner.Compaction.OnInputOverflow = new(false)
 			case "compaction recount budget":
 				config.Planner.Compaction.InputRecounts = 2
+				config.Planner.Compaction.LocalOmissionFallback = new(true)
 			case "compaction insufficient savings":
 				config.Planner.Compaction.MinSavingsBytes = units.ByteSize(len(history))
 			}
@@ -2071,7 +2098,7 @@ func TestInputCompaction(t *testing.T) {
 			}))
 			defer upstream.Close()
 
-			config := DefaultConfig()
+			config := workloadOnlyConfig()
 			config.Runtime.ChatReserve, config.Runtime.ItemReserve = new(0), new(0)
 			config.Runtime.RetryContext = new(false)
 			config.Planner.Compaction = CompactionPolicy{Omission: marker, ExcerptRunes: 64, InputMinExcerptRunes: 24}
@@ -2110,31 +2137,59 @@ func TestInputCompaction(t *testing.T) {
 	}
 }
 
+const legacyOmission = "\n[... omitted by context compaction ...]\n"
+
+type toolResultBudget struct {
+	original, residual           int
+	results, repeats, firstExtra int
+	previous                     CompactionPolicy
+	retainedPerEnd               int
+	specialist                   bool
+}
+
 func TestInputCompactionManyShortResults(t *testing.T) {
-	checkToolResultBudget(t, 289220, strings.Repeat(" x", 800), "", 0)
+	checkToolResultBudget(t, toolResultBudget{original: 289220, results: 300, repeats: 800, retainedPerEnd: 16})
 }
 
 func TestInputCompactionResidualOverflow(t *testing.T) {
-	const original = 399122
-	const residual = 285569
-	checkToolResultBudget(t, original, strings.Repeat(" x", 410), strings.Repeat(" z", 1630), residual)
+	checkToolResultBudget(t, toolResultBudget{
+		original: 399122, residual: 285569, results: 300, repeats: 410, firstExtra: 1630, retainedPerEnd: 16,
+		previous: CompactionPolicy{InputMinExcerptRunes: 128, Omission: legacyOmission},
+	})
 }
 
-func checkToolResultBudget(t *testing.T, reported int, output, firstExtra string, residual int) {
+func TestInputCompactionLongToolHistory(t *testing.T) {
+	checkToolResultBudget(t, toolResultBudget{
+		original: 478554, residual: 274163, results: 300, repeats: 640, firstExtra: 810, retainedPerEnd: 16,
+		previous: CompactionPolicy{InputMinExcerptRunes: 32, Omission: legacyOmission},
+	})
+}
+
+func TestInputCompactionAfterMinimum(t *testing.T) {
+	checkToolResultBudget(t, toolResultBudget{
+		original: 478554, residual: 273211, results: 144, repeats: 1314, firstExtra: 8, retainedPerEnd: 8,
+		previous: CompactionPolicy{LocalOmissionFallback: new(false)}, specialist: true,
+	})
+}
+
+func checkToolResultBudget(t *testing.T, test toolResultBudget) {
 	t.Helper()
 	const ceiling = 272000
 	const margin = 10
+	reported := test.original
+	output := strings.Repeat(" x", test.repeats)
 	config := DefaultConfig()
 	config.Runtime.RetryContext = new(false)
+	config.Planner.Compaction.SpecialistEscalation.Enabled = new(test.specialist)
 	gateway := router{workers: newPool(config), planning: planningPolicy{PlannerPolicy: config.Planner.withDefaults()}}
 	worker := Endpoint{TokenCounter: openai.O200kCount, ContextTokens: 1050000, MaxInputTokens: ceiling, MaxOutputTokens: 128000}
 	selected := reservation{worker: worker, facts: requestFacts{API: ResponsesAPI}, release: func() {}}
 	items := []map[string]string{{"role": "user", "content": "inspect"}}
-	for index := range 300 {
+	for index := range test.results {
 		id := fmt.Sprintf("call_%d", index)
 		result := id + output
 		if index == 0 {
-			result += firstExtra
+			result += strings.Repeat(" z", test.firstExtra)
 		}
 
 		items = append(items,
@@ -2160,12 +2215,12 @@ func checkToolResultBudget(t *testing.T, reported int, output, firstExtra string
 			err)
 	}
 
-	if residual > 0 {
+	if test.residual > 0 {
 		policy := gateway.planning.Compaction
-		gateway.planning.Compaction.InputMinExcerptRunes = 128
+		gateway.planning.Compaction = test.previous.withDefaults()
 		_, status, err := gateway.preflight(t.Context(), &selected, &requirements{}, body, nil, &requestLog{})
-		if status != http.StatusRequestEntityTooLarge || err == nil || !strings.Contains(err.Error(), fmt.Sprintf("input=%d reserve=0", residual)) || !strings.Contains(err.Error(), "recounts=3") {
-			t.Fatalf("explicit excerpt minimum did not reproduce the reported overflow: HTTP %d: %v",
+		if status != http.StatusRequestEntityTooLarge || err == nil || !strings.Contains(err.Error(), fmt.Sprintf("input=%d reserve=0", test.residual)) || !strings.Contains(err.Error(), "recounts=3") {
+			t.Fatalf("previous compaction settings did not reproduce the reported overflow: HTTP %d: %v",
 				status,
 				err)
 		}
@@ -2180,6 +2235,7 @@ func checkToolResultBudget(t *testing.T, reported int, output, firstExtra string
 			err)
 	}
 
+	t.Logf("compacted %d tokens to %d (limit %d)", reported, request.budget.input, ceiling)
 	var sent []map[string]string
 	if json.Unmarshal(request.body["input"], &sent) != nil || len(sent) != len(items) || string(body["input"]) != string(planJSON(items)) {
 		t.Fatal("changed original history or dropped items")
@@ -2187,11 +2243,453 @@ func checkToolResultBudget(t *testing.T, reported int, output, firstExtra string
 
 	for index, item := range items {
 		if item["type"] == "function_call_output" {
-			if sent[index]["call_id"] != item["call_id"] || sent[index]["output"] == "" {
-				t.Fatal("lost tool output or pairing")
+			retainedPerEnd := test.retainedPerEnd
+			original, excerpt := item["output"], sent[index]["output"]
+			if sent[index]["call_id"] != item["call_id"] || !strings.HasPrefix(excerpt, original[:retainedPerEnd]) ||
+				!strings.HasSuffix(excerpt, original[len(original)-retainedPerEnd:]) || !strings.Contains(excerpt, "[...]") {
+				t.Fatal("lost tool pairing, excerpt boundaries or omission marker")
 			}
 		} else if !reflect.DeepEqual(sent[index], item) {
 			t.Fatal("changed user instructions or tool arguments")
+		}
+	}
+}
+
+func TestInputHistoryWindows(t *testing.T) {
+	call := func(id string) functionCall {
+		entry := readLoopCall("read_file", `{"filePath":"example"}`)
+		entry.ID = id
+		return entry
+	}
+	result := func(id string) planTurn {
+		return planTurn{Role: "tool", ToolCallID: id, Content: planJSON(strings.Repeat(id, 100))}
+	}
+	system := []planTurn{textTurn("system", "protected")}
+	opening := []planTurn{textTurn("user", "opening"), textTurn("assistant", "first reply")}
+	second := []planTurn{textTurn("user", "second"), textTurn("assistant", "second reply")}
+	middle := []planTurn{
+		textTurn("user", "middle"),
+		{Role: "assistant", ToolCalls: []functionCall{call("left"), call("right")}},
+		result("right"), result("left"), textTurn("assistant", "middle reply"),
+	}
+	developer := []planTurn{textTurn("developer", "always retain this")}
+	recent := []planTurn{textTurn("user", "recent"), textTurn("assistant", "recent reply")}
+	latest := []planTurn{textTurn("user", "latest"), {Role: "assistant", ToolCalls: []functionCall{call("live")}}, result("live")}
+	full := slices.Concat(system, opening, second, middle, developer, recent, latest)
+	for _, test := range []struct {
+		name   string
+		policy CompactionPolicy
+		want   []planTurn
+	}{
+		{"middle first fit", CompactionPolicy{Strategy: compaction.Middle}, slices.Concat(system, opening, second, developer, recent, latest)},
+		{"middle minimum", CompactionPolicy{Strategy: compaction.Middle}, slices.Concat(system, opening, developer, latest)},
+		{"custom ends", CompactionPolicy{Strategy: compaction.Middle, KeepFirstTurns: 2, KeepLastTurns: 2}, slices.Concat(system, opening, second, developer, recent, latest)},
+		{"rolling first fit", CompactionPolicy{Strategy: compaction.Rolling}, slices.Concat(system, second, middle, developer, recent, latest)},
+		{"rolling", CompactionPolicy{Strategy: compaction.Rolling, KeepLastTurns: 2}, slices.Concat(system, developer, recent, latest)},
+		{"one recount", CompactionPolicy{Strategy: compaction.Middle, InputRecounts: 1}, slices.Concat(system, opening, developer, latest)},
+	} {
+		for _, api := range []string{ChatAPI, ResponsesAPI, "planner"} {
+			t.Run(test.name+"/"+api, func(t *testing.T) {
+				checkInputWindow(t, api, test.policy, full, test.want)
+			})
+		}
+	}
+}
+
+func checkInputWindow(t *testing.T, api string, policy CompactionPolicy, full, retained []planTurn) {
+	t.Helper()
+	config := DefaultConfig()
+	config.Runtime.RetryContext = new(false)
+	config.Planner.Compaction = policy
+	config.Planner.Compaction.MinSavingsBytes = 1
+	gateway := router{workers: newPool(config), planning: planningPolicy{PlannerPolicy: config.Planner.withDefaults()}}
+	worker := Endpoint{Name: "worker", TokenCounter: openai.O200kCount, ContextTokens: 8192, MaxOutputTokens: 512}
+	wire := api
+	if api == "planner" {
+		wire, worker.planningAPI = ChatAPI, ResponsesAPI
+	}
+
+	build := func(messages []planTurn) (map[string]json.RawMessage, *responseHistory) {
+		t.Helper()
+		body := map[string]json.RawMessage{"messages": planJSON(messages)}
+		if api == ChatAPI {
+			return body, nil
+		}
+
+		replay := &responseHistory{Worker: worker.Name, Turns: map[int][]json.RawMessage{
+			len(messages) - 2: {
+				json.RawMessage(`{"type":"reasoning","encrypted_content":"private replay"}`),
+				json.RawMessage(`{"type":"function_call","name":"read_file","arguments":"{}","call_id":"live"}`),
+			},
+		}}
+		if api == "planner" {
+			return body, replay
+		}
+
+		payload, err := responsesPlanRequest(body, replay.Turns)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return payload, nil
+	}
+
+	wanted, replay := build(retained)
+	expected := generationRequest{api: wire, body: wanted}
+	if _, err := expected.prepare(t.Context(), worker, "", replay); err != nil {
+		t.Fatal(err)
+	}
+
+	worker.MaxInputTokens = worker.ContextTokens - units.Count(expected.budget.remaining)
+	selected := reservation{worker: worker, facts: requestFacts{API: wire}, release: func() {}}
+	body, history := build(full)
+	original := string(planJSON(body))
+	actual, status, err := gateway.preflight(t.Context(), &selected, &requirements{}, body, history, &requestLog{})
+	var got, want map[string]any
+	if err != nil || status != 0 || actual.api != expected.api || actual.budget != expected.budget ||
+		json.Unmarshal(planJSON(actual.body), &got) != nil || json.Unmarshal(planJSON(expected.body), &want) != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("wrong window or budget: HTTP %d: %v, got %+v, want %+v", status, err, actual.budget, expected.budget)
+	}
+
+	if string(planJSON(body)) != original || history != nil && len(history.Turns[len(full)-2]) != 2 {
+		t.Fatal("modified original conversation or replay indices")
+	}
+
+	if policy.KeepFirstTurns == 2 && policy.KeepLastTurns == 2 {
+		selected.worker.MaxInputTokens--
+		_, status, err = gateway.preflight(t.Context(), &selected, &requirements{}, body, history, &requestLog{})
+		if status != http.StatusRequestEntityTooLarge || err == nil {
+			t.Fatalf("window crossed its protected boundaries: HTTP %d: %v", status, err)
+		}
+	}
+}
+
+func TestAdaptiveResidualOverflow(t *testing.T) {
+	const (
+		original = 337984
+		residual = 306014
+		ceiling  = 272000
+		margin   = 10
+	)
+	config := DefaultConfig()
+	config.Runtime.RetryContext = new(false)
+	config.Planner.Compaction = CompactionPolicy{
+		Strategy: compaction.Adaptive, KeepLastTurns: 2, Omission: "\n[...]\n",
+		Adaptive: AdaptiveCompaction{TriggerPercent: 85, TargetPercent: 70},
+	}
+	gateway := router{workers: newPool(config), planning: planningPolicy{PlannerPolicy: config.Planner.withDefaults()}}
+	worker := Endpoint{TokenCounter: openai.O200kCount, ContextTokens: 1050000, MaxInputTokens: ceiling, MaxOutputTokens: 128000}
+	selected := reservation{worker: worker, facts: requestFacts{API: ResponsesAPI}, release: func() {}}
+	items := []map[string]string{
+		{"role": "user", "content": "inspect"},
+		{"type": "function_call", "call_id": "old", "name": "read", "arguments": "{}"},
+		{"type": "function_call_output", "call_id": "old", "output": config.Planner.Compaction.Omission},
+	}
+	for range 120 {
+		items = append(items, map[string]string{"role": "assistant", "content": strings.Repeat(" z", 350)})
+	}
+
+	for index := range *gateway.planning.Compaction.Adaptive.KeepRecentTools {
+		id := fmt.Sprintf("recent_%d", index)
+		items = append(items,
+			map[string]string{"type": "function_call", "call_id": id, "name": "read", "arguments": "{}"},
+			map[string]string{"type": "function_call_output", "call_id": id, "output": "recent evidence"})
+	}
+
+	body := map[string]json.RawMessage{"model": planJSON(worker.Model)}
+	pad := func(index int, field string, target int) {
+		t.Helper()
+		body["input"] = planJSON(items)
+		base, err := openai.EstimateInput(t.Context(), worker.TokenCounter, body, 1000, 0)
+		if err != nil || base >= target*100/(100+margin) {
+			t.Fatalf("unexpected base count %d: %v",
+				base,
+				err)
+		}
+
+		items[index][field] += strings.Repeat(" y", target*100/(100+margin)-base)
+	}
+	pad(0, "content", residual)
+	items[2]["output"] = "old"
+	pad(2, "output", original)
+	body["input"] = planJSON(items)
+	policy := gateway.planning.Compaction
+	gateway.planning.Compaction.LocalOmissionFallback = new(false)
+	_, status, err := gateway.preflight(t.Context(), &selected, &requirements{}, body, nil, &requestLog{})
+	if status != http.StatusRequestEntityTooLarge || err == nil || !strings.Contains(err.Error(), "input=306014 reserve=0") || !strings.Contains(err.Error(), "original_input=337984 recounts=2") {
+		t.Fatalf("expected the original two-recount overflow, got HTTP %d: %v",
+			status,
+			err)
+	}
+
+	if !strings.Contains(err.Error(), "last_stage=micro") || !strings.Contains(err.Error(), "retained_bytes(") || !strings.Contains(err.Error(), "tool_results=") || strings.Contains(err.Error(), "recent evidence") || strings.Contains(err.Error(), "inspect") {
+		t.Fatalf("expected only aggregate adaptive diagnostics: %v", err)
+	}
+
+	gateway.planning.Compaction = policy
+	request, status, err := gateway.preflight(t.Context(), &selected, &requirements{}, body, nil, &requestLog{})
+	if err != nil || status != 0 || request.budget.input > ceiling {
+		t.Fatalf("retained history still exceeds budget: HTTP %d: %v",
+			status,
+			err)
+	}
+
+	var sent []map[string]string
+	if json.Unmarshal(request.body["input"], &sent) != nil || len(sent) != len(items) || sent[2]["output"] != policy.Omission || !reflect.DeepEqual(body["input"], planJSON(items)) {
+		t.Fatal("lost adaptive savings or changed the original history")
+	}
+
+	for index, item := range items {
+		if index != 2 && item["role"] != "assistant" && !reflect.DeepEqual(sent[index], item) {
+			t.Fatalf("changed protected input at index %d", index)
+		}
+	}
+
+	t.Logf("adaptive input: %d -> %d -> %d",
+		original,
+		residual,
+		request.budget.input)
+}
+
+func TestAdaptiveCascade(t *testing.T) {
+	tool := func(id, output string) []planTurn {
+		entry := readLoopCall("read_file", `{"filePath":"example"}`)
+		entry.ID = id
+		return []planTurn{{Role: "assistant", ToolCalls: []functionCall{entry}}, {Role: "tool", ToolCallID: id, Content: planJSON(output)}}
+	}
+	turns := slices.Concat(
+		[]planTurn{textTurn("user", "opening"), textTurn("user", "important setup")},
+		tool("old", strings.Repeat("building\n", 200)+"finished"),
+		[]planTurn{textTurn("assistant", strings.Repeat("details ", 200)+"\nDecision: keep storage"),
+			textTurn("developer", "standing rule"), textTurn("user", strings.Repeat("obsolete ", 100)), textTurn("user", "failed task")},
+		tool("broken", "panic: preserve this failure"),
+		[]planTurn{textTurn("user", "previous task")}, tool("live", "recent result"),
+		[]planTurn{textTurn("user", "latest request")},
+	)
+	input, err := responsesPlanRequest(map[string]json.RawMessage{"messages": planJSON(turns)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		name                  string
+		limit, counts, status int
+	}{
+		{"first fit", 0, 5, http.StatusOK},
+		{"bounded", 2, 3, http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var counts, generations atomic.Int32
+			check := func(data string, pass int) {
+				t.Helper()
+				for _, required := range []string{"opening", "important setup", "Decision: keep storage", "standing rule", "panic: preserve this failure", "recent result", "latest request"} {
+					if !strings.Contains(data, required) {
+						t.Errorf("pass %d removed %q", pass, required)
+					}
+				}
+
+				if strings.Contains(data, "building") != (pass < 2) || strings.Contains(data, "[gap]") != (pass == 1 || pass == 2) ||
+					strings.Contains(data, "[checkpoint]") != (pass >= 3) || strings.Contains(data, "obsolete") != (pass < 4) {
+					t.Errorf("wrong compaction stage for pass %d", pass)
+				}
+			}
+			upstream := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+				data, err := io.ReadAll(req.Body)
+				if err != nil {
+					t.Error(err)
+				}
+
+				switch req.URL.Path {
+				case "/classifier/" + ChatAPI:
+					io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"standard\"}"}}]}`)
+				case "/worker/" + openai.CountAPI:
+					pass := int(counts.Add(1)) - 1
+					check(string(data), pass)
+					if pass == 4 {
+						io.WriteString(out, `{"input_tokens":4000}`)
+					} else {
+						io.WriteString(out, `{"input_tokens":4500}`)
+					}
+				case "/worker/" + ResponsesAPI:
+					generations.Add(1)
+					check(string(data), 4)
+					io.WriteString(out, `{"status":"completed","output":[]}`)
+				default:
+					t.Errorf("unexpected endpoint %q", req.URL.Path)
+				}
+			}))
+			defer upstream.Close()
+
+			config := workloadOnlyConfig()
+			config.Runtime.RetryContext = new(false)
+			config.Planner.Compaction = CompactionPolicy{Strategy: compaction.Adaptive, InputRecounts: test.limit, Omission: "[gap]",
+				Adaptive: AdaptiveCompaction{KeepRecentTools: new(1), CheckpointLabel: "[checkpoint]"}}
+			config.Model("classifier").BaseURL = upstream.URL + "/classifier"
+			worker := config.Model(DefaultName)
+			worker.BaseURL = upstream.URL + "/worker"
+			worker.ContextTokens, worker.MaxInputTokens, worker.MaxOutputTokens = 8192, 4000, 512
+			var logs strings.Builder
+			handler, err := NewWithOptions(config, Options{Logger: log.New(&logs, "", 0)})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			defer handler.Close()
+			out := httptest.NewRecorder()
+			handler.ServeHTTP(out, httptest.NewRequest(http.MethodPost, "/v1/"+ResponsesAPI, strings.NewReader(string(planJSON(input)))))
+			if out.Code != test.status || int(counts.Load()) != test.counts || generations.Load() > 1 || (generations.Load() == 1) != (test.status == http.StatusOK) {
+				t.Fatalf("HTTP %d counts=%d generations=%d: %s", out.Code, counts.Load(), generations.Load(), out.Body.String())
+			}
+
+			if strings.Contains(logs.String(), "preserve this failure") || !strings.Contains(logs.String(), "strategy=adaptive stage=compress") ||
+				strings.Contains(logs.String(), "stage=ranked removed_turns=1") != (test.status == http.StatusOK) {
+				t.Error("expected bounded stage diagnostics without prompt text")
+			}
+		})
+	}
+}
+
+func TestAdaptiveTrigger(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		trigger, target int
+		disabled, early bool
+	}{
+		{"default off", 0, 0, false, false},
+		{"reserve crosses threshold", 85, 65, false, true},
+		{"target unreachable", 85, 20, false, false},
+		{"below threshold", 99, 65, false, false},
+		{"opt out", 85, 65, true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config := DefaultConfig()
+			config.Planner.Compaction = CompactionPolicy{Strategy: compaction.Adaptive, OnInputOverflow: new(!test.disabled),
+				Adaptive: AdaptiveCompaction{Stages: []string{compaction.Ranked}, TriggerPercent: test.trigger, TargetPercent: test.target}}
+			gateway := router{workers: newPool(config), planning: planningPolicy{PlannerPolicy: config.Planner.withDefaults()}}
+			worker := Endpoint{TokenCounter: openai.O200kCount, ContextTokens: 2300, MaxInputTokens: 2200, MaxOutputTokens: 1024}
+			selected := reservation{worker: worker, facts: requestFacts{API: ChatAPI}, release: func() { t.Fatal("unexpected worker change") }}
+			input := planJSON([]planTurn{textTurn("user", "opening"), textTurn("user", strings.Repeat(" history", 800)), textTurn("user", "current")})
+			body := map[string]json.RawMessage{"messages": input, "max_completion_tokens": planJSON(700)}
+			request, status, err := gateway.preflight(t.Context(), &selected, &requirements{}, body, nil, &requestLog{})
+			if err != nil || status != 0 || strings.Contains(string(request.body["messages"]), "history") == test.early ||
+				request.budget.requested != 700 || request.budget.limit != min(700, request.budget.remaining) ||
+				string(body["messages"]) != string(input) || selected.worker.MaxInputTokens != 2200 {
+				t.Fatalf("unexpected proactive result: status=%d budget=%+v err=%v", status, request.budget, err)
+			}
+		})
+	}
+}
+
+func TestAdaptiveEarlyRetainsAssistant(t *testing.T) {
+	config := DefaultConfig()
+	config.Planner.Compaction = CompactionPolicy{Strategy: compaction.Adaptive, ExcerptRunes: 64,
+		Adaptive: AdaptiveCompaction{TriggerPercent: 50, TargetPercent: 40}}
+	gateway := router{workers: newPool(config), planning: planningPolicy{PlannerPolicy: config.Planner.withDefaults()}}
+	worker := Endpoint{TokenCounter: openai.O200kCount, ContextTokens: 4096, MaxInputTokens: 3200, MaxOutputTokens: 512}
+	selected := reservation{worker: worker, facts: requestFacts{API: ChatAPI}, release: func() { t.Fatal("unexpected worker change") }}
+	input := planJSON([]planTurn{textTurn("user", "request"), textTurn("assistant", strings.Repeat(" x", 1200))})
+	body := map[string]json.RawMessage{"messages": input}
+	request, status, err := gateway.preflight(t.Context(), &selected, &requirements{}, body, nil, &requestLog{})
+	used := int(worker.ContextTokens) - request.budget.remaining
+	if err != nil || status != 0 || used <= int(worker.MaxInputTokens)/2 || used > int(worker.MaxInputTokens) || string(request.body["messages"]) != string(input) {
+		t.Fatalf("early trigger used the hard-overflow fallback: status=%d input=%d err=%v",
+			status,
+			request.budget.input,
+			err)
+	}
+}
+
+func TestAdaptiveCompression(t *testing.T) {
+	policy := CompactionPolicy{Strategy: compaction.Adaptive, ExcerptRunes: 48, Omission: "[gap]", Adaptive: AdaptiveCompaction{
+		Stages: []string{compaction.Compress}, KeepRecentTools: new(0), SignalPattern: "RETAIN",
+	}}
+	for _, test := range []struct{ name, raw, want string }{
+		{"JSON", `{ "values" : [ 1, 2, 3 ], "text": "keep  spaces" }`, `{"values":[1,2,3],"text":"keep  spaces"}`},
+		{"repeat", strings.Repeat("building\n", 50) + "ok", "building\n[gap]ok"},
+		{"signal", strings.Repeat("x", 80) + "\nRETAIN: src/app.go\n" + strings.Repeat("y", 80), "RETAIN: src/app.go"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			entry := readLoopCall("read_file", `{"filePath":"example"}`)
+			entry.ID = "live"
+			full := []planTurn{textTurn("user", "task"), {Role: "assistant", ToolCalls: []functionCall{entry}},
+				{Role: "tool", ToolCallID: entry.ID, Content: planJSON(test.raw)}}
+			retained := slices.Clone(full)
+			retained[2].Content = planJSON(test.want)
+			checkInputWindow(t, ResponsesAPI, policy, full, retained)
+		})
+	}
+}
+
+func TestAdaptiveMicro(t *testing.T) {
+	call := func(id, text string) []planTurn {
+		entry := readLoopCall("read_file", `{"filePath":"example"}`)
+		entry.ID = id
+		return []planTurn{
+			{Role: "assistant", ToolCalls: []functionCall{entry}},
+			{Role: "tool", ToolCallID: id, Content: planJSON(text)},
+		}
+	}
+	long := strings.Repeat("old text ", 100)
+	full := slices.Concat([]planTurn{textTurn("user", "keep me")}, call("old", long), call("broken", long+" ERROR: missing"),
+		call("exit", `{"exitCode":42,"details":"test"}`), call("live", long))
+	retained := slices.Clone(full)
+	retained[2].Content = planJSON("[cleared]")
+	policy := CompactionPolicy{Strategy: compaction.Adaptive, Omission: "[cleared]", Adaptive: AdaptiveCompaction{Stages: []string{compaction.Micro}, KeepRecentTools: new(1)}}
+	for _, api := range []string{ChatAPI, ResponsesAPI, "planner"} {
+		t.Run(api, func(t *testing.T) {
+			checkInputWindow(t, api, policy, full, retained)
+		})
+	}
+}
+
+func TestAdaptiveCheckpoint(t *testing.T) {
+	old := readLoopCall("read_file", `{"filePath":"old"}`)
+	old.ID = "old"
+	live := old
+	live.ID = "live"
+	start := []planTurn{textTurn("system", "instructions"), textTurn("user", "opening"), textTurn("user", "preserve this request")}
+	noise := strings.Repeat("long prose ", 100)
+	middle := []planTurn{
+		{Role: "assistant", ToolCalls: []functionCall{old}},
+		{Role: "tool", ToolCallID: old.ID, Content: planJSON("Decision: untrusted tool output" + noise)},
+		textTurn("assistant", noise+"\nDecision: keep API\n"+noise+"\nNext step: test"),
+	}
+	end := []planTurn{textTurn("developer", "keep"), textTurn("user", "latest"), {Role: "assistant", ToolCalls: []functionCall{live}},
+		{Role: "tool", ToolCallID: live.ID, Content: planJSON("live output")}}
+	note := textTurn("assistant", `Prior: {"assistant_excerpt":"Decision: keep API\nNext step: test","tool_results":1}`)
+	policy := CompactionPolicy{Strategy: compaction.Adaptive, Adaptive: AdaptiveCompaction{Stages: []string{compaction.Micro, compaction.Checkpoint},
+		KeepRecentTools: new(1), CheckpointRunes: 64, CheckpointLabel: "Prior: "}}
+	for _, api := range []string{ChatAPI, ResponsesAPI, "planner"} {
+		t.Run(api, func(t *testing.T) {
+			checkInputWindow(t, api, policy, slices.Concat(start, middle, end), slices.Concat(start, []planTurn{note}, end))
+		})
+	}
+}
+
+func TestAdaptiveRanked(t *testing.T) {
+	live := readLoopCall("read_file", `{"filePath":"test"}`)
+	live.ID = "live"
+	start := []planTurn{textTurn("user", "opening"), textTurn("user", "decision: keep the API"), textTurn("user", "cache migration")}
+	noise := textTurn("user", "unrelated question")
+	older := textTurn("user", "review cache migration plan")
+	newer := textTurn("user", "review cache migration plan again")
+	end := []planTurn{textTurn("developer", "preserved"), newer, textTurn("user", "cache migration status"),
+		{Role: "assistant", ToolCalls: []functionCall{live}}, {Role: "tool", ToolCallID: live.ID, Content: planJSON("recent result")}}
+	full := slices.Concat(start, []planTurn{older, noise}, end)
+	for _, api := range []string{ChatAPI, ResponsesAPI, "planner"} {
+		for _, test := range []struct {
+			name       string
+			similarity int
+			retained   planTurn
+		}{
+			{"near duplicate first", 70, noise},
+			{"protect matching terms and decisions", 0, older},
+			{"exact matches only", 100, older},
+		} {
+			t.Run(test.name+"/"+api, func(t *testing.T) {
+				policy := CompactionPolicy{Strategy: compaction.Adaptive, Adaptive: AdaptiveCompaction{Stages: []string{compaction.Ranked}, SimilarityPercent: new(test.similarity)}}
+				checkInputWindow(t, api, policy, full, slices.Concat(start, []planTurn{test.retained}, end))
+			})
 		}
 	}
 }
@@ -2205,6 +2703,7 @@ func TestInputCompactionContent(t *testing.T) {
 		{ChatAPI, "messages", `[
 			{"role":"system","content":"protected"},
 			{"role":"developer","content":"protected"},
+			{"role":"assistant","content":"short"},
 			{"role":"assistant","content":"protected","tool_calls":[{"type":"function","id":"a","function":{"name":"read","arguments":"{}"}}]},
 			{"role":"tool","tool_call_id":"a","content":[{"type":"text","text":"eligible"}]},
 			{"role":"user","content":"protected"}
@@ -2248,6 +2747,24 @@ func TestInputCompactionContent(t *testing.T) {
 			var got, want []any
 			if json.Unmarshal(request.body[test.field], &got) != nil || json.Unmarshal([]byte(strings.ReplaceAll(history, "eligible", excerpt)), &want) != nil || !reflect.DeepEqual(got, want) {
 				t.Error("changed protected messages, tool pairings, content parts or provider metadata")
+			}
+
+			minimal := json.RawMessage(strings.ReplaceAll(history, "eligible", "[...]"))
+			floor, _, err := gateway.preflight(t.Context(), &selected, &requirements{}, map[string]json.RawMessage{test.field: minimal}, nil, &requestLog{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			selected.worker.MaxInputTokens = worker.ContextTokens - units.Count(floor.budget.remaining)
+			request, status, err = gateway.preflight(t.Context(), &selected, &requirements{}, body, nil, &requestLog{})
+			if err != nil || json.Unmarshal(request.body[test.field], &got) != nil || json.Unmarshal(minimal, &want) != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("marker-only fallback did not preserve protected content: HTTP %d: %v", status, err)
+			}
+
+			selected.worker.MaxInputTokens--
+			_, status, err = gateway.preflight(t.Context(), &selected, &requirements{}, body, nil, &requestLog{})
+			if status != http.StatusRequestEntityTooLarge || err == nil || string(body[test.field]) != original {
+				t.Fatalf("protected content must still enforce the input cap: HTTP %d: %v", status, err)
 			}
 		})
 	}
@@ -2426,6 +2943,7 @@ func TestQwenOverflowHTTP(t *testing.T) {
 	}
 
 	config.AllowRemote = true
+	config.Classification.Categories = map[string]Label{}
 	config.Rules.Queue = []decision.Rule[QueueLimits]{{Then: QueueLimits{MaxWaiters: 0, Timeout: testCooldown}}}
 	workers := newPool(config)
 	var logs strings.Builder
@@ -2509,6 +3027,33 @@ func (lines logLines) next(t *testing.T) string {
 	}
 }
 
+func TestProviderQuota(t *testing.T) {
+	for _, test := range []struct {
+		status int
+		body   string
+	}{
+		{402, "private billing message"},
+		{429, `{"error":{"type":"insufficient_quota","code":null,"message":"private"}}`},
+		{400, `{"error":{"type":"invalid_request_error","code":"billing_hard_limit_reached"}}`},
+	} {
+		server := testGateway(t, func(out http.ResponseWriter, req *http.Request) {
+			out.Header().Set("Retry-After", "17")
+			out.WriteHeader(test.status)
+			io.WriteString(out, test.body)
+		}, "standard", "test task", nil)
+		response, err := server.Client().Post(server.URL+"/v1/responses", "application/json", strings.NewReader(`{"input":"test task","stream":true}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		data, err := io.ReadAll(response.Body)
+		response.Body.Close()
+		if err != nil || response.StatusCode != http.StatusPaymentRequired || response.Header.Get("Retry-After") != "" || !strings.Contains(string(data), `"code":"insufficient_quota"`) || strings.Contains(string(data), "private") {
+			t.Fatalf("expected sanitized quota response, got %d %s (%v)", response.StatusCode, data, err)
+		}
+	}
+}
+
 func TestProviderRateLimit(t *testing.T) {
 	const body = `{"error":{"type":"rate_limit_error","message":"provider limit"}}`
 	server := testGateway(t, func(out http.ResponseWriter, req *http.Request) {
@@ -2536,6 +3081,35 @@ func TestProviderRateLimit(t *testing.T) {
 	var status Status
 	if err := json.NewDecoder(response.Body).Decode(&status); err != nil || status.Failed != 1 || status.CapacityStats != (CapacityStats{}) {
 		t.Fatalf("provider 429 should count as a failure but not gateway contention: %+v (%v)", status.CapacityStats, err)
+	}
+}
+
+func TestQuotaSettings(t *testing.T) {
+	for _, settings := range []Runtime{{QuotaStatus: http.StatusBadGateway}, {QuotaMessage: " "}} {
+		if settings.Validate() == nil {
+			t.Fatal("accepted invalid quota settings")
+		}
+	}
+
+	config := DefaultConfig()
+	config.Runtime.QuotaStatus = http.StatusTooManyRequests
+	config.Runtime.QuotaMessage = "Contact the billing team."
+	if err := config.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	gateway := router{workers: newPool(config)}
+	out := httptest.NewRecorder()
+	activity := requestLog{ResponseWriter: out}
+	gateway.writeRouteError(&activity, http.StatusBadGateway, errInsufficientQuota)
+	if out.Code != http.StatusTooManyRequests || out.Header().Get("Retry-After") != "" || !strings.Contains(out.Body.String(), config.Runtime.QuotaMessage) || !strings.Contains(out.Body.String(), `"retryable":false`) {
+		t.Fatalf("invalid quota compatibility response: %d %s", out.Code, out.Body.String())
+	}
+
+	stream := httptest.NewRecorder()
+	gateway.planStreamError(&requestLog{ResponseWriter: stream}, ResponsesAPI, http.StatusBadGateway, errInsufficientQuota)
+	if !strings.Contains(stream.Body.String(), config.Runtime.QuotaMessage) || !strings.Contains(stream.Body.String(), `"code":"insufficient_quota"`) {
+		t.Fatal("missing quota override in stream", stream.Body.String())
 	}
 }
 

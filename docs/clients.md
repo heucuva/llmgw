@@ -24,6 +24,7 @@ Run these commands from the release directory. PowerShell examples use
 | `/status` or `/status --json` | Inspect [gateway performance](operations.md) without sending a prompt. |
 | `/status --costs` or `/status --costs --json` | Show [estimated spend](operations.md#estimated-costs) by model and line item. |
 | `/cache` or `/cache --documents` | List cached file ranges or planner documents for the current listener key. |
+| `/workflows list`, `/workflows show agent`, `/workflows run agent "question"` | [Administer inference workflows](workflows.md#inference-workflow-administration) on the active profile. Live operations require a console session. |
 | `/cache --view REF` or `/cache --contents REF` | Read a summary or transcript, or the file text for a range. See [cache access](operations.md#browse-cached-files). |
 | `/exit` | End the session. |
 
@@ -92,6 +93,7 @@ to chat in a browser.
 | `POST /v1/responses` | Send `input` with the full history. Streaming is supported. Do not send `previous_response_id` or `conversation`. |
 | `GET /v1/status` | Inspect [traffic and capacity](operations.md#watch-routing-and-performance) without running inference. |
 | `GET /v1/progress` | Poll or stream [active requests for this listener key](#agent-progress). Requires a keyed profile. |
+| `GET /v1/progress/{snapshot}` | Read a retained [workflow task snapshot](#workflow-tasks) using the same listener key. |
 
 Try Chat Completions with the default keyless profile:
 
@@ -118,12 +120,40 @@ the top-level category independently of the workload and `X-LLMGW-Workflow`.
 Request bodies default to a 16 MiB limit (`runtime.request_bytes`). For a
 failed call, check the [error code](operations.md#troubleshooting) first.
 
+### Provider credits
+
+When a model provider reports exhausted credits or a billing limit, Chat
+Completions and Responses return HTTP `402 Payment Required` by default:
+
+```json
+{
+  "error": {
+    "type": "insufficient_quota",
+    "code": "insufficient_quota",
+    "retryable": false,
+    "message": "The upstream model provider has insufficient credits or billing quota. Check the provider account balance and billing limits before retrying."
+  }
+}
+```
+
+Check `error.code`, not the message or status alone. Some installations use
+`runtime.quota_status: 429`. Stop automatic retries and alert the operator;
+changing the listener key or retrying immediately will not replenish credits.
+
+Once planner progress has started, HTTP `200` is already committed. Read the
+terminal SSE error instead: Chat sends `data: {"error":{...}}` with
+`error.code`, while Responses sends `event: error` with `type: "error"` and
+`code` at the top level. Both carry `insufficient_quota`, `retryable: false`
+and the configured message. Do not wait for `[DONE]` or `response.completed`
+after a terminal error.
+
 ## Agent progress
 
 Use a separate `GET /v1/progress` connection with the **same listener key**
 as the inference POST. It covers streaming and non-streaming Chat Completions
-and Responses. It sends no model input, chat messages, reasoning, tool data or
-credentials. Other keys, even for the same username, cannot see these requests.
+and Responses. Named runs can include model-generated task titles and IDs.
+It does not include private transcripts, reasoning, tool results or credentials.
+Other keys, even for the same username, cannot see these requests.
 Keyless listeners do not register this route.
 
 By default the response is a JSON array. For periodic updates, send
@@ -168,7 +198,8 @@ data: []
   time. Short stages may fall between snapshots.
 - Clear missing IDs on each update and clear the indicator when the POST
   ends. Success, failure and cancellation all remove the entry; only the
-  inference response tells you the outcome. There is no progress history.
+  inference response tells you the outcome. Named workflow snapshots can
+  outlive the live request.
 - Subscriptions end at `runtime.request_timeout` or on disconnect. Reconnect
   while needed. The gateway rechecks the credential before each subsequent
   update and closes the feed if it is no longer valid.
@@ -177,6 +208,38 @@ This is an llmgw API, not an OpenAI chat event. Clients must consume it to
 display progress. The stock VS Code Custom Endpoint does not do so automatically.
 To watch Copilot without changing its settings or retrieving its listener key,
 open [Live requests](operations.md#live-requests) in the admin console.
+
+### Workflow tasks
+
+[Named runs](planning.md#listener-workflows) return `X-LLMGW-Workflow` and
+a stable `X-LLMGW-Run-ID`. Live progress includes `run.id`, `run.workflow`,
+`run.tasks` and bounded `run.events` when available. Tasks carry `id`,
+`title`, `role`, `depends_on`, `status` and the selected `pool` when known.
+Statuses include `queued`, `running`, `waiting_for_tool`, `blocked` and
+`completed`. Events have increasing sequence numbers within a run.
+
+After a saved turn, use `GET /v1/progress/{snapshot}` with the opaque
+`X-LLMGW-Run-Snapshot` value (an HTTP trailer if progress comments already
+started the stream). It returns the task view, not private model messages.
+Use the newest reference: expiry, eviction and consuming a handoff can
+invalidate older references. Other keys and missing snapshots return 404.
+The run ID and snapshot reference are not resume credentials.
+
+- `auto` uses the advertised `manage_todo_list` contract if compatible.
+  Otherwise use the progress API; unknown progress dialects remain available
+  for coordinator requests using the client's own schema.
+- `todo` requires a compatible advertised progress tool. `todo_tool` can
+  choose a configured alias. It must take `todoList` with numeric `id`, string
+  `title` and `status` supporting `not-started`, `in-progress` and `completed`.
+- `progress` reports task state only through the gateway API. `none` disables
+  task reporting; request-level telemetry remains available.
+
+For compatible todo tools the gateway sends changed lists at handoff points,
+using stable one-based IDs and one in-progress item. These are ordinary
+client tool calls, not SSE events. Return the corresponding tool result as
+usual. The gateway consumes the acknowledgement without replaying it to a
+model. Announcing work does not ask the client to execute it. Native subagent
+calls are separate and require `client_delegation: true` on named workflows.
 
 ## VS Code and Copilot CLI
 

@@ -23,6 +23,7 @@ func TestPlannerPool(t *testing.T) {
 	config := DefaultConfig()
 	astra := *config.Model(DefaultName)
 	astra.Name, astra.APIs = "astra", []string{ChatAPI}
+	config.Model(DefaultName).ReasoningEfforts = []string{"low"}
 	astra.ReasoningEfforts = []string{"low", "high", "xhigh"}
 	astra.ReasoningEffort = "xhigh"
 	config.Models = append(config.Models, astra)
@@ -62,6 +63,19 @@ func TestPlannerPool(t *testing.T) {
 	if !workers.canEscalate(requirements{}) {
 		t.Fatal("planning consumed the exceptional cooldown")
 	}
+
+	facts := requestFacts{API: ResponsesAPI, Effort: "xhigh"}
+	needs := requirements{effort: facts.Effort, planning: true}
+	if _, err := workers.acquireCoordinator(t.Context(), Complex, facts, needs); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("unsupported follow-up must not overflow to the specialist: %v", err)
+	}
+
+	worker, release, err := workers.acquire(Complex, ChatAPI, needs)
+	if err != nil || !worker.Exceptional {
+		t.Fatalf("expected normal overflow to remain available: %v", err)
+	}
+
+	release()
 }
 
 func TestPlannerQueue(t *testing.T) {
@@ -211,6 +225,79 @@ func TestPlannerWaitInactive(t *testing.T) {
 		cancel()
 		if err := <-result; !errors.Is(err, context.Canceled) || len(workers.planner.waiters) != 0 {
 			t.Fatal("client cancellation did not remove an inactive planner waiter")
+		}
+	})
+}
+
+func TestResumedComponentReservesReopenedQuota(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 10 * time.Minute
+		const timeout = 16 * time.Minute
+		const agentPool = "agent-complex"
+		config := DefaultConfig()
+		model := config.Model(DefaultName)
+		model.Capacity = 2
+		model.Cooldown, model.CooldownRequests = units.Duration(interval), new(1)
+		config.Pools = append(config.Pools, PoolConfig{
+			Name: agentPool, Classifications: []Workload{agentPool}, Members: []Member{{Model: DefaultName}},
+		})
+		config.Rules.Queue = []decision.Rule[QueueLimits]{{Then: QueueLimits{
+			MaxWaiters: 8, Timeout: units.Duration(timeout), WaitInactive: true,
+		}}}
+
+		workers := newPool(config)
+		first, release, err := workers.acquire(Complex, ChatAPI, requirements{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := first.beginRequest(); err != nil {
+			t.Fatal(err)
+		}
+		release()
+
+		resume := func() (Endpoint, func(), error) {
+			return workers.resumeComponent(t.Context(), agentPool, DefaultName, requestFacts{API: ResponsesAPI}, requirements{planning: true})
+		}
+		start := time.Now()
+		worker, done, err := resume()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer done()
+
+		if time.Since(start) < interval || time.Since(start) >= timeout {
+			t.Fatal("expected the continuation to wait for the cooldown to reopen")
+		}
+
+		if _, other, err := workers.acquire(Complex, ChatAPI, requirements{}); err == nil {
+			other()
+			t.Error("a competing Chat request took the continuation's reopened quota")
+		} else if !errors.Is(err, ErrBusy) {
+			t.Fatal(err)
+		}
+
+		reopened := time.Now()
+		result := make(chan error, 1)
+		go func() {
+			next, finish, err := resume()
+			if err == nil {
+				err = next.beginRequest()
+				finish()
+			}
+
+			result <- err
+		}()
+		synctest.Wait()
+
+		if err := worker.beginRequest(); err != nil {
+			t.Fatalf("queued continuation failed at dispatch: %v", err)
+		}
+
+		if err := <-result; err != nil || time.Since(reopened) < interval || time.Since(reopened) >= timeout {
+			t.Fatalf("second continuation should use the next allowance, got %v after %s",
+				err,
+				time.Since(reopened))
 		}
 	})
 }
@@ -621,6 +708,10 @@ func TestNamedPoolReservations(t *testing.T) {
 	}
 
 	first := reserve(Standard, "quick", "low")
+	if _, _, err := workers.acquire(Standard, ChatAPI, requirements{targetPool: "quick"}); err != ErrBusy {
+		t.Fatalf("explicit pool escaped to another standard pool: %v", err)
+	}
+
 	second := reserve(Standard, "standard", "")
 	if _, _, err := workers.acquire(Complex, ResponsesAPI, requirements{}); err != ErrBusy {
 		t.Fatal("a third pool exceeded the shared model capacity")
@@ -1127,6 +1218,10 @@ func TestCustomOverflow(t *testing.T) {
 
 	if _, _, err := workers.acquire(Complex, ChatAPI, requirements{}); err != ErrBusy {
 		t.Fatal("unlisted classification escaped to exceptional overflow")
+	}
+
+	if _, _, err := workers.acquire("research", ChatAPI, requirements{targetPool: "complex"}); err != ErrBusy {
+		t.Fatalf("explicit pool escaped to exceptional overflow: %v", err)
 	}
 
 	worker, release, err := workers.acquire("research", ChatAPI, requirements{})

@@ -20,7 +20,10 @@ additional charges. Check [status and logs](operations.md) when tuning them.
 The default guard checks client function calls in Chat Completions and
 Responses, including streams. It blocks the **third identical read or search**
 or the **41st read or search** since the last user prompt or apparent edit
-success. No client hook or profile edit is needed.
+success. The total can be reached entirely by distinct calls. Only calls
+admitted for the client count. A merged read counts once. Blocked requests,
+cache hits and gateway-local `llmgw_search` and `llmgw_read` calls do not
+consume the client's read allowance or advance the paging sequence.
 
 ### Edits and commands
 
@@ -66,14 +69,15 @@ also limits conversion of individual shell reads, not explicit native reads.
 
 ### Delegated file reads
 
-Within one authenticated plan, components can reuse
+Within one authenticated plan, the coordinator and delegated workers can reuse
 text previously returned by the client. For example, after the client returns
-lines 3095-3169, another component asking for lines 3100-3110 receives those
-lines under its own tool-call ID. The worker continues immediately. Only
-misses need a public tool call, including in a mixed batch. A hit still counts
-toward the read limits and can trigger another model generation, but it does
-not spend a correction. Direct routing and the planner's own client calls
-do not use this shortcut.
+lines 3095-3169 to a worker, the coordinator can get lines 3100-3110 under
+its own tool-call ID. Only misses go through the client read guard, including
+in a mixed batch. A local
+hit can trigger another model generation, but it does not count toward total
+or identical reads, change the paging sequence, or spend a correction. Cached
+ranges remain available even after the client read budget is exhausted.
+Direct routing does not use this plan-local cache.
 
 The gateway indexes only matched, client-executed reads using a compatible
 declared reader, an absolute path and at most `max_merge_lines` lines. A
@@ -140,7 +144,9 @@ to disable duplicate command checks. The background limit is independent.
 - **Planner enabled:** the planner and delegated workers share counters
   stored with the encrypted handoff. A blocked call gets a local tool result
   telling the requesting model why it did not run. Only allowed calls reach the
-  client. If a whole batch is blocked, `max_corrections` bounds extra rounds
+  client. A local lookup or cache hit gives the model a result to use even
+  when another call was blocked. Queued calls are screened before stopping.
+  If a whole batch is blocked, `max_corrections` bounds extra rounds
   before returning a normal stop reply, even in until-complete mode. A round
   can involve multiple model calls and incur charges. Set `max_corrections: 0`
   to stop immediately on a fully blocked batch.
@@ -156,7 +162,7 @@ reader guidance, conversion, merging and reuse. `max_sequential: 0` disables onl
 the paging limit; `page_lines` is the largest range considered a small page.
 Use `setup --explicit-defaults` to see `file_guidance` (`{reader}`, `{lines}`),
 `page_message`, `repeat_message` and `total_message` (`{limit}`), `guidance`,
-`stop_reply`, `edit_notice`, `command_notice`, `background_notice` and
+`stop_reply` (`{rule}` and `{limit}`), `edit_notice`, `command_notice`, `background_notice` and
 `action_stop_reply`. `cache_reject` matches read errors and truncation text;
 `edit_failure` matches unsuccessful edit diagnostics. Both are configurable
 Go regular expressions and must not match empty input. Apply changes with a
@@ -166,6 +172,9 @@ request logs show `reads_native` (shell requests converted), `reads_merged`
 (redundant calls folded into another read), `reads_cached` (local hits),
 `reads_missed` (eligible reads sent to the client), `reads_denied`,
 `edits_denied` and `commands_denied`, without file names, arguments or contents.
+When the last denial was a read or search, `read_limit` records the rule and
+threshold, for example `read_limit=max_sequential:2`. The default stop reply
+distinguishes that paging limit from `max_identical` and `max_reads`.
 
 ## Watch reasoning progress
 

@@ -48,6 +48,13 @@ func (profiles *Profiles) Check() ProfileChange {
 	return profiles.check()
 }
 
+func (profiles *Profiles) Active(revision string) bool {
+	profiles.mu.Lock()
+	defer profiles.mu.Unlock()
+
+	return profiles.check().State == "" && profiles.revision == revision
+}
+
 func (profiles *Profiles) check() ProfileChange {
 	handler := profiles.handler
 	handler.mu.Lock()

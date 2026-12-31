@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/heucuva/llmgw/internal/compaction"
 	"github.com/heucuva/llmgw/internal/openai"
 )
 
@@ -43,15 +44,20 @@ func TestExceptionalTask(t *testing.T) {
 		var request struct {
 			Messages []struct{ Content string }
 		}
-		if json.NewDecoder(req.Body).Decode(&request) != nil || len(request.Messages) == 0 || request.Messages[len(request.Messages)-1].Content != exceptionalTask {
+		if json.NewDecoder(req.Body).Decode(&request) != nil || len(request.Messages) < 3 || request.Messages[len(request.Messages)-1].Content != exceptionalTask {
 			t.Error("unexpected second-pass input")
+			return
+		}
+
+		if strings.Contains(strings.ToLower(request.Messages[0].Content), "qwen") || request.Messages[2].Content != `{"solver":"ordinary"}` {
+			t.Error("expected provider-neutral judge instructions and examples")
 		}
 
 		switch decisions.Add(1) {
 		case 1:
 			fmt.Fprint(out, `{"choices":[{"message":{"content":"{\"solver\":\"specialist\"}"}}]}`)
 		case 2:
-			fmt.Fprint(out, `{"choices":[{"message":{"content":"{\"solver\":\"qwen\"}"}}]}`)
+			fmt.Fprint(out, `{"choices":[{"message":{"content":"{\"solver\":\"ordinary\"}"}}]}`)
 		case 3:
 			fmt.Fprint(out, `{"choices":[{"message":{"content":"not a decision"}}]}`)
 		default:
@@ -63,26 +69,33 @@ func TestExceptionalTask(t *testing.T) {
 	config := DefaultConfig()
 	config.Pool(exceptionalPool).Members = []Member{{Model: DefaultName}}
 	workers := newPool(config)
-	check := func(task string) bool {
+	check := func(work Workload, task string) bool {
 		t.Helper()
 		raw, _ := json.Marshal([]map[string]string{{"role": "user", "content": task}})
 		var needs requirements
-		if err := workers.evaluateEscalation(t.Context(), classifier, classifierFacts{Pass: "judge"}, raw, task, Complex, &needs); err != nil {
+		if err := workers.evaluateEscalation(t.Context(), classifier, classifierFacts{Pass: "judge"}, raw, task, work, &needs); err != nil {
 			t.Fatal(err)
 		}
 
 		return needs.escalation != ""
 	}
 
-	for _, ordinary := range []string{"Prove or disprove the lower bound.", strings.Repeat("Design a database with invariants. ", 10), strings.Repeat("We had several failed attempts. ", 10)} {
-		if check(ordinary) || decisions.Load() != 0 {
-			t.Fatal("routine task triggered the judge")
-		}
+	if check("agent-standard", exceptionalTask) || decisions.Load() != 0 {
+		t.Fatal("ordinary Agent tier triggered the judge")
 	}
 
-	for index := range 4 {
-		if check(exceptionalTask) != (index == 0) {
-			t.Fatalf("unexpected promotion decision at %d", index)
+	for _, work := range []Workload{Complex, "agent-complex"} {
+		decisions.Store(0)
+		for _, ordinary := range []string{"Prove or disprove the lower bound.", strings.Repeat("Design a database with invariants. ", 10), strings.Repeat("We had several failed attempts. ", 10)} {
+			if check(work, ordinary) || decisions.Load() != 0 {
+				t.Fatalf("routine %s task triggered the judge", work)
+			}
+		}
+
+		for index := range 4 {
+			if check(work, exceptionalTask) != (index == 0) {
+				t.Fatalf("unexpected %s promotion decision at %d", work, index)
+			}
 		}
 	}
 }
@@ -139,6 +152,7 @@ func TestEscalationHTTP(t *testing.T) {
 	}))
 	defer upstream.Close()
 	config.AllowRemote = true
+	config.Classification.Categories = map[string]Label{}
 	config.Pool(exceptionalPool).Defaults.Cooldown = testCooldown
 	config.Pool(exceptionalPool).Members = []Member{{Model: "astra"}}
 	config.Pool("paid-overflow").Members = nil
@@ -189,6 +203,10 @@ func TestEscalationHTTP(t *testing.T) {
 	handler = newGateway()
 	request(stalledTools(), "astra", "tool_stall")
 	request(stalledTools(), "local", "tool_stall_deferred")
+	handler = newGateway()
+	stalled := strings.Repeat(ordinary+`,{"role":"assistant","content":"`+strings.Repeat("same answer ", 10)+`"},`, 3)
+	request(stalled+`{"role":"user","content":"New topic"}`, "local", "")
+	request(stalled+`{"role":"user","content":"Try again"}`, "astra", "answer_stall")
 	config.Pool(exceptionalPool).Defaults.Schedule = testSchedule(t, `{"timezone":"UTC","days":["mon"]}`)
 	closed := &router{workers: newPool(config), options: Options{Logger: log.New(&logs, "", 0)}}
 	closed.workers.now = func() time.Time { return time.Date(2026, time.December, 26, 12, 0, 0, 0, time.UTC) }
@@ -203,7 +221,7 @@ func TestEscalationHTTP(t *testing.T) {
 	expectedLabel = "research"
 	handler = newGateway()
 	request(hard, "local", "")
-	if judges.Load() != 1 || counts.Load() != 3 || generations.Load() != 3 {
+	if judges.Load() != 1 || counts.Load() != 4 || generations.Load() != 4 {
 		t.Fatalf("judges=%d counts=%d generations=%d",
 			judges.Load(),
 			counts.Load(),
@@ -258,7 +276,7 @@ func TestCompactionSummarySource(t *testing.T) {
 	}
 
 	body["input"] = json.RawMessage(input)
-	policy.Methods = []string{compactAssistant}
+	policy.Methods = []string{compaction.AssistantExcerpts}
 	if source := policy.summarySource(ResponsesAPI, body, nil); source.count != 1 || strings.Contains(string(source.data), "result") {
 		t.Fatal("disabled tool excerpts leaked into the specialist request")
 	}
@@ -482,7 +500,7 @@ func TestCompactionEscalation(t *testing.T) {
 			}))
 			defer server.Close()
 
-			config := DefaultConfig()
+			config := workloadOnlyConfig()
 			config.APIKeys = base.APIKeys
 			config.Runtime.RetryContext = new(false)
 			config.Planner.Compaction = CompactionPolicy{

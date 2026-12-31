@@ -98,7 +98,13 @@ func profileDiff(current, next Config) ProfileChange {
 }
 
 func configuredPool(config Config, services map[string]*npu.Service) (*pool, error) {
+	ledger, err := newCostLedger(config.WithPools())
+	if err != nil {
+		return nil, err
+	}
+
 	workers := newPool(config)
+	workers.stats.costs = ledger
 	for index := range workers.classifiers.slots {
 		classifier := &workers.classifiers.slots[index].worker
 		if classifier.NPU == nil {
@@ -247,6 +253,10 @@ func (handler *Handler) replace(next Config, services map[string]*npu.Service) e
 
 	api := handler.router
 	cache := handler.documents
+	registry, err := next.registry()
+	if err != nil {
+		return err
+	}
 	planning, _ := next.Planner.compile()
 	if !workers.needsDocuments(planning.Compaction) {
 		cache = nil
@@ -267,6 +277,7 @@ func (handler *Handler) replace(next Config, services map[string]*npu.Service) e
 
 	workers.inherit(api.workers)
 	api.workers = workers
+	api.registry = registry
 	api.planning = planning
 	api.readLoop = next.ReadLoop.withDefaults()
 	api.options.NPUs = services

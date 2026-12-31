@@ -24,6 +24,7 @@
 *.pem
 *.passkeys.json
 *.passkeys.json.lock
+*.console.json
 *.token
 *.bak
 .llmgw-*

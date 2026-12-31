@@ -102,6 +102,7 @@ func TestResponseLoopRetry(t *testing.T) {
 	}))
 	defer server.Close()
 	config.AllowRemote = true
+	config.Classification.Categories = map[string]Label{}
 	config.Model("astra").Disabled = false
 	config.Pool(exceptionalPool).Members = []Member{{Model: "astra"}}
 	config.Pool("paid-overflow").Members = nil
@@ -180,7 +181,7 @@ func TestResponseLoopJSON(t *testing.T) {
 		io.WriteString(out, answer)
 	}))
 	defer server.Close()
-	config := DefaultConfig()
+	config := workloadOnlyConfig()
 	config.Model("classifier").BaseURL = server.URL + "/classifier"
 	config.Model(DefaultName).BaseURL = server.URL
 	for _, test := range []struct {
@@ -403,7 +404,7 @@ func TestWatchdogRecovery(t *testing.T) {
 			}))
 			defer mock.Close()
 
-			config := DefaultConfig()
+			config := workloadOnlyConfig()
 			config.Model("classifier").BaseURL = mock.URL + "/classifier"
 			first := config.Model(DefaultName)
 			first.BaseURL, first.APIs = mock.URL+"/first", []string{ChatAPI, ResponsesAPI}
@@ -506,6 +507,16 @@ func TestWatchedReply(t *testing.T) {
 
 	if data, err := read(ChatAPI, start, true); err != errWatchStream || len(data) != 0 {
 		t.Fatal("truncated tool stream escaped")
+	}
+
+	for _, test := range []struct{ api, event string }{
+		{ChatAPI, `{"error":{"code":"insufficient_quota","message":"private"}}`},
+		{ResponsesAPI, `{"type":"error","code":"insufficient_quota","message":"private"}`},
+		{ResponsesAPI, `{"type":"response.failed","response":{"error":{"code":"insufficient_quota"}}}`},
+	} {
+		if data, err := read(test.api, "data: "+test.event+"\n\n", false); err != errInsufficientQuota || len(data) != 0 {
+			t.Fatalf("%s lost streamed quota failure: %v", test.api, err)
+		}
 	}
 
 	cycle := strings.Repeat("check this before proceeding. ", 3)

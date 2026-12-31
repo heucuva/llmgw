@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/heucuva/llmgw/internal/codec"
+	"github.com/heucuva/llmgw/internal/compaction"
 	"github.com/heucuva/llmgw/internal/documents"
 	"github.com/heucuva/llmgw/internal/units"
 )
@@ -116,8 +117,13 @@ func TestCostProfile(t *testing.T) {
 func TestCompactionProfile(t *testing.T) {
 	config := DefaultConfig()
 	config.Planner.Compaction = CompactionPolicy{
-		OverflowMessage: "Trim history. {error}",
-		Retries:         new(0), OnInputOverflow: new(true), InputRecounts: 2, Methods: []string{compactDuplicates, compactJSON},
+		Strategy: compaction.Adaptive, KeepFirstTurns: 2, KeepLastTurns: 3,
+		Adaptive: AdaptiveCompaction{
+			Stages: []string{compaction.Micro, compaction.Ranked}, TriggerPercent: 85, TargetPercent: 70, KeepRecentTools: new(0),
+			CheckpointRunes: 256, CheckpointLabel: "Note: ", SignalPattern: "important", SimilarityPercent: new(85), SimilarityWindow: 4, ToolErrorPattern: "failed",
+		},
+		OverflowMessage: "Trim history. {error}", LocalOmissionFallback: new(true),
+		Retries: new(0), OnInputOverflow: new(true), InputRecounts: 2, Methods: []string{compaction.Deduplicate, compaction.JSON},
 		SpecialistEscalation: SpecialistEscalation{
 			Enabled: new(true), MaxEdits: 7, MaxEditsPerRound: 3, MaxEditRounds: 3,
 			Pools: []string{"simple", exceptionalPool}, AllowedSourcePools: []string{"standard", "complex"}, DeniedSourcePools: []string{"complex"},
@@ -141,11 +147,43 @@ func TestCompactionProfile(t *testing.T) {
 		t.Fatal("an explicit input override must take precedence over the legacy compaction opt-out")
 	}
 
-	if *(CompactionPolicy{}).withDefaults().SpecialistEscalation.Enabled {
+	defaults := (CompactionPolicy{}).withDefaults()
+	if defaults.Strategy != compaction.Excerpts || defaults.KeepFirstTurns != 1 || defaults.KeepLastTurns != 1 {
+		t.Fatal("unexpected history strategy defaults")
+	}
+
+	adaptive := defaults.Adaptive
+	if !reflect.DeepEqual(adaptive.Stages, []string{"compress", "micro", "checkpoint", "ranked"}) || *adaptive.KeepRecentTools != 5 ||
+		adaptive.CheckpointRunes != 512 || *adaptive.SimilarityPercent != 70 || adaptive.TriggerPercent != 100 || adaptive.TargetPercent != 100 ||
+		adaptive.SimilarityWindow != 8 || adaptive.CheckpointLabel == "" || adaptive.ToolErrorPattern == "" || adaptive.SignalPattern == "" {
+		t.Fatal("unexpected adaptive defaults")
+	}
+
+	proactive := (CompactionPolicy{Strategy: compaction.Adaptive, Adaptive: AdaptiveCompaction{TriggerPercent: 90}}).withDefaults()
+	if proactive.InputRecounts != 5 || proactive.Adaptive.TargetPercent != 90 {
+		t.Fatal("adaptive recount and target defaults did not follow the selected policy")
+	}
+
+	if *defaults.SpecialistEscalation.Enabled {
 		t.Fatal("specialist compaction must be opt-in")
 	}
 
+	for _, policy := range []CompactionPolicy{{InputRecounts: 3}, {InputMinExcerptRunes: 32}} {
+		if *policy.withDefaults().LocalOmissionFallback {
+			t.Fatal("explicit recount or excerpt limits must not implicitly allow omissions")
+		}
+	}
+
 	for _, invalid := range []CompactionPolicy{
+		{Strategy: "unknown"}, {KeepFirstTurns: -1}, {KeepLastTurns: -1},
+		{Adaptive: AdaptiveCompaction{Stages: []string{}}}, {Adaptive: AdaptiveCompaction{Stages: []string{"unknown"}}},
+		{Adaptive: AdaptiveCompaction{Stages: []string{compaction.Micro, compaction.Micro}}}, {Adaptive: AdaptiveCompaction{Stages: []string{compaction.Ranked, compaction.Checkpoint}}},
+		{Adaptive: AdaptiveCompaction{KeepRecentTools: new(-1)}}, {Adaptive: AdaptiveCompaction{CheckpointRunes: -1}},
+		{Adaptive: AdaptiveCompaction{CheckpointLabel: " "}}, {Adaptive: AdaptiveCompaction{SignalPattern: "["}}, {Adaptive: AdaptiveCompaction{ToolErrorPattern: "["}},
+		{Adaptive: AdaptiveCompaction{SimilarityPercent: new(-1)}}, {Adaptive: AdaptiveCompaction{SimilarityPercent: new(101)}},
+		{Adaptive: AdaptiveCompaction{SimilarityWindow: -1}},
+		{Adaptive: AdaptiveCompaction{TriggerPercent: 101}}, {Adaptive: AdaptiveCompaction{TargetPercent: -1}},
+		{Adaptive: AdaptiveCompaction{TriggerPercent: 75, TargetPercent: 90}},
 		{OverflowMessage: " "},
 		{Retries: new(-1)}, {InputRecounts: -1}, {ExcerptRunes: -1}, {MinSavingsBytes: -1}, {Omission: " "},
 		{SpecialistEscalation: SpecialistEscalation{MaxEdits: -1}}, {SpecialistEscalation: SpecialistEscalation{MaxEditRounds: -1}},
@@ -160,7 +198,7 @@ func TestCompactionProfile(t *testing.T) {
 		{SpecialistEscalation: SpecialistEscalation{DeniedDestinationPools: []string{"missing"}}},
 		{SummaryInputBytes: -1}, {SummaryMaxTokens: -1}, {SummaryPrompt: " "},
 		{InputMinExcerptRunes: -1}, {ExcerptRunes: 32, InputMinExcerptRunes: 33},
-		{Methods: []string{"unknown"}}, {Methods: []string{compactJSON, compactJSON}},
+		{Methods: []string{"unknown"}}, {Methods: []string{compaction.JSON, compaction.JSON}},
 	} {
 		config.Planner.Compaction = invalid
 		if err := config.Validate(); err == nil {
@@ -198,6 +236,7 @@ func TestPlannerMessageSettings(t *testing.T) {
 
 	for _, invalid := range []PlannerPolicy{
 		{WorkflowLabel: " "}, {CompletedLabel: "done\n"}, {OutstandingLabel: "\t"},
+		{ConflictingIDLabel: " "}, {AvailableIDLabel: "identifier\n"},
 		{CheckpointTemplate: "{{"}, {CheckpointTemplate: "{{.Messages}}"}, {CheckpointTemplate: " "},
 		{ToolDescriptions: map[string]string{"unknown": "custom"}}, {ToolDescriptions: map[string]string{"llmgw_delegate": " "}},
 		{ContinuationMessage: " "}, {ConflictMessage: " "}, {StreamErrorMessage: " "},
@@ -550,8 +589,12 @@ func TestSaveYAML(t *testing.T) {
 	for _, field := range []string{
 		"# allow_remote: false",
 		"# classification:",
+		"#   categories:",
+		"#     implementation:",
 		"#   prompt:",
 		"#   retry_pool: standard",
+		"#   quota_status: 402",
+		"#   quota_message: The upstream model provider",
 		"# rules:",
 		"# planner:",
 		"#   soft_rounds: 16",
@@ -636,6 +679,39 @@ func TestSaveYAML(t *testing.T) {
 
 	if !reflect.DeepEqual(loaded.Rules, defaultRuleSet) {
 		t.Fatal("uncommenting the policy did not restore the bundled rules")
+	}
+}
+
+func TestCategoryProfileDefaults(t *testing.T) {
+	for _, extension := range []string{".yaml", ".json"} {
+		for _, expanded := range []bool{false, true} {
+			for _, categories := range []map[string]Label{nil, {}, {"custom": {Description: "Custom task"}}} {
+				config := DefaultConfig()
+				config.ExplicitDefaults = expanded
+				config.Classification.Categories = categories
+				path := filepath.Join(t.TempDir(), "tasks"+extension)
+				if err := config.Save(path); err != nil {
+					t.Fatal(err)
+				}
+
+				loaded, err := Load(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				want := categories
+				if want == nil {
+					want = defaultMessages.Classification.Categories
+				}
+
+				if !reflect.DeepEqual(loaded.Classification.withDefaults().Categories, want) {
+					t.Fatalf("category settings changed in %s (expanded=%t, overrides=%v)",
+						extension,
+						expanded,
+						categories)
+				}
+			}
+		}
 	}
 }
 
@@ -910,6 +986,30 @@ func TestInvalidModelTemplates(t *testing.T) {
 	}
 }
 
+func TestFollowupWorkload(t *testing.T) {
+	config := DefaultConfig()
+	for _, label := range []Workload{Classification, exceptionalPool, "unknown"} {
+		config.Planner.FollowupWorkload = label
+		if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "planner.followup_workload") {
+			t.Fatalf("expected invalid follow-up workload %q: %v", label, err)
+		}
+	}
+
+	config.Planner.FollowupWorkload = Complex
+	for _, explicit := range []bool{false, true} {
+		config.ExplicitDefaults = explicit
+		path := filepath.Join(t.TempDir(), "profile.yaml")
+		if err := config.Save(path); err != nil {
+			t.Fatal(err)
+		}
+
+		loaded, err := Load(path)
+		if err != nil || loaded.Planner.FollowupWorkload != Complex {
+			t.Fatalf("lost follow-up workload (explicit=%t): %v", explicit, err)
+		}
+	}
+}
+
 func TestExplicitProfile(t *testing.T) {
 	config := DefaultConfig()
 	config.ExplicitDefaults = true
@@ -965,8 +1065,22 @@ func TestExplicitProfile(t *testing.T) {
 		t.Fatal("expanded profile lost adaptive settings")
 	}
 
+	routing, workflows := DefaultConfig().workflowDefaults()
+	if !reflect.DeepEqual(loaded.Router, routing) || !reflect.DeepEqual(loaded.Workflows, workflows) {
+		t.Fatal("expanded profile lost listener workflow defaults")
+	}
+
+	tier := loaded.Workflows[chatWorkflow].Inputs["tier"]
+	if tier.Default != "auto" || len(tier.Options) != 4 || tier.Options[0].Route != "classifier" || tier.Options[3].PoolName() != "complex" {
+		t.Fatalf("unexpected expanded Chat tiers: %+v", tier)
+	}
+
 	if loaded.Planner.StreamUpstreamResponses == nil || !*loaded.Planner.StreamUpstreamResponses || loaded.Planner.StreamProgress == nil || *loaded.Planner.StreamProgress {
 		t.Fatal("expanded profile lost independent upstream and client streaming defaults")
+	}
+
+	if loaded.Planner.RedeliverInterrupted == nil || !*loaded.Planner.RedeliverInterrupted {
+		t.Fatal("expanded profile lost interrupted delivery recovery")
 	}
 
 	if loaded.Planner.DelegationRetries == nil || *loaded.Planner.DelegationRetries != defaultDelegationRetries || loaded.Planner.DelegationRetryPrompt != defaultDelegationRetryPrompt {
@@ -975,6 +1089,10 @@ func TestExplicitProfile(t *testing.T) {
 
 	if loaded.Planner.ToolCallRetries == nil || *loaded.Planner.ToolCallRetries != defaultToolCallRetries || loaded.Planner.ToolCallRetryPrompt != defaultToolCallRetryPrompt {
 		t.Fatal("expanded profile lost tool call retry settings")
+	}
+
+	if !strings.Contains(string(first), `"followup_workload": ""`) || loaded.Planner.FollowupWorkload != "" {
+		t.Fatal("expanded profile must preserve the planner-only default")
 	}
 
 	if !strings.Contains(string(first), `"max_queued_calls": 0`) || loaded.Planner.MaxQueuedCalls != 0 {

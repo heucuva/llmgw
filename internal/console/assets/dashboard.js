@@ -288,10 +288,11 @@ function renderDistribution(id, selected) {
 function graph(canvas, bins, fields, spark = false) {
   const style = getComputedStyle(canvas);
   const spending = fields[0][0] === 'cost';
+  const missingSample = spark ? 0 : null;
   const color = name => style.getPropertyValue(name).trim();
   const labels = bins.map(bin => clock.format(bin.time * 1000));
   const datasets = fields.map(([field, label, variable = '--accent']) => {
-    const data = bins.map(bin => measured.has(field) && !bin[field] ? null : bin[field]);
+    const data = bins.map(bin => measured.has(field) && !bin[field] ? missingSample : bin[field]);
     const pointRadius = data.map((value, index) => value != null && data[index - 1] == null && data[index + 1] == null ? 3 : 0);
     return {
       label, data, borderColor: color(variable), backgroundColor: `${color(variable)}20`,
@@ -481,7 +482,11 @@ function renderCosts(report, history, home) {
     return money(row.estimated);
   };
   const since = new Date(report.since * 1000);
-  const bins = history.filter(bin => bin.time + 60 > report.since).map(bin => ({time: bin.time, cost: bin.cost || 0}));
+  const bins = [];
+  for (const {time, cost} of history) {
+    const inPeriod = time + 60 > report.since;
+    if (home || inPeriod) bins.push({time, cost: inPeriod ? cost ?? 0 : 0});
+  }
   const over = budget > 0 && estimated > budget;
   const tracked = since.toLocaleString([], {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'UTC'}) + ' UTC';
   graph(byID(home ? 'cost-trend' : 'cost-chart'), bins, [['cost', currency, over ? '--danger' : '--accent']], home);

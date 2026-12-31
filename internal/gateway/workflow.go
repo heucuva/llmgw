@@ -1,15 +1,18 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/heucuva/llmgw/internal/codec"
+	"github.com/heucuva/llmgw/internal/workflow/inference"
 )
 
 const (
@@ -26,27 +29,40 @@ var taskRoles = []string{
 	"synthesis",
 }
 
-var adaptiveTaskSchema = planJSON(map[string]any{
-	"type":                 "object",
-	"additionalProperties": false,
-	"required":             []string{"task"},
-	"properties": map[string]any{
-		"task":       map[string]string{"type": "string"},
-		"title":      map[string]string{"type": "string"},
-		"id":         map[string]string{"type": "string"},
-		"parent":     map[string]string{"type": "string"},
-		"role":       map[string]any{"type": "string", "enum": taskRoles},
-		"criteria":   map[string]string{"type": "string"},
-		"depends_on": map[string]any{"type": "array", "items": map[string]string{"type": "string"}},
-	},
-})
+var adaptiveTaskSchema = taskSchema(taskRoles)
+
+func taskSchema(roles []string) json.RawMessage {
+	return planJSON(map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"required":             []string{"task"},
+		"properties": map[string]any{
+			"task":       map[string]string{"type": "string"},
+			"title":      map[string]string{"type": "string"},
+			"id":         map[string]string{"type": "string"},
+			"parent":     map[string]string{"type": "string"},
+			"role":       map[string]any{"type": "string", "enum": roles},
+			"criteria":   map[string]string{"type": "string"},
+			"depends_on": map[string]any{"type": "array", "items": map[string]string{"type": "string"}},
+		},
+	})
+}
+
+func (plan *planState) roles() []string {
+	if plan.flow != nil {
+		return plan.flow.Roles
+	}
+
+	return taskRoles
+}
 
 func validRole(role string) bool {
 	return slices.Contains(taskRoles, role)
 }
 
 func (plan *planState) coordinatorPrompt(policy planningPolicy) string {
-	prompt := policy.Prompt + "\n" + policy.TaskPrompt + "\n" + policy.WorkflowLabel + ": " + plan.Workflow
+	labels := strings.NewReplacer("{roles}", strings.Join(plan.roles(), ", "), "{max_concurrent}", strconv.Itoa(plan.concurrency(policy)))
+	prompt := policy.Prompt + "\n" + labels.Replace(policy.TaskPrompt) + "\n" + policy.WorkflowLabel + ": " + plan.Workflow
 	available := make(map[string]string)
 	for _, tool := range plan.Tools {
 		if kind := policy.ClientTools[tool.Function.Name]; kind != "" {
@@ -108,9 +124,19 @@ func (gateway *router) reviewDraft(ctx context.Context, owner string, plan *plan
 		"evidence": evidence,
 	})
 	reviewer := component{Role: reviewRole, Messages: []planTurn{
-		textTurn("system", gateway.planning.ReviewPrompt), textTurn("user", string(input)),
+		textTurn("system", plan.policy(gateway.planning).ReviewPrompt), textTurn("user", string(input)),
 	}}
-	isolated := planState{API: plan.API, Options: plan.Options}
+	if plan.flow != nil {
+		step := plan.flow.program.Stage(inference.Review)
+		reviewer.Work = step.Workload
+		reviewer.TargetPool = step.TargetPool(plan.Run.Pools)
+	}
+	isolated := planState{
+		API:      plan.API,
+		Options:  plan.Options,
+		flow:     plan.flow,
+		Workflow: plan.Workflow,
+	}
 	if status, err := gateway.runComponent(ctx, owner, &isolated, &reviewer, reviewer.Messages, false, activity); err != nil {
 		return status, err
 	}
@@ -167,120 +193,115 @@ func (source assignmentRef) task(messages []planTurn) (string, error) {
 	return args.Task, nil
 }
 
+func (plan *planState) taskGraph() inference.Graph {
+	metadata := func(parts []component) []inference.Task {
+		tasks := make([]inference.Task, len(parts))
+		for index := range parts {
+			part := &parts[index]
+			tasks[index] = inference.Task{
+				ID: part.ID, Parent: part.Parent, Role: part.Role, Criteria: part.Criteria,
+				Depends: part.Depends, Done: part.Done, Failed: part.Failed, Busy: part.running,
+			}
+		}
+
+		return tasks
+	}
+
+	return inference.Graph{
+		Round: plan.Rounds, Roles: plan.roles(), Active: metadata(plan.Components),
+		Blocked: metadata(plan.Blocked), Results: metadata(plan.Completed),
+	}
+}
+
 func (plan *planState) queueDelegations(calls []functionCall, policy planningPolicy) error {
-	batch := *plan
-	batch.Components = slices.Clip(plan.Components)
+	graph := plan.taskGraph()
+	var batch []component
 	for index, call := range calls {
 		if call.Function.Name != "llmgw_delegate" {
 			continue
 		}
 
 		source := assignmentRef{Turn: len(plan.Messages), Call: index}
-		if err := batch.delegate(call, source, policy); err != nil {
-			return fmt.Errorf("llmgw_delegate at call %d: %w", index+1, err)
+		part, err := plan.decodeAssignment(&graph, call, source, policy)
+		if err != nil {
+			return fmt.Errorf("llmgw_delegate at call %d: %w",
+				index+1,
+				err)
 		}
 
-		batch.Delegated = true
+		batch = append(batch, part)
 	}
 
-	plan.Components, plan.Delegated, plan.WorkerPrompt = batch.Components, batch.Delegated, batch.WorkerPrompt
+	if err := plan.checkAdmission(len(batch)); err != nil {
+		return err
+	}
+
+	if plan.Run != nil {
+		plan.Run.Admitted += len(batch)
+	}
+
+	if len(batch) > 0 {
+		plan.Components = append(plan.Components, batch...)
+		plan.Delegated = true
+		if plan.Workflow != "" && plan.WorkerPrompt == "" {
+			plan.WorkerPrompt = policy.WorkerPrompt
+		}
+	}
+
 	return nil
 }
 
-type completedTaskConflict struct {
-	id string
-}
-
-func (conflict *completedTaskConflict) Error() string {
-	return "duplicate adaptive task id; this task is already complete"
-}
-
-func (plan *planState) nextTaskID() string {
-	for position := len(plan.Components) + 1; ; position++ {
-		id := fmt.Sprintf("task-%d-%d", plan.Rounds, position)
-		if plan.taskByID(id) == nil && !slices.ContainsFunc(plan.Blocked, func(part component) bool { return part.ID == id }) {
-			return id
-		}
-	}
-}
-
-func (plan *planState) delegate(call functionCall, source assignmentRef, policy planningPolicy) error {
+func (plan *planState) decodeAssignment(graph *inference.Graph, call functionCall, source assignmentRef, policy planningPolicy) (component, error) {
 	var args struct {
 		Task, Title, ID, Parent, Role, Criteria string
 		Depends                                 []string `json:"depends_on"`
 	}
 	if plan.Workflow != "" && int64(len(call.Function.Arguments)) > int64(policy.ComponentBytes) {
-		return fmt.Errorf("arguments exceed %d bytes", policy.ComponentBytes)
+		return component{}, fmt.Errorf("arguments exceed %d bytes", policy.ComponentBytes)
 	}
 
 	if codec.Decode([]byte(call.Function.Arguments), &args) != nil || strings.TrimSpace(args.Task) == "" {
-		return errors.New("use the declared argument schema and provide a nonblank task")
+		return component{}, errors.New("use the declared argument schema and provide a nonblank task")
 	}
 
 	if int64(len(args.Task)) > int64(policy.ComponentBytes) {
-		return fmt.Errorf("task exceeds %d bytes", policy.ComponentBytes)
+		return component{}, fmt.Errorf("task exceeds %d bytes", policy.ComponentBytes)
 	}
 
 	part := component{Source: &source, CallID: call.ID, Title: policy.preview(args.Title)}
-	if plan.Workflow != "" {
-		if args.ID == "" {
-			args.ID = plan.nextTaskID()
+	if plan.Workflow == "" {
+		if args.ID != "" || args.Parent != "" || args.Role != "" || args.Criteria != "" || args.Depends != nil {
+			return component{}, errors.New("adaptive delegation requires an adaptive workflow")
 		}
 
-		switch {
-		case args.Role != "" && !validRole(args.Role):
-			return fmt.Errorf("invalid adaptive task role; use one of %s", strings.Join(taskRoles, ", "))
-		case strings.TrimSpace(args.ID) != args.ID:
-			return errors.New("adaptive task id must not have leading or trailing whitespace")
-		}
-
-		if prior := plan.taskByID(args.ID); prior != nil {
-			if prior.Done && !prior.Failed {
-				return &completedTaskConflict{id: prior.ID}
-			}
-
-			return errors.New("duplicate adaptive task id; each new task in this batch needs a distinct id")
-		}
-
-		for _, prior := range plan.Blocked {
-			if prior.ID != args.ID {
-				continue
-			}
-
-			args.Parent, args.Depends, args.Criteria = prior.Parent, prior.Depends, prior.Criteria
-			if prior.Source != nil {
-				part.Source, part.Retry = prior.Source, &source
-			}
-
-			if args.Role == "" {
-				args.Role = prior.Role
-			}
-		}
-
-		part.ID, part.Parent, part.Role, part.Criteria = args.ID, args.Parent, args.Role, args.Criteria
-		if args.Parent != "" && !slices.Contains(args.Depends, args.Parent) {
-			args.Depends = append(args.Depends, args.Parent)
-		}
-
-		for index, id := range args.Depends {
-			if id == "" || plan.taskByID(id) == nil || slices.Contains(args.Depends[:index], id) {
-				return errors.New("task dependencies must be distinct earlier task ids")
-			}
-		}
-
-		part.Depends = args.Depends
-		if plan.WorkerPrompt == "" {
-			plan.WorkerPrompt = policy.WorkerPrompt
-		}
-	} else if args.ID != "" || args.Parent != "" || args.Role != "" || args.Criteria != "" || args.Depends != nil {
-		return errors.New("adaptive delegation requires an adaptive workflow")
+		return part, nil
 	}
 
-	plan.Components = append(plan.Components, part)
-	return nil
+	retry, err := graph.Add(inference.Task{
+		ID: args.ID, Parent: args.Parent, Role: args.Role, Criteria: args.Criteria, Depends: args.Depends,
+	})
+	if err != nil {
+		return component{}, err
+	}
+
+	task := graph.Active[len(graph.Active)-1]
+	part.ID, part.Parent, part.Role = task.ID, task.Parent, task.Role
+	part.Criteria, part.Depends = task.Criteria, task.Depends
+	if plan.flow != nil {
+		part.TargetPool = plan.flow.program.Stage(inference.Execute).TargetPool(plan.Run.Pools)
+	}
+
+	if retry >= 0 && plan.Blocked[retry].Source != nil {
+		part.Source, part.Retry = plan.Blocked[retry].Source, &source
+	}
+
+	return part, nil
 }
 
 func (plan *planState) componentMessages(part *component) ([]planTurn, error) {
+	if part.Static {
+		return plan.queryMessages(part)
+	}
 	if part.Source == nil {
 		return part.Messages, nil
 	}
@@ -343,20 +364,40 @@ func workerBlocked(answer planTurn) bool {
 	return json.Unmarshal([]byte(text), &report) == nil && report.Status == "blocked"
 }
 
-func (plan *planState) readyComponents(policy planningPolicy) []int {
-	limit := policy.MaxComponents
+func (plan *planState) concurrency(policy planningPolicy) int {
+	if plan.Run != nil {
+		return plan.Run.Concurrent
+	}
 	if plan.Workflow == delegateFlow || string(plan.Options["parallel_tool_calls"]) == "false" {
-		if len(plan.Pending) > 0 {
-			return nil
-		}
-
-		limit = 1
+		return 1
 	}
 
-	var waiting []int
-tasks:
+	return cmp.Or(policy.MaxComponents, defaultComponents)
+}
+
+func (plan *planState) readyComponents(policy planningPolicy) []int {
+	limit := plan.concurrency(policy)
+	if plan.Run == nil && len(plan.Pending) > 0 && (plan.Workflow == delegateFlow || string(plan.Options["parallel_tool_calls"]) == "false") {
+		return nil
+	}
+
+	if len(plan.Components) == 0 {
+		return nil
+	}
+
+	graph := plan.taskGraph()
+	for _, call := range plan.Pending {
+		if call.Component >= 0 && call.Component < len(graph.Active) {
+			graph.Active[call.Component].Busy = true
+		}
+	}
+
 	for index := range plan.Components {
 		part := &plan.Components[index]
+		if part.Worker != "" || plan.Workflow == "" {
+			graph.Active[index].Depends = nil
+		}
+
 		if plan.NextCalls != nil {
 			source := part.Source
 			if part.Retry != nil {
@@ -364,46 +405,41 @@ tasks:
 			}
 
 			if source != nil && source.Turn == plan.NextCalls.Turn && source.Call >= plan.NextCalls.Call {
+				graph.Active = graph.Active[:index]
 				break
 			}
 		}
+	}
 
-		if part.Done || slices.ContainsFunc(plan.Pending, func(call pendingCall) bool { return call.Component == index }) {
+	var priorities map[string]int
+	if plan.flow != nil {
+		priorities = plan.flow.Priorities
+	}
+
+	waiting := graph.Ready(limit, priorities, func(index int, id string) {
+		part := &plan.Components[index]
+		part.Failed, part.Done = true, true
+		if !part.Static {
+			report := planJSON(map[string]string{"status": "blocked", "prerequisite": id})
+			plan.Messages = append(plan.Messages, planTurn{Role: "tool", ToolCallID: part.CallID, Content: planJSON(string(report))})
+		}
+	})
+	for _, index := range waiting {
+		part := &plan.Components[index]
+		if part.Source != nil || part.Static || part.Worker != "" || plan.Workflow == "" {
 			continue
 		}
 
-		if part.Worker == "" && plan.Workflow != "" {
-			inputs := make(map[string]json.RawMessage)
-			for _, id := range part.Depends {
-				prior := plan.taskByID(id)
-				if prior == nil || prior.Failed {
-					part.Failed, part.Done = true, true
-					report := planJSON(map[string]string{"status": "blocked", "prerequisite": id})
-					plan.Messages = append(plan.Messages, planTurn{Role: "tool", ToolCallID: part.CallID, Content: planJSON(string(report))})
-					continue tasks
-				}
-
-				if !prior.Done {
-					continue tasks
-				}
-
-				if part.Source == nil {
-					inputs[id] = prior.Messages[len(prior.Messages)-1].Content
-				}
-			}
-
-			if part.Source == nil {
-				last := len(part.Messages) - 1
-				task := planJSON(map[string]any{"task": turnText(part.Messages[last]), "role": part.Role, "criteria": part.Criteria, "prerequisites": inputs})
-				part.Messages[last] = textTurn("system", policy.WorkerPrompt)
-				part.Messages = append(part.Messages, textTurn("user", string(task)))
-			}
+		inputs := make(map[string]json.RawMessage)
+		for _, id := range part.Depends {
+			prior := plan.taskByID(id)
+			inputs[id] = prior.Messages[len(prior.Messages)-1].Content
 		}
 
-		waiting = append(waiting, index)
-		if len(waiting) == limit {
-			break
-		}
+		last := len(part.Messages) - 1
+		task := planJSON(map[string]any{"task": turnText(part.Messages[last]), "role": part.Role, "criteria": part.Criteria, "prerequisites": inputs})
+		part.Messages[last] = textTurn("system", policy.WorkerPrompt)
+		part.Messages = append(part.Messages, textTurn("user", string(task)))
 	}
 
 	return waiting

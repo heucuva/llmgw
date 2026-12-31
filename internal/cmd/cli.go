@@ -91,26 +91,30 @@ func clientTokenFlags(cmd *cobra.Command) {
 }
 
 func clientToken(cmd *cobra.Command) (*memguard.Enclave, error) {
-	path, err := cmd.Flags().GetString("api-key-file")
+	return readToken(cmd, "api-key", "Listener API key")
+}
+
+func readToken(cmd *cobra.Command, flag, label string) (*memguard.Enclave, error) {
+	path, err := cmd.Flags().GetString(flag + "-file")
 	if err != nil {
 		return nil, err
 	}
 
 	var value []byte
 	switch {
-	case cmd.Flags().Changed("api-key-env"):
-		name, err := cmd.Flags().GetString("api-key-env")
+	case cmd.Flags().Changed(flag + "-env"):
+		name, err := cmd.Flags().GetString(flag + "-env")
 		if err != nil {
 			return nil, err
 		}
 
 		if strings.TrimSpace(name) == "" {
-			return nil, errors.New("--api-key-env requires an environment variable name")
+			return nil, fmt.Errorf("--%s-env requires an environment variable name", flag)
 		}
 
 		secret, ok := os.LookupEnv(name)
 		if !ok || strings.TrimSpace(secret) == "" {
-			return nil, errors.New("the environment variable specified by --api-key-env is unset or empty")
+			return nil, fmt.Errorf("the environment variable specified by --%s-env is unset or empty", flag)
 		}
 
 		value = []byte(secret)
@@ -119,10 +123,10 @@ func clientToken(cmd *cobra.Command) (*memguard.Enclave, error) {
 	default:
 		input, ok := cmd.InOrStdin().(*os.File)
 		if !ok || !term.IsTerminal(int(input.Fd())) {
-			return nil, errors.New("use --api-key-file or --api-key-env when piping a prompt")
+			return nil, fmt.Errorf("use --%[1]s-file or --%[1]s-env when piping a prompt", flag)
 		}
 
-		cmd.PrintErr("Listener API key: ")
+		cmd.PrintErr(label + ": ")
 		value, err = term.ReadPassword(int(input.Fd()))
 		cmd.PrintErrln()
 	}
@@ -134,7 +138,7 @@ func clientToken(cmd *cobra.Command) (*memguard.Enclave, error) {
 
 	token := bytes.TrimSpace(value)
 	if len(token) == 0 || bytes.ContainsAny(token, " \n\t\r") {
-		return nil, errors.New("expected one listener API key")
+		return nil, errors.New("expected one " + strings.ToLower(label[:1]) + label[1:])
 	}
 
 	return memguard.NewEnclave(token), nil
@@ -344,7 +348,7 @@ func (chat *conversation) handleLine(cmd *cobra.Command, line string, width int)
 }
 
 func chatManagementCommand(name string) bool {
-	return name == "keys" || name == "setup" || name == "status" || name == "cache" || name == "files"
+	return name == "keys" || name == "setup" || name == "status" || name == "cache" || name == "files" || name == "workflows"
 }
 
 func (chat *conversation) runCommand(cmd *cobra.Command, text string) error {

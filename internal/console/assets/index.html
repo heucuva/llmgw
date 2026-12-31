@@ -35,8 +35,7 @@
       <a href="#cache"><i data-lucide="database"></i>Cache</a>
       <a href="#telemetry"><i data-lucide="chart-spline"></i>Telemetry</a>
       <a href="#costs"><i data-lucide="clipboard"></i>Costs</a>
-      <a href="#chat"><i data-lucide="message-square"></i>Chat</a>
-      <a href="#workflows" id="workflow-link" hidden><i data-lucide="play"></i>Workflows</a>
+      <a href="#workflows" id="workflow-link" title="Workflows and chat"><i data-lucide="layers"></i>Workflows</a>
       <a href="#profile"><i data-lucide="file-cog"></i>Configuration</a>
       <a href="#keys"><i data-lucide="key-round"></i>API keys</a>
       <a href="#administration"><i data-lucide="server"></i>Administration</a>
@@ -260,24 +259,75 @@
       </div>
     </section>
 
-    <section id="chat" hidden>
-      <div class="heading"><div><h1>Chat</h1><span class="muted mono profile-name"></span></div>
-        <button id="new-chat"><i data-lucide="plus"></i>New chat</button>
-      </div>
-      <div class="conversation">
-        <label id="listener-field" hidden>Listener API key<input id="listener" type="password" placeholder="llmgw_..." autocomplete="off" spellcheck="false"></label>
-        <div id="thread" role="log" aria-live="polite"><div id="empty"><i data-lucide="message-square"></i><h2>New conversation</h2></div></div>
-        <p class="error" id="chat-error" role="alert"></p>
-        <form id="composer"><textarea aria-label="Message" id="message" rows="2" placeholder="Message llmgw" required></textarea>
-          <button class="icon primary" id="send" title="Send message" aria-label="Send message"><i data-lucide="arrow-up"></i></button>
-          <button class="icon" id="stop" type="button" hidden title="Stop generating" aria-label="Stop generating"><i data-lucide="square"></i></button>
-        </form>
-      </div>
-    </section>
-
     <section id="workflows" hidden>
-      <div class="heading"><h1>Workflows</h1><span class="mono" id="workflow-dir"></span><span class="muted" id="workflow-storage"></span></div>
-      <div class="workflow-layout">
+      <div class="heading"><h1>Workflows</h1>
+        <div class="cache-views" role="group" aria-label="Workflow type">
+          <button id="inference-tab" aria-pressed="true"><i data-lucide="layers"></i>Inference</button>
+          <button id="local-tab" aria-pressed="false" hidden><i data-lucide="shield-check"></i>Local commands</button>
+        </div>
+        <span class="mono" id="workflow-dir" hidden></span><span class="muted" id="workflow-storage" hidden></span>
+      </div>
+      <div class="workflow-layout" id="inference-panel">
+        <div class="flow-library">
+          <select id="flow-picker" aria-label="Inference workflow"></select>
+          <div class="section-title"><h2>Library</h2><div class="actions">
+            <button id="flow-refresh" class="icon" title="Refresh workflows" aria-label="Refresh workflows"><i data-lucide="refresh-cw"></i></button>
+            <button id="flow-new" class="icon primary" title="Create workflow" aria-label="Create workflow" disabled><i data-lucide="plus"></i></button>
+          </div></div>
+          <input type="search" id="flow-search" aria-label="Filter workflows" placeholder="Filter workflows">
+          <div id="flow-list" role="group" aria-label="Inference workflows"></div>
+          <button id="flow-deleted" aria-pressed="false" hidden><i data-lucide="trash-2"></i>Deleted built-ins</button>
+        </div>
+        <div id="flow-info">
+          <p id="flow-notice" role="status"></p><p class="error" id="flow-error" role="alert"></p>
+          <div id="flow-selected" hidden>
+            <div class="flow-toolbar"><div><h2 id="flow-title" class="mono"></h2><span class="muted" id="flow-origin"></span></div>
+              <div class="actions">
+                <label class="flow-toggle"><input type="checkbox" id="flow-enabled"><span>Enabled</span></label>
+                <button id="flow-edit"><i data-lucide="file-cog"></i>Edit</button>
+                <button id="flow-restore" title="Restore built-in definition"><i data-lucide="rotate-cw"></i>Restore</button>
+                <button id="flow-delete" class="icon" title="Delete workflow" aria-label="Delete workflow"><i data-lucide="trash-2"></i></button>
+              </div>
+            </div>
+            <div id="flow-summary"><ol id="flow-stages" aria-label="Pipeline steps"></ol><div id="flow-limits"></div></div>
+            <div class="flow-tabs" role="group" aria-label="Workflow details">
+              <button id="flow-chat-tab" aria-pressed="false" hidden><i data-lucide="message-square"></i>Chat</button>
+              <button id="flow-run-tab" aria-pressed="true"><i data-lucide="play"></i>Run</button>
+              <button id="flow-definition-tab" aria-pressed="false">Definition</button>
+              <button id="flow-history-tab" aria-pressed="false">History</button>
+              <button id="new-chat" class="icon" title="New chat" aria-label="New chat" hidden><i data-lucide="plus"></i></button>
+            </div>
+            <div id="flow-inputs" hidden></div>
+            <div id="listener-field" hidden>
+              <label for="listener-choice">Listener API key</label>
+              <select id="listener-choice" autocomplete="off" required><option value="">Select a key</option></select>
+              <input id="listener" aria-label="Manual listener API key" type="password" placeholder="llmgw_..." autocomplete="off" spellcheck="false" hidden>
+            </div>
+            <div id="flow-chat" class="conversation" hidden>
+              <div id="thread" role="log" aria-live="polite"><div id="empty"><i data-lucide="message-square"></i><h2>New conversation</h2></div></div>
+              <p class="error" id="chat-error" role="alert"></p>
+              <p class="muted" id="chat-state" role="status"></p>
+              <form id="composer"><textarea aria-label="Message" id="message" rows="2" placeholder="Message llmgw" required disabled></textarea>
+                <button class="icon primary" id="send" title="Send message" aria-label="Send message" disabled><i data-lucide="arrow-up"></i></button>
+                <button class="icon" id="stop" type="button" hidden title="Stop generating" aria-label="Stop generating"><i data-lucide="square"></i></button>
+              </form>
+            </div>
+            <form id="flow-run" autocomplete="off">
+              <label>Prompt<textarea id="flow-prompt" rows="5" required></textarea></label>
+              <div class="actions"><button type="submit" id="flow-submit" class="primary"><i data-lucide="play"></i>Run workflow</button>
+                <button type="button" id="flow-stop" hidden><i data-lucide="square"></i>Cancel</button><span class="muted" id="flow-state" role="status"></span></div>
+              <div id="flow-result"></div>
+            </form>
+            <div id="flow-definition" hidden><label class="flow-toggle"><input type="checkbox" id="flow-effective" checked>Include inherited settings</label><pre id="flow-source"></pre></div>
+            <div id="flow-history" hidden>
+              <div class="section-title"><h2>Manual runs</h2><button class="icon" id="flow-refresh-history" title="Refresh history" aria-label="Refresh history"><i data-lucide="refresh-cw"></i></button></div>
+              <select id="flow-runs" aria-label="Saved manual runs"></select><div id="flow-past"></div>
+              <h2>Routed requests</h2><div id="flow-routed"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="workflow-layout" id="local-panel" hidden>
         <div>
           <form id="workflow-form" autocomplete="off">
             <fieldset id="workflow-fields" disabled>
@@ -328,6 +378,15 @@
     </section>
   </main>
 
+  <dialog id="flow-editor" aria-labelledby="flow-editor-title">
+    <form id="flow-edit-form" autocomplete="off">
+      <div class="section-title"><h2 id="flow-editor-title">Edit workflow</h2><button type="button" id="flow-close" class="icon" aria-label="Close editor" title="Close editor"><i data-lucide="x"></i></button></div>
+      <label>Name<input required id="flow-name" class="mono" spellcheck="false"></label>
+      <label>Definition (JSON)<textarea id="flow-json" class="mono" spellcheck="false" required></textarea></label>
+      <p class="error" role="alert" id="flow-edit-error"></p>
+      <button id="flow-save" class="primary"><i data-lucide="save"></i>Save workflow</button>
+    </form>
+  </dialog>
   <dialog id="file-dialog" aria-labelledby="file-title">
     <div class="section-title"><h2 id="file-title" class="mono"></h2><button class="icon" id="close-file" title="Close preview" aria-label="Close preview"><i data-lucide="x"></i></button></div>
     <p class="muted" id="file-info"></p>

@@ -38,7 +38,7 @@ func (application *app) workflowCommands(root *cobra.Command) {
 		return cmd
 	}
 
-	add("workflows", "List available workflows", cobra.NoArgs)
+	application.inferenceCommands(add("workflows", "List workflows and manage inference workflows", cobra.NoArgs))
 	add("backends", "List workflow model and command availability", cobra.NoArgs)
 	add("roles", "List resolved workflow roles", cobra.NoArgs)
 	add("teams", "List workflow teams", cobra.NoArgs)
@@ -184,7 +184,13 @@ func runWorkflowCommand(cmd *cobra.Command, args []string, options workflow.Opti
 
 	switch cmd.Name() {
 	case "workflows":
-		return printValue(runner.Names(), nil)
+		names := runner.Names()
+		for _, entry := range config.WorkflowCatalog() {
+			if entry.Status != "deleted" {
+				names = append(names, entry.Name)
+			}
+		}
+		return printValue(names, nil)
 	case "backends":
 		return printValue(runner.BackendsStatus(), nil)
 	case "roles":

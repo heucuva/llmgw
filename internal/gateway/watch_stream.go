@@ -415,12 +415,20 @@ func (reply *watchedReply) read(response *http.Response, api string, stream bool
 				}
 			case "response.completed", "response.incomplete", "response.failed":
 				terminal = part.Response
+				if part.Type == "response.failed" && parseProviderFailure(terminal).insufficientQuota() {
+					return nil, errInsufficientQuota
+				}
+
 				if reply.reasoningWatch != nil && !reply.sawDelta {
 					if err := reply.inspectJSON(api, terminal); err != nil {
 						return nil, err
 					}
 				}
 			case "error":
+				if parseProviderFailure(data).insufficientQuota() {
+					return nil, errInsufficientQuota
+				}
+
 				return nil, errWatchStream
 			}
 
@@ -431,7 +439,15 @@ func (reply *watchedReply) read(response *http.Response, api string, stream bool
 			Choices []chatFragment
 			Error   json.RawMessage
 		}
-		if json.Unmarshal(data, &chunk) != nil || (chunk.Error != nil && string(chunk.Error) != "null") {
+		if json.Unmarshal(data, &chunk) != nil {
+			return nil, errWatchStream
+		}
+
+		if chunk.Error != nil && string(chunk.Error) != "null" {
+			if parseProviderFailure(chunk.Error).insufficientQuota() {
+				return nil, errInsufficientQuota
+			}
+
 			return nil, errWatchStream
 		}
 

@@ -2,13 +2,16 @@ import { icons, createParser } from './vendor.js';
 import { cacheDetails, cacheTables, dashboard, resetGraphs } from './dashboard.js';
 import { signIn } from './signin.js';
 import { workflowView } from './workflows.js';
+import { inferenceView } from './inference.js';
 
 const byID = id => document.getElementById(id);
 const show = (id, visible) => { byID(id).hidden = !visible; };
 const text = (id, value) => { byID(id).textContent = value; };
 const date = value => value ? new Date(value).toLocaleDateString() : 'Never';
-const pages = ['overview', 'live-requests', 'models', 'pools', 'cache', 'telemetry', 'costs', 'chat', 'workflows', 'profile', 'keys', 'administration'];
+const pages = ['overview', 'live-requests', 'models', 'pools', 'cache', 'telemetry', 'costs', 'workflows', 'profile', 'keys', 'administration'];
 const workflows = workflowView({ api, byID, show, text, element });
+const inference = inferenceView({ api, byID, show, text, element, workflows, dirty,
+  saved: () => { revision = undefined; refresh().catch(report); } });
 let adminKey = '';
 let snapshot;
 let currentPage;
@@ -45,7 +48,9 @@ async function api(path, options = {}) {
     if (response.headers.get('content-type')?.includes('application/json')) {
       message = JSON.parse(body).error?.message;
     }
-    if (response.status === 401 && path !== 'chat' && snapshot) {
+    if (response.status === 401 && response.headers.get('X-LLMGW-Listener') === 'required') {
+      inference.loadListeners();
+    } else if (response.status === 401 && snapshot) {
       adminKey = '';
       generation?.abort();
       byID('listener').value = '';
@@ -55,6 +60,7 @@ async function api(path, options = {}) {
     }
     throw new Error(message || `Request failed (${response.status})`);
   }
+  if (response.headers.get('X-LLMGW-Settings') === 'failed') text('flow-notice', 'Could not save the listener preference.');
   return response;
 }
 
@@ -79,14 +85,10 @@ async function refresh() {
     document.querySelectorAll('.profile-name').forEach(node => { node.textContent = snapshot.profile; });
     text('identity', `${status.profile} / ${status.listen}`);
     const monitored = running && status.keyed;
-    show('listener-field', monitored);
     show('live-link', monitored);
     show('live-summary', monitored);
-    show('workflow-link', running && status.workflows);
+    inference.status(status);
     if (currentPage && document.querySelector('nav [aria-current]')?.hidden) navigate();
-    byID('listener').required = monitored;
-    byID('send').disabled = byID('message').disabled = !running;
-    byID('message').placeholder = running ? 'Message llmgw' : 'Chat unavailable while the gateway is offline';
     if (!running) {
       byID('listener').value = '';
       byID('create').disabled = true;
@@ -421,12 +423,20 @@ const thread = byID('thread');
 const message = byID('message');
 let history = [];
 let generation;
+let followReplies = true;
+thread.onscroll = () => {
+  if (snapshot && thread.clientHeight) followReplies = thread.scrollHeight - thread.scrollTop - thread.clientHeight <= snapshot.scroll_margin;
+};
+new ResizeObserver(() => {
+  if (followReplies && thread.clientHeight) thread.scrollTop = thread.scrollHeight;
+}).observe(thread);
 function bubble(role, value) {
   const article = element('article', null, role);
   const content = element('span', value);
   if (role === 'assistant') article.append(element('strong', 'llmgw'));
   article.append(content);
   thread.append(article);
+  followReplies = true;
   thread.scrollTop = thread.scrollHeight;
   return content;
 }
@@ -439,9 +449,8 @@ async function readReply(response, output) {
     if (!content) return;
     if (!answer) output.replaceChildren();
     answer += content;
-    const nearBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < snapshot.scroll_margin;
     output.append(content);
-    if (nearBottom) thread.scrollTop = thread.scrollHeight;
+    if (followReplies) thread.scrollTop = thread.scrollHeight;
   }
   if (response.headers.get('content-type')?.includes('text/event-stream')) {
     const parser = createParser({ onEvent(event) {
@@ -465,11 +474,11 @@ async function readReply(response, output) {
 byID('composer').onsubmit = async event => {
   event.preventDefault();
   const prompt = message.value.trim();
-  if (!prompt || generation || snapshot.server_state !== 'running' || (snapshot.keyed && !byID('listener').reportValidity())) return;
+  if (!prompt || generation || byID('send').disabled) return;
   const messages = [...history, { role: 'user', content: prompt }];
-  const headers = { 'Content-Type': 'application/json' };
-  if (snapshot.keyed) headers['X-LLMGW-Key'] = byID('listener').value.trim();
+  const headers = { 'Content-Type': 'application/json', 'If-Match': inference.revision, ...inference.listenerHeaders() };
   generation = new AbortController();
+  inference.chatBusy(true);
   text('chat-error', '');
   show('empty', false);
   show('send', false);
@@ -479,7 +488,7 @@ byID('composer').onsubmit = async event => {
   bubble('user', prompt);
   const output = bubble('assistant', 'Waiting for response...');
   try {
-    const response = await api('chat', { method: 'POST', headers, body: JSON.stringify({ messages }), signal: generation.signal });
+    const response = await api('chat', { method: 'POST', headers, body: JSON.stringify({ messages, inputs: inference.inputValues() }), signal: generation.signal });
     const content = await readReply(response, output);
     history = [...messages, { role: 'assistant', content }];
   } catch (error) {
@@ -488,10 +497,11 @@ byID('composer').onsubmit = async event => {
     if (!generation.signal.aborted) text('chat-error', error.message);
   } finally {
     generation = null;
+    inference.chatBusy(false);
     show('send', true);
     show('stop', false);
     byID('new-chat').disabled = false;
-    if (currentPage === 'chat') message.focus();
+    if (currentPage === 'workflows' && !byID('flow-chat').hidden) message.focus();
   }
 };
 message.onkeydown = event => {
@@ -502,6 +512,7 @@ message.onkeydown = event => {
 };
 byID('stop').onclick = () => generation?.abort();
 byID('new-chat').onclick = () => {
+  inference.resetInputs();
   history = [];
   thread.replaceChildren(byID('empty'));
   show('empty', true);
@@ -523,7 +534,8 @@ function navigate() {
     byID('progress-filter').value = '';
   }
   const [target] = location.hash.slice(1).split('?');
-  currentPage = pages.includes(target) ? target : 'overview';
+  currentPage = target === 'chat' ? 'workflows' : pages.includes(target) ? target : 'overview';
+  if (target === 'chat') window.history.replaceState(null, '', '#workflows');
   if (document.querySelector(`nav a[href="#${currentPage}"]`).hidden) {
     currentPage = 'overview';
     window.history.replaceState(null, '', '#overview');
@@ -540,8 +552,8 @@ function navigate() {
   if (currentPage === 'profile' && !revision) loadProfile().catch(report);
   if (currentPage === 'cache') loadCache();
   if (currentPage === 'keys') loadKeys().catch(report);
-  if (currentPage === 'workflows') workflows.load();
-  if (currentPage === 'chat') thread.scrollTop = thread.scrollHeight;
+  if (target === 'chat') inference.openChat();
+  else if (currentPage === 'workflows') inference.load();
 }
 async function connect(key) {
   adminKey = key;

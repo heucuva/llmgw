@@ -452,6 +452,17 @@ func TestChatManagement(t *testing.T) {
 
 		return status.String()
 	}
+
+	if !hasAgentStages(run("/workflows show agent --definition")) {
+		t.Fatal("missing built-in workflow definition")
+	}
+
+	run("/workflows disable agent")
+	if !strings.Contains(run("/workflows list"), "disabled") {
+		t.Fatal("workflow command did not update the active profile")
+	}
+
+	run("/workflows enable agent")
 	run("/keys init")
 	if !strings.HasPrefix(run("/keys create laptop --user alice --duration forever"), "llmgw_") {
 		t.Fatal("expected a local token")

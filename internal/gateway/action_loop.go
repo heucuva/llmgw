@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -200,20 +201,16 @@ func (window *readWindow) checkCommand(policy ReadLoopPolicy, call functionCall)
 	return ""
 }
 
-func (activity *requestLog) denyTool(policy ReadLoopPolicy, call functionCall) {
-	if matchesTool(policy.EditTools, call.Function.Name) {
+func (activity *requestLog) denyTool(policy ReadLoopPolicy, call functionCall, denial toolDenial) {
+	activity.lastDenial = denial
+	switch {
+	case denial.rule != "":
+		activity.readsDenied++
+	case matchesTool(policy.EditTools, call.Function.Name):
 		activity.editsDenied++
-		return
+	default:
+		activity.commandsDenied++
 	}
-
-	if matchesTool(policy.ShellTools, call.Function.Name) {
-		if _, read := policy.shellRead(call); !read {
-			activity.commandsDenied++
-			return
-		}
-	}
-
-	activity.readsDenied++
 }
 
 func (activity *requestLog) deniedCalls() int {
@@ -221,9 +218,10 @@ func (activity *requestLog) deniedCalls() int {
 }
 
 func (activity *requestLog) stopReply(policy ReadLoopPolicy) string {
-	if activity.editsDenied > 0 || activity.commandsDenied > 0 {
+	denial := activity.lastDenial
+	if denial.rule == "" {
 		return policy.ActionStopReply
 	}
 
-	return policy.StopReply
+	return strings.NewReplacer("{rule}", denial.rule, "{limit}", strconv.Itoa(denial.limit)).Replace(policy.StopReply)
 }

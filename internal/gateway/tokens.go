@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/heucuva/llmgw/internal/compaction"
 	"github.com/heucuva/llmgw/internal/openai"
+	"github.com/heucuva/llmgw/internal/units"
 )
 
 const maxCountBytes = 4096
@@ -106,9 +108,14 @@ func (gateway *router) preflight(ctx context.Context, selected *reservation, nee
 		status, err := request.prepare(ctx, selected.worker, needs.effort, history)
 		if status == http.StatusRequestEntityTooLarge && ctx.Err() == nil {
 			policy := gateway.planning.Compaction.withDefaults()
-			canSummarize := !summaryTried && policy.SpecialistEscalation.allowsSource(selected.worker)
+			canSummarize := !summaryTried && policy.allowsSource(selected.worker)
 			status, err = gateway.compactOverage(ctx, *selected, *needs, &request, body, history, policy, canSummarize, activity, err)
 			summaryTried = summaryTried || canSummarize
+		} else if err == nil && compaction.Policy(gateway.planning.Compaction).SupportsEarlyCompaction() {
+			request.compactEarly(ctx, selected.worker, compaction.Policy(gateway.planning.Compaction.withDefaults()), activity)
+			if ctx.Err() != nil {
+				status, err = http.StatusRequestTimeout, ctx.Err()
+			}
 		}
 
 		if err == nil {
@@ -154,6 +161,47 @@ func (gateway *router) preflight(ctx context.Context, selected *reservation, nee
 	}
 }
 
+func (request *generationRequest) compactEarly(ctx context.Context, worker Endpoint, policy compaction.Policy, activity *requestLog) {
+	if request.budget.remaining == 0 || ctx.Err() != nil {
+		return
+	}
+
+	limit := worker.ContextTokens - 1
+	if worker.MaxInputTokens > 0 {
+		limit = min(limit, worker.MaxInputTokens)
+	}
+
+	used := int(worker.ContextTokens) - request.budget.remaining
+	target := policy.EarlyTarget(used, int(limit))
+	if target == 0 {
+		return
+	}
+
+	trial := *request
+	trial.body = maps.Clone(request.body)
+	key := "max_output_tokens"
+	if request.api == ChatAPI {
+		key = "max_completion_tokens"
+	}
+
+	if request.budget.requested > 0 {
+		trial.body[key] = planJSON(request.budget.requested)
+	} else {
+		delete(trial.body, key)
+	}
+
+	worker.MaxInputTokens = units.Count(target)
+	policy.LocalOmissionFallback = new(false)
+	reason := fmt.Errorf("%s trigger_percent=%d used=%d target=%d",
+		policy.Strategy,
+		policy.Adaptive.TriggerPercent,
+		used,
+		worker.MaxInputTokens)
+	if status, err := trial.recount(ctx, worker, "", trial.api, trial.body, nil, policy, activity, reason); status == 0 && err == nil {
+		*request = trial
+	}
+}
+
 func (gateway *router) compactOverage(ctx context.Context, selected reservation, needs requirements, request *generationRequest, body map[string]json.RawMessage, history *responseHistory, policy CompactionPolicy, canSummarize bool, activity *requestLog, overage error) (int, error) {
 	if !*policy.OnInputOverflow {
 		return http.StatusRequestEntityTooLarge, fmt.Errorf("%w; automatic input compaction is disabled", overage)
@@ -165,7 +213,13 @@ func (gateway *router) compactOverage(ctx context.Context, selected reservation,
 	}
 
 	worker := selected.worker
-	status, err := request.recount(ctx, worker, needs.effort, api, source, history, policy, activity, overage)
+	status, err := request.recount(ctx, worker, needs.effort, api, source, history, compaction.Policy(policy), activity, overage)
+	if status == http.StatusRequestEntityTooLarge && policy.Strategy == compaction.Adaptive && ctx.Err() == nil {
+		if sizes := compaction.RetainedBytes(request.api, request.body); sizes != "" {
+			err = fmt.Errorf("%w; %s", err, sizes)
+		}
+	}
+
 	if status != http.StatusRequestEntityTooLarge || !canSummarize || ctx.Err() != nil {
 		return status, err
 	}
@@ -202,26 +256,64 @@ func (request *generationRequest) recheck(ctx context.Context, worker Endpoint, 
 	return request.budget.apply(ctx, worker, api, body)
 }
 
-func (request *generationRequest) recount(ctx context.Context, worker Endpoint, effort, api string, body map[string]json.RawMessage, history *responseHistory, policy CompactionPolicy, activity *requestLog, overage error) (int, error) {
+func (request *generationRequest) recount(ctx context.Context, worker Endpoint, effort, api string, body map[string]json.RawMessage, history *responseHistory, policy compaction.Policy, activity *requestLog, overage error) (int, error) {
 	original := request.budget.input
+	prepared := policy.UsesPreparedHistory()
+	if prepared {
+		api, body, history = request.api, request.body, nil
+	}
+
+	local := worker.TokenCounter != "" && worker.TokenCounter != openai.ProviderCount
+	strategy, err := policy.NewStrategy(api, body, local)
+	if err != nil {
+		return http.StatusRequestEntityTooLarge, fmt.Errorf("%w; %v", overage, err)
+	}
+
+	passes := strategy.Passes()
 	recounts, previous := 0, 0
-	for pass := 1; pass <= policy.InputRecounts && ctx.Err() == nil; pass++ {
+	var lastStage string
+	for pass := 1; pass <= passes && ctx.Err() == nil; pass++ {
+		candidate := maps.Clone(body)
+		step, ok := strategy.Next(candidate)
+		if !ok {
+			break
+		}
+
 		taskProgress(ctx).report(progressStage{Stage: "compacting", Pool: worker.Pool, Pass: pass})
+		var detail string
 		if activity.logger != nil {
-			activity.printf("#%d context_compaction endpoint=%q pool=%q trigger=input state=compacting pass=%d/%d excerpt_runes=%d reason=%q",
+			switch {
+			case step.Stage != "":
+				detail = fmt.Sprintf("strategy=%s stage=%s removed_turns=%d",
+					policy.Strategy,
+					step.Stage,
+					step.RemovedTurns)
+				if step.Stage == compaction.AssistantExcerpts {
+					detail += fmt.Sprintf(" excerpt_runes=%d", step.ExcerptRunes)
+				}
+
+			case prepared:
+				detail = fmt.Sprintf("strategy=%s removed_turns=%d",
+					policy.Strategy,
+					step.RemovedTurns)
+			default:
+				detail = fmt.Sprintf("excerpt_runes=%d", step.ExcerptRunes)
+			}
+
+			activity.printf("#%d context_compaction endpoint=%q pool=%q trigger=input state=compacting pass=%d/%d %s reason=%q",
 				activity.id,
 				worker.Name,
 				worker.Pool,
 				pass,
-				policy.InputRecounts,
-				policy.ExcerptRunes,
+				passes,
+				detail,
 				overage.Error())
 		}
 
-		candidate := maps.Clone(body)
-		saved, longest := policy.compactInput(api, candidate)
-		if saved > previous {
+		saved := step.SavedBytes
+		if saved > previous && int64(saved) >= int64(policy.MinSavingsBytes) {
 			recounts++
+			lastStage = step.Stage
 			previous = saved
 			before := request.budget.input
 			status, err := request.recheck(ctx, worker, effort, api, candidate, history)
@@ -234,14 +326,21 @@ func (request *generationRequest) recount(ctx context.Context, worker Endpoint, 
 					state = "failed"
 				}
 
-				activity.printf("#%d context_compaction endpoint=%q pool=%q trigger=input saved_bytes=%d methods=%s recount=%d excerpt_runes=%d original_input=%d input=%d state=%s",
+				if prepared {
+					detail += fmt.Sprintf(" recount=%d", recounts)
+				} else {
+					detail = fmt.Sprintf("methods=%s recount=%d excerpt_runes=%d",
+						strings.Join(policy.Methods, ","),
+						recounts,
+						step.ExcerptRunes)
+				}
+
+				activity.printf("#%d context_compaction endpoint=%q pool=%q trigger=input saved_bytes=%d %s original_input=%d input=%d state=%s",
 					activity.id,
 					worker.Name,
 					worker.Pool,
 					saved,
-					strings.Join(policy.Methods, ","),
-					recounts,
-					policy.ExcerptRunes,
+					detail,
 					original,
 					request.budget.input,
 					state)
@@ -252,7 +351,7 @@ func (request *generationRequest) recount(ctx context.Context, worker Endpoint, 
 			}
 
 			overage = err
-			if request.budget.input >= before {
+			if step.StopOnStall && request.budget.input >= before {
 				break
 			}
 		} else if activity.logger != nil {
@@ -261,17 +360,14 @@ func (request *generationRequest) recount(ctx context.Context, worker Endpoint, 
 				worker.Name,
 				worker.Pool,
 				pass,
-				policy.InputRecounts)
+				passes)
 		}
+	}
 
-		if longest <= policy.InputMinExcerptRunes {
-			break
-		}
-
-		policy.ExcerptRunes = max(policy.InputMinExcerptRunes, longest/2)
-		if pass+1 == policy.InputRecounts {
-			policy.ExcerptRunes = policy.InputMinExcerptRunes
-		}
+	if policy.Strategy == compaction.Adaptive {
+		overage = fmt.Errorf("%w; adaptive last_stage=%s",
+			overage,
+			cmp.Or(lastStage, "none"))
 	}
 
 	if recounts == 0 {
@@ -519,10 +615,12 @@ func (worker Endpoint) countInput(ctx context.Context, payload map[string]json.R
 	case count.Error != nil && string(count.Error) != "null":
 		var message string
 		if json.Unmarshal(count.Error, &message) != nil {
-			var detail struct{ Message string }
-			if json.Unmarshal(count.Error, &detail) == nil {
-				message = detail.Message
+			failure := parseProviderFailure(count.Error)
+			if failure.insufficientQuota() {
+				return 0, worker.failure(errInsufficientQuota, openai.CountAPI+" "+quotaCode)
 			}
+
+			message = failure.Message
 		}
 
 		if strings.HasPrefix(strings.ToLower(message), "unexpected endpoint or method") {

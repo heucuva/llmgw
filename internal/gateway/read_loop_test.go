@@ -65,7 +65,7 @@ func TestReadLoopProfile(t *testing.T) {
 	}
 
 	policy.Enabled = new(false)
-	if window.check(policy, read) != "" || window.Total != 2 {
+	if window.check(policy, read) != "" || window.Total != 1 {
 		t.Fatal("disabled guard consumed read budget")
 	}
 
@@ -233,7 +233,7 @@ func TestFileCache(t *testing.T) {
 }
 
 func TestMixedFileReads(t *testing.T) {
-	policy := ReadLoopPolicy{}.withDefaults()
+	policy := ReadLoopPolicy{MaxReads: 2, MaxIdentical: 1}.withDefaults()
 	const path = `/workspace/example.go`
 	read := func(id string, start, end int) functionCall {
 		call := readLoopCall("read_file", string(planJSON(fileSpan{path, start, end})))
@@ -266,8 +266,19 @@ func TestMixedFileReads(t *testing.T) {
 
 	plan.Pending = []pendingCall{{Component: 1, Call: read("again", 1, 3)}}
 	plan.screenReads(policy, activity)
-	if len(plan.Pending) != 0 || activity.readsCached != 1 || activity.readsDenied != 1 {
-		t.Fatal("cache hits bypassed the identical read budget")
+	turns = plan.Components[1].Messages
+	if len(plan.Pending) != 0 || len(turns) != 3 || turns[2].ToolCallID != "again" || turnText(turns[2]) != "one\ntwo\nthree" {
+		t.Fatal("a cached result was blocked by the client read limits")
+	}
+
+	if plan.Reads.Total != 2 || activity.readsCached != 2 || activity.readsMissed != 2 || activity.readsDenied != 0 {
+		t.Fatal("cache hits must not consume the client read budget")
+	}
+
+	plan.Pending = []pendingCall{{Component: 1, Call: read("over-limit", 6, 7)}}
+	plan.screenReads(policy, activity)
+	if len(plan.Pending) != 0 || activity.readsDenied != 1 || activity.readsMissed != 2 {
+		t.Fatal("an uncached read bypassed the client read limit")
 	}
 
 	plan.Reads = readWindow{}
@@ -275,6 +286,107 @@ func TestMixedFileReads(t *testing.T) {
 	plan.screenReads(policy, activity)
 	if len(plan.Pending) != 2 || len(plan.Files.Entries) != 0 || !plan.Pending[0].ReadAt.IsZero() {
 		t.Fatal("used or retained cache data across a mutation")
+	}
+}
+
+func TestPlannerAndWorkerReadBudget(t *testing.T) {
+	policy := ReadLoopPolicy{MaxReads: 1, MaxIdentical: 1, MaxCorrections: new(0)}.withDefaults()
+	read := func(caller int, id string, start, end int) pendingCall {
+		call := readLoopCall("read_file", string(planJSON(fileSpan{"/workspace/source.cpp", start, end})))
+		call.ID = id
+		return pendingCall{Component: caller, Call: call}
+	}
+
+	for _, source := range []int{plannerCaller, 0} {
+		plan := planState{Tools: fileTools(), Components: []component{{}}}
+		plan.reader = policy.reader(plan.Tools, nil)
+		plan.prepareFiles(policy, "owner")
+		activity := &requestLog{}
+		tools := planTools{gateway: &router{readLoop: policy}, plan: &plan, activity: activity}
+		plan.Pending = []pendingCall{read(source, "first", 1, 3)}
+		if !tools.Deliver(false) || len(plan.Pending) != 1 {
+			t.Fatal("the initial read must reach the client")
+		}
+
+		plan.toolResult(plan.Pending[0], planJSON("one\ntwo\nthree"))
+		plan.returnedFile(plan.Pending[0], policy)
+		for _, caller := range []int{plannerCaller, 0} {
+			plan.Pending = []pendingCall{read(caller, "local", 2, 2), read(caller, "miss", 5, 6)}
+			if tools.Deliver(false) || len(plan.Pending) != 0 {
+				t.Fatal("a locally fulfilled read was treated as a fully blocked batch")
+			}
+
+			turns := plan.Messages
+			if caller != plannerCaller {
+				turns = plan.Components[caller].Messages
+			}
+
+			if len(turns) < 2 || turnText(turns[len(turns)-2]) != "two\n" || turnText(turns[len(turns)-1]) != policy.notice(true) {
+				t.Fatal("expected a local slice and a denial only for the uncached range")
+			}
+		}
+
+		if activity.readsCached != 2 || activity.readsDenied != 2 || plan.Reads.Total != 1 || plan.Reads.Corrections != 0 {
+			t.Fatal("only the initial read should be charged")
+		}
+
+		plan.Pending = []pendingCall{read(source, "blocked", 7, 9)}
+		if !tools.Deliver(false) || len(plan.Pending) != 0 || !strings.Contains(turnText(plan.Messages[len(plan.Messages)-1]), "read_loop.max_reads = 1") {
+			t.Fatal("a fully blocked client batch must still stop at the correction limit")
+		}
+	}
+}
+
+func TestLocalLookupWithBlockedRead(t *testing.T) {
+	cache, err := documents.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+
+	policy := ReadLoopPolicy{MaxReads: 1, MaxCorrections: new(0)}.withDefaults()
+	plan := planState{Tools: fileTools(), Reads: readWindow{Total: 1}}
+	tools := planTools{gateway: &router{readLoop: policy, documents: cache}, plan: &plan, activity: &requestLog{}}
+	tools.policy.MaxCalls = 2
+	tools.needs.identity = "owner"
+	lookup := readLoopCall("llmgw_search", `{"query":"inventory"}`)
+	read := readLoopCall("read_file", `{"filePath":"/workspace/source.cpp","startLine":1,"endLine":10}`)
+	plan.Messages = []planTurn{{Role: "assistant", ToolCalls: []functionCall{lookup, read}}}
+	if err := tools.Dispatch(false); err != nil {
+		t.Fatal(err)
+	}
+
+	if tools.Deliver(false) || len(plan.Pending) != 0 || plan.Lookups != 1 || plan.Reads.Total != 1 || plan.Reads.Corrections != 0 {
+		t.Fatal("a local document lookup must return to the planner without consuming a client correction")
+	}
+
+	plan.Pending = []pendingCall{{Component: plannerCaller, Call: read}}
+	if !tools.Deliver(false) || len(plan.Pending) != 0 {
+		t.Fatal("an earlier lookup bypassed the guard on a later batch")
+	}
+}
+
+func TestReadLimitKeepsQueuedWork(t *testing.T) {
+	policy := ReadLoopPolicy{MaxReads: 1, MaxCorrections: new(0)}.withDefaults()
+	plan := planState{Components: []component{{}}, Options: map[string]json.RawMessage{"parallel_tool_calls": planJSON(false)}}
+	tools := planTools{gateway: &router{readLoop: policy}, plan: &plan, activity: &requestLog{}}
+	plan.Pending = []pendingCall{
+		{Call: readLoopCall("grep_search", `{"query":"first"}`)},
+		{Call: readLoopCall("file_search", `{"query":"*.cpp"}`)},
+		{Call: readLoopCall("create_file", `{"filePath":"/workspace/new.go","content":"package inventory"}`)},
+	}
+	if !tools.Deliver(true) || len(plan.Pending) != 1 || len(plan.Queued) != 2 {
+		t.Fatal("expected one client search with two calls queued")
+	}
+
+	tools.Drain()
+	if tools.Deliver(true) || len(plan.Pending) != 0 || len(plan.Queued) != 1 || plan.Reads.Corrections != 0 {
+		t.Fatal("a blocked search stopped the queue before the edit")
+	}
+
+	tools.Drain()
+	if !tools.Deliver(true) || len(plan.Pending) != 1 || plan.Pending[0].Call.Function.Name != "create_file" || plan.Reads.Total != 1 {
+		t.Fatal("the permitted edit did not reach the client")
 	}
 }
 
@@ -456,13 +568,14 @@ func TestNativeReadDispatch(t *testing.T) {
 				}))
 				defer mock.Close()
 
-				config := DefaultConfig()
+				config := workloadOnlyConfig()
 				config.Model("classifier").BaseURL = mock.URL + "/classifier"
 				config.Model(DefaultName).BaseURL = mock.URL + "/worker"
 				var logs strings.Builder
 				options := Options{Logger: log.New(&logs, "", 0)}
 				var auth string
 				if planned {
+					config.ReadLoop.MaxReads = 1
 					config.ReadLoop.MaxCorrections = new(0)
 					options.Keys = testVault(t, &config)
 					token, err := options.Keys.IssueFor("tester", "editor", 0, false)
@@ -551,8 +664,8 @@ func TestNativeReadDispatch(t *testing.T) {
 					body["input"] = []any{map[string]string{"type": "function_call_output", "call_id": calls[0].ID, "output": lines}}
 				}
 
-				if !strings.Contains(post(), "inspected once") || !strings.Contains(logs.String(), "reads_cached=1") || !strings.Contains(logs.String(), "reads_missed=1") {
-					t.Fatal("planner did not complete after a single public tool result")
+				if !strings.Contains(post(), "inspected once") || !strings.Contains(logs.String(), "reads_cached=1") || !strings.Contains(logs.String(), "reads_missed=1") || strings.Contains(logs.String(), "reads_denied=") {
+					t.Fatal("planner did not complete the cached follow-up after using its only client read")
 				}
 
 				status := handler.Status()
@@ -619,6 +732,10 @@ func TestSequentialReads(t *testing.T) {
 		t.Fatal("worker did not receive paging correction")
 	}
 
+	if plan.Reads.Total != 2 || !strings.Contains(activity.stopReply(policy), "read_loop.max_sequential = 2") {
+		t.Fatal("distinct small pages must report the paging rule and count only forwarded reads")
+	}
+
 	plan.Pending = []pendingCall{{Component: 1, Call: third}}
 	plan.screenReads(policy, activity)
 	if len(plan.Pending) != 1 {
@@ -641,14 +758,18 @@ func TestReadLoop(t *testing.T) {
 		t.Fatal("expected the third equivalent call to be denied")
 	}
 
-	for index := 3; index < 40; index++ {
+	if window.Total != 2 || window.Seen[readFingerprint(read)] != 2 {
+		t.Fatal("a locally rejected duplicate consumed the client read budget")
+	}
+
+	for index := 2; index < policy.MaxReads; index++ {
 		if window.check(policy, readLoopCall("glob", `{"query":`+strconv.Itoa(index)+`}`)) != "" {
 			t.Fatal("a distinct search was denied early")
 		}
 	}
 
-	if window.check(policy, readLoopCall("terminal", `{}`)) != "" || !strings.Contains(window.check(policy, read), "40 file reads") {
-		t.Fatal("expected only read tools to count, including rejected attempts")
+	if window.check(policy, readLoopCall("terminal", `{}`)) != "" || !strings.Contains(window.check(policy, read), "40 file reads") || window.Total != policy.MaxReads {
+		t.Fatal("only reads admitted for client execution should count toward the total")
 	}
 
 	edit := readLoopCall("apply_patch", `{}`)
@@ -823,7 +944,7 @@ func TestActionDispatch(t *testing.T) {
 				}))
 				defer mock.Close()
 
-				config := DefaultConfig()
+				config := workloadOnlyConfig()
 				config.Model("classifier").BaseURL = mock.URL + "/classifier"
 				config.Model(DefaultName).BaseURL = mock.URL
 				var logs strings.Builder
@@ -940,7 +1061,7 @@ func TestDirectReadLoop(t *testing.T) {
 				sendPlan(out, api, input.Stream, planTurn{Role: "assistant", ToolCalls: []functionCall{read, edit}})
 			}))
 			defer mock.Close()
-			config := DefaultConfig()
+			config := workloadOnlyConfig()
 			config.Model("classifier").BaseURL = mock.URL + "/classifier"
 			config.Model(DefaultName).BaseURL = mock.URL
 			config.ReadLoop.MaxIdentical = 1
@@ -977,6 +1098,28 @@ func TestDirectReadLoop(t *testing.T) {
 	}
 }
 
+func TestDistinctSearchStop(t *testing.T) {
+	policy := ReadLoopPolicy{MaxReads: 2}.withDefaults()
+	guard := directReads{policy: policy, complete: true}
+	activity := &requestLog{}
+	for _, query := range []string{"inventory", "stock"} {
+		call := readLoopCall("grep_search", string(planJSON(map[string]string{"query": query})))
+		if guard.filter([]functionCall{call}, activity) != nil {
+			t.Fatal("blocked a search before the total limit")
+		}
+	}
+
+	reply := guard.filter([]functionCall{readLoopCall("file_search", `{"query":"*.go"}`)}, activity)
+	if reply == nil || !strings.Contains(turnText(*reply), "read_loop.max_reads = 2") || strings.Contains(turnText(*reply), "repeated") {
+		t.Fatal("distinct searches must report the total limit, not a repeated call")
+	}
+
+	policy.StopReply = "Blocked by {rule} at {limit}."
+	if activity.stopReply(policy) != "Blocked by max_reads at 2." {
+		t.Fatal("the configured read stop reply did not use the triggering limit")
+	}
+}
+
 func TestReadLoopInterruptedBatch(t *testing.T) {
 	policy := ReadLoopPolicy{MaxIdentical: 1}.withDefaults()
 	read := readLoopCall("read", `{}`)
@@ -986,7 +1129,7 @@ func TestReadLoopInterruptedBatch(t *testing.T) {
 	data := planJSON(map[string]any{"choices": []any{map[string]any{
 		"finish_reason": "length", "message": planTurn{Role: "assistant", ToolCalls: []functionCall{read, edit}},
 	}}})
-	if turn := guard.inspect(data, &requestLog{}); turn == nil || len(turn.ToolCalls) > 0 || turnText(*turn) != policy.StopReply {
+	if turn := guard.inspect(data, &requestLog{}); turn == nil || len(turn.ToolCalls) > 0 || !strings.Contains(turnText(*turn), "read_loop.max_identical = 1") {
 		t.Fatal("filtered response promoted a truncated batch to an executable edit")
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/gofrs/flock"
 	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/codec"
+	"github.com/heucuva/llmgw/internal/gateway"
 )
 
 type History struct {
@@ -62,6 +63,21 @@ func (history *History) acquire(id string) (func(), error) {
 		lock.Unlock()
 		os.Remove(path)
 	}, nil
+}
+
+func (history *History) RecordInference(result gateway.WorkflowResult) error {
+	if !identifier.MatchString(result.ID) || !filepath.IsLocal(result.ID) {
+		return errors.New("invalid run ID")
+	}
+
+	release, err := history.acquire(result.ID)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	return history.save(&Run{Request: Request{Name: result.Name}, ID: result.ID, Started: result.Started,
+		State: result.State, Persistent: true, Inference: &result})
 }
 
 func (history *History) save(run *Run) error {

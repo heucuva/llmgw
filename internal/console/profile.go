@@ -8,9 +8,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/heucuva/llmgw/internal/gateway"
+	"github.com/heucuva/llmgw/internal/profile"
 )
 
 func revision(data []byte) string {
@@ -43,27 +43,6 @@ func (console *Console) reload(out http.ResponseWriter, req *http.Request) {
 	}
 
 	out.WriteHeader(http.StatusAccepted)
-}
-
-func verifiedBackup(path string, original []byte) (string, error) {
-	stamp := time.Now().UTC().Format("20060102-150405.000000000")
-	backup := path + ".pre-web-" + stamp + ".bak"
-	file, err := os.OpenFile(backup, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return "", err
-	}
-
-	_, err = file.Write(original)
-	if closeErr := file.Close(); err != nil || closeErr != nil {
-		return "", fmt.Errorf("cannot write profile backup")
-	}
-
-	stored, err := os.ReadFile(backup)
-	if err != nil || !bytes.Equal(stored, original) {
-		return "", fmt.Errorf("profile backup did not verify")
-	}
-
-	return filepath.Base(backup), nil
 }
 
 func (console *Console) saveProfile(out http.ResponseWriter, req *http.Request) {
@@ -113,7 +92,7 @@ func (console *Console) saveProfile(out http.ResponseWriter, req *http.Request) 
 		return
 	}
 
-	backup, err := verifiedBackup(path, original)
+	backup, err := profile.VerifiedBackup(path, "web", original)
 	if err != nil {
 		http.Error(out, "Backup failed; profile unchanged", http.StatusInternalServerError)
 		return

@@ -44,6 +44,8 @@ type Runtime struct {
 	ProbeTimeout          units.Duration `json:"probe_timeout,omitempty"`
 	RetryAfter            units.Duration `json:"retry_after,omitempty"`
 	BusyStatus            int            `json:"busy_status,omitempty"`
+	QuotaStatus           int            `json:"quota_status,omitempty"`
+	QuotaMessage          string         `json:"quota_message,omitempty"`
 	RequestBytes          units.ByteSize `json:"request_bytes,omitempty"`
 	ReplyBytes            units.ByteSize `json:"reply_bytes,omitempty"`
 	MetricBytes           units.ByteSize `json:"metric_bytes,omitempty"`
@@ -120,6 +122,8 @@ func (settings Runtime) WithDefaults() Runtime {
 	settings.ProbeTimeout = cmp.Or(settings.ProbeTimeout, defaultProbe)
 	settings.RetryAfter = cmp.Or(settings.RetryAfter, units.Duration(time.Second))
 	settings.BusyStatus = cmp.Or(settings.BusyStatus, http.StatusServiceUnavailable)
+	settings.QuotaStatus = cmp.Or(settings.QuotaStatus, http.StatusPaymentRequired)
+	settings.QuotaMessage = cmp.Or(settings.QuotaMessage, defaultMessages.QuotaMessage)
 	settings.RequestBytes = cmp.Or(settings.RequestBytes, maxRequestSize)
 	settings.ReplyBytes = cmp.Or(settings.ReplyBytes, maxRequestSize)
 	settings.MetricBytes = cmp.Or(settings.MetricBytes, maxMetricSize)
@@ -193,6 +197,14 @@ func (settings Runtime) Validate() error {
 
 	if settings.BusyStatus != http.StatusServiceUnavailable && settings.BusyStatus != http.StatusTooManyRequests {
 		return errors.New("runtime.busy_status must be 503 or 429")
+	}
+
+	if settings.QuotaStatus != http.StatusPaymentRequired && settings.QuotaStatus != http.StatusTooManyRequests {
+		return errors.New("runtime.quota_status must be 402 or 429")
+	}
+
+	if strings.TrimSpace(settings.QuotaMessage) == "" {
+		return errors.New("runtime.quota_message must be nonblank")
 	}
 
 	if settings.OllamaBinary != "" && !filepath.IsAbs(settings.OllamaBinary) {

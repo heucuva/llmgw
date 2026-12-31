@@ -2,11 +2,19 @@
 
 [Home](../README.md) | [Labels](#classification-labels) | [Categories](#task-categories) | [Rules](#routing-rules) | [Queues](#waiting-for-capacity) | [Classifier](#classifier-pool) | [Escalation](#exceptional-pool)
 
-For a fresh direct request, llmgw makes three decisions:
+For fresh requests, [workflow selection](planning.md#workflow-selection)
+can choose an agent or another named pipeline before model inference.
+A concrete [workflow pool](planning.md#workflow-pools-and-inputs) skips
+classification, promotion and overflow for that stage. Its members still
+follow the normal compatibility, schedule, cooldown, capacity and queue
+rules. With no concrete pool, llmgw makes three decisions:
 
-1. **Classify the work.** A local classifier reads a [text sample](#classifier-input)
-  and returns an enabled workload label. Optionally classify the [task category](#task-categories)
-  separately. Neither decision can name a provider.
+1. **Classify the work.** Unless a fixed route, rule or enabled replay cache
+  supplies the workload, a local classifier reads a [text sample](#classifier-input)
+  and returns an enabled workload label. Built-in Chat's **Automatic** option
+  requests `route: classifier`, so a workload rule or a cached label cannot
+  replace that decision. By default, a separate decision identifies the
+  [task category](#task-categories). Neither decision can name a provider.
 2. **Find a pool.** The gateway checks pools accepting that label in priority
   order. It filters out disabled, incompatible, off-schedule and cooling
   members before applying the [selection strategy](configuration.md#pools-and-overrides).
@@ -41,7 +49,10 @@ different routing policy or an unlisted label.
 
 Built-in pools exist even if omitted. Missing ordinary `classifications`
 default to the built-in's own name. Custom pools specify their labels
-explicitly. A pool used only for classification retries can use `[]`.
+explicitly. Use `classifications: []` on a custom pool to keep it out of
+workload matching. It remains available by name, for example to a workflow
+or as a configured classifier retry pool. Disabling or removing the workflow
+does not remove the pool or make it eligible for automatic classification.
 
 All non-loopback workers (including LAN hosts) must be marked remote. Public
 URLs require HTTPS. Credentials come from `key_env`, not incoming client
@@ -57,14 +68,33 @@ about**. For example, a programming question can run directly, a routine
 implementation can use `delegate`, and a complex redesign can use `review`.
 Categories do not replace the workload labels that authorize ordinary pools.
 
+Omit `classification.categories` to use the 36 built-in categories from
+[OpenRouter's task rankings](https://openrouter.ai/rankings#task-spend).
+Every profile inherits this list, including profiles with custom workload
+labels. The [embedded definitions](../internal/gateway/prompts/messages.yaml)
+are also visible in [setup --explicit-defaults](configuration.md#profile-files).
+Rankings measure usage, not task quality. llmgw does not download rankings
+or send prompts to OpenRouter for classification.
+
+To turn off category classification while keeping workload classification,
+remove any `rules.category` entries and set an explicit empty map:
+
+```yaml
+classification:
+  categories: {}
+```
+
+For legacy `endpoints` profiles, first use [setup --output](configuration.md#profile-files)
+to convert to the models and pools format. A nonempty `categories` map
+**replaces** the built-in list. To keep all 36 categories and customize only
+routing, leave the map out and use the built-in names in `rules.route`.
+
 The [example policy](../examples/routing/categories.yaml) is a fragment for a
 [keyed adaptive planner](planning.md#planner-pool), not a standalone profile.
 Merge its keys into the corresponding profile sections. Replace `local` and
 `local-large` with your model **registration names**, not upstream IDs. Put
 the alternatives in the same ordinary pool to rank them against each other.
-The order is your policy. [OpenRouter rankings](https://openrouter.ai/rankings)
-measure usage, not task quality. llmgw neither downloads rankings nor sends
-prompts to OpenRouter for classification.
+The example below defines just two custom categories:
 
 ```yaml
 classification:
@@ -82,11 +112,14 @@ rules:
       then: {prefer: [local-large, local]}
 ```
 
-1. The usual workload decision runs first. For a new delegated task,
-   `planner.role_routes` can replace its label before these rules run.
+1. Normally the workload decision runs first. A matching role route avoids
+  the workload model call. For [Agent worker pools](planning.md#agent-worker-pools),
+  the category decision runs before any workload model call. An enrolled
+  category selects its pool directly; only an unmapped task needs the
+  fallback workload route.
 2. The first matching `rules.category` supplies a category without another
-   model call. Otherwise, configuring `classification.categories` adds a
-   separate decision on the same local classifier that returned the workload.
+  model call. Otherwise, when categories are enabled, the local classifier
+  makes a separate decision for each eligible request or fresh component.
    It uses the latest user task or component assignment, not a tool result.
    Customize its limits with `rules.classify` and `pass == "category"`.
    The normal NPU stream checks apply. An invalid or unlisted category fails
@@ -95,8 +128,8 @@ rules:
    Matching stops at that entry. With no match the existing workflow and
    scheduling policies apply. Without categories, `category` is empty and
    rules can still match the workload or role without an extra classifier call.
-4. A workflow override applies only to an eligible fresh request with an
-   adaptive planner. It cannot override direct-only requests or recursively
+4. A workflow override applies only to an eligible fresh request reaching
+  classification with an enabled planner. It cannot override direct-only requests or recursively
    plan components. New components are classified independently. A resumed
    plan retains its original category and workflow; pinned workers stay pinned.
 5. Within each matching ordinary pool, the first eligible available model in
@@ -112,7 +145,6 @@ enabled category a `description` and optional `examples` (task strings).
 `classification.category_prompt` replaces the embedded prompt; `{categories}`
 expands to the enabled names and descriptions in name order. With a fully
 custom prompt, specify the choices and the single `category` JSON field.
-Omit `categories` and `rules.category` to disable the additional decision.
 
 Use `cli --show-route` or inspect `X-LLMGW-Category` alongside
 `X-LLMGW-Workload` and `X-LLMGW-Workflow`. For example, the sample routes a
@@ -156,8 +188,8 @@ the requested `effort`. The stages have these additional inputs and actions:
 |---|---|---|
 | `queue` | None | `max_waiters` (zero disables waiting), `timeout`, and optional `wait_inactive`, `initial_backoff`, `max_backoff` and `backoff_factor`. |
 | `classify` | `classifier` (registry name), `mode` (`history`, `delta`, `replay`), `pass` (`primary`, `retry`, `category`, `judge`) | `timeout`, `sample_runes`, `sample_separator`, `temperature`, `max_tokens`, `max_response_bytes`, optional `effort_order` for local retries, and optional `watch_npu` and `npu_retries` for managed classifiers. |
-| `category` | Effective workload `label`, sampled user `text`, `tools` (tools or functions offered), `component` (delegated task), `role` (empty if unnamed) | An enabled category. A final unconditional override makes category selection rules-only. |
-| `route` | Same as `category`, plus `category` | `workflow` (`direct`, `delegate`, `parallel`, `review`) and/or `prefer` (ordered ordinary model registrations). |
+| `category` | Workload `label` (possibly empty before Agent category selection), sampled user or assignment `text`, `tools` (tools or functions offered), `component` (delegated task), `role` (empty if unnamed) | An enabled category. A final unconditional override makes category selection rules-only. |
+| `route` | Same as `category`, plus `category`; `label` is the selected pool name for category-bound tasks | `workflow` (a named listener pipeline or `direct`, `delegate`, `parallel`, `review`) and/or `prefer` (ordered ordinary model registrations). |
 | `specialty` | Routing facts below | A specialty name. Under `specialization`, prefer exceptional members listing that name. |
 | `escalation` | Routing facts below | `{promote: reason}` or `{skip: true}`. Optional `deduplicate_by: answer` identifies repeats by the prior answer instead of the task. An optional `judge` requires a second local decision. |
 | `promoted_label` | Routing facts below | An enabled classification to report after successful promotion. No match keeps the original classification. |
@@ -195,7 +227,11 @@ rules:
 ```
 
 This rule applies to all reservations, including the planner. A waiting
-request appears in `queued` and holds no worker slot. A schedule closure
+request appears in `queued` and holds no worker slot. When a tool continuation
+leaves the queue, it reserves both capacity and any model-level allowance
+before preparing the request. If only one allowance reopens, other requests
+sharing that model must wait for another allowance or reach their own deadline.
+A schedule closure
 longer than the wait budget still times out. An unsupported request never
 enters the queue. The client must keep the connection open; the gateway
 does not run the request in the background after a disconnect.
@@ -227,8 +263,9 @@ answers before a new user turn, `answer_runes` is their trimmed length,
 and `same_request` compares the new and previous user message contents.
 
 A `judge` supplies a `prompt`, distinct `ordinary` and `specialist` decision
-names, and ordered `examples` with `task` and `solver`. Only an affirmative
-specialist decision by a dedicated local classifier promotes the task.
+names, and ordered `examples` with `task` and `solver`. These names are
+decisions, not model IDs. A rule with a judge promotes only on an affirmative
+specialist decision by a dedicated local classifier.
 `skip` stops proactive promotion; overflow is a separate decision. No rule
 can override pool membership, remote opt-in, Chat-only specialist routing,
 capacity, schedules, cooldowns, repeat protection or token budgets. No rule
@@ -367,11 +404,21 @@ Models in the `exceptional` pool must support `chat/completions` but may
 also advertise `responses`. Direct exceptional requests use Chat only.
 This does not restrict a separate planner membership. The pool's
 `classifications` list controls eligibility for automatic overflow (default
-`["complex"]`, `[]` disables overflow). Adding a label does not enable proactive
-first-turn promotion for it; the bundled judge rule matches `complex` only. Manual
-rescue and stall checks are separate. Do not also attach these models to
-ordinary pools. By default,
-members share one 15-minute cooldown across
+`["complex"]`, `[]` disables overflow). Adding a label to this list does not
+enable first-turn promotion for it.
+
+The bundled first-turn rule considers `complex` and `agent-complex` only.
+The request must match both evidence checks and the local judge must choose
+`specialist`. A retry after a detected response loop, three identical tool
+rounds, an explicit `[rescue]` or a retry after three identical long answers
+can request a specialist without the judge. `rules.overflow: []` prevents a
+busy or unsupported pool from triggering overflow but keeps these recoveries.
+On promotion, `simple`, `standard`, `agent-simple` and `agent-standard` report
+`complex` when that label is enabled. Omit `rules.escalation` and
+`rules.promoted_label` to inherit these defaults.
+
+Do not also attach these models to ordinary pools. By default, members share
+one 15-minute cooldown across
 [rescues, stalls, exceptional first turns and overflow](../examples/qwen4/README.md#optional-rare-escalation).
 Repeat protection always spans the whole exceptional pool.
 Ordinary overflow tries all eligible normal pools first regardless of the

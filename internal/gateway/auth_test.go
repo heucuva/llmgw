@@ -866,7 +866,7 @@ func TestUserAffinity(t *testing.T) {
 		io.WriteString(out, `{}`)
 	}))
 	defer upstream.Close()
-	config := DefaultConfig()
+	config := workloadOnlyConfig()
 	config.Model("classifier").BaseURL = upstream.URL + "/classify"
 	config.Model(DefaultName).BaseURL = upstream.URL + "/first"
 	second := *config.Model(DefaultName)

@@ -17,6 +17,13 @@ For a shared machine, start with [listener keys](#listener-api-keys), then
 choose who can administer the [console](operations.md#local-web-console).
 Administrators can change routing and may see cached content across users.
 
+By default, an authenticated administrator can run an inference workflow
+under any active listener key name in the configured vault without retrieving
+its token. Set `admin.allow_listener_selection: false` to require the separate
+listener token for these runs. The [remembered name](configuration.md#console-listener-preferences)
+is a preference, not a credential. Public `/v1` requests on keyed listeners
+still require the actual token. No listener key grants administration.
+
 ## Administration sign-in
 
 The JSON or YAML profile's `admin` section controls the web console and local

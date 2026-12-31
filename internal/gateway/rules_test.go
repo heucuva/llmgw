@@ -42,7 +42,7 @@ func TestRoutingRules(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	config := DefaultConfig()
+	config := workloadOnlyConfig()
 	if err := codec.Decode(data, &config); err != nil {
 		t.Fatal(err)
 	}

@@ -21,6 +21,12 @@ import (
 
 const maxSampleRunes = 2000
 
+func workloadOnlyConfig() Config {
+	config := DefaultConfig()
+	config.Classification.Categories = map[string]Label{}
+	return config
+}
+
 func (worker Endpoint) classify(ctx context.Context, text string) (Workload, error) {
 	return newPool(DefaultConfig()).classify(ctx, worker, classificationInput{text: text}, requestFacts{}, nil)
 }
@@ -50,13 +56,22 @@ func TestClassifierPlaceholders(t *testing.T) {
 }
 
 func TestCategoryClassifier(t *testing.T) {
+	if defaultRules.category == nil || len(defaultRules.category.choices) != 36 || !slices.Contains(defaultRules.category.choices, "implementation") || !slices.Contains(defaultRules.category.choices, "reranking") {
+		t.Fatal("missing built-in task categories")
+	}
+
+	disabled, err := (ClassificationPolicy{Categories: map[string]Label{}}).rules()
+	if err != nil || disabled.category != nil || !slices.Equal(disabled.labels, defaultRules.labels) {
+		t.Fatal("an explicit empty category map should disable only the category decision", err)
+	}
+
 	policy := ClassificationPolicy{Categories: map[string]Label{
 		"programming": {Description: "Writing software", Examples: []string{"Write a Go parser"}},
 		"general":     {Description: "Other tasks"},
 		"hidden":      {Disabled: true},
 	}}
 	rules, err := policy.rules()
-	if err != nil || rules.category == nil || !slices.Equal(rules.labels, defaultRules.labels) || defaultRules.category != nil {
+	if err != nil || rules.category == nil || !slices.Equal(rules.labels, defaultRules.labels) {
 		t.Fatal("categories must be independent of workload labels", err)
 	}
 
@@ -292,6 +307,7 @@ func TestClassifierStream(t *testing.T) {
 		{"tools", `data: {"choices":[{"delta":{"tool_calls":[{}]}}]}` + "\n\n", errClassifierDrift},
 		{"length", start + `data: {"choices":[{"finish_reason":"length","delta":{}}]}` + "\n\n", errClassifierLength},
 		{"provider error", `data: {"error":{"message":"private"}}` + "\n\n", errClassifierGeneration},
+		{"quota", `data: {"error":{"code":"insufficient_quota","message":"private"}}` + "\n\n", errInsufficientQuota},
 		{"error event", "event: error\ndata: private\n\n", errClassifierGeneration},
 		{"stream context code", `data: {"error":{"code":"context_length_exceeded","message":"private"}}` + "\n\n", errClassifierContext},
 		{"event context type", "event: error\n" + `data: {"code":413,"type":"exceed_context_size_error"}` + "\n\n", errClassifierContext},

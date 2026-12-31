@@ -36,6 +36,7 @@ type requestProgress struct {
 
 type progressTask struct {
 	mu      sync.Mutex
+	run     *workflowProgress
 	current progressStage
 	workers []*progressTask
 }
@@ -67,7 +68,8 @@ type RequestProgress struct {
 
 type progressItem struct {
 	RequestProgress
-	ClientID string `json:"client_id,omitempty"`
+	Run      *workflowProgress `json:"run,omitempty"`
+	ClientID string            `json:"client_id,omitempty"`
 }
 
 func (gateway *router) track(owner, api, clientID string, start time.Time) *requestProgress {
@@ -204,7 +206,10 @@ func (gateway *router) progressItems(owner string) []progressItem {
 	gateway.progress.Range(func(_, value any) bool {
 		progress := value.(*requestProgress)
 		if progress.owner == owner {
-			items = append(items, progressItem{RequestProgress: progress.snapshot(), ClientID: progress.clientID})
+			progress.main.mu.Lock()
+			run := progress.main.run
+			progress.main.mu.Unlock()
+			items = append(items, progressItem{RequestProgress: progress.snapshot(), ClientID: progress.clientID, Run: run})
 		}
 
 		return true

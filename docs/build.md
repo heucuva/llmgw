@@ -65,7 +65,8 @@ modified and deleted assets. Rebuild the Go executable after editing embedded as
 [GoReleaser](https://goreleaser.com/install/) v2 builds `llmgw` for Windows,
 Linux and macOS (`darwin`) on `amd64` and `arm64`. Each ZIP (Windows) or
 `.tar.gz` (Linux and macOS) includes the embedded-console executable, guides,
-Qwen example, default routing rules, native build recipe and console dependency notices. Only the
+Qwen example, [provider pricing](configuration.md#provider-pricing), default
+routing rules, native build recipe and console dependency notices. Only the
 Windows `amd64` ZIP includes the portable Ollama installer. Models and native
 NPU runtimes are separate downloads.
 
@@ -79,7 +80,7 @@ goreleaser release --snapshot --clean
 
 `--clean` replaces `dist/`, which contains the archives and `checksums.txt`.
 Inspect a ZIP and a tarball before tagging. Check that the executable,
-`README.md`, `docs/`, `examples/qwen4/`, `internal/gateway/rules.yaml`,
+`README.md`, `docs/`, `pricing/openai.json`, `examples/qwen4/`, `internal/gateway/rules.yaml`,
 `build/CMakeLists.txt`, `go-notices.txt` and `internal/console/assets/notices.txt`
 are present. The release hook runs `go run -mod=readonly ./build/notices` to
 collect Go toolchain and dependency notices from a temporary vendor tree.

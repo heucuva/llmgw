@@ -42,37 +42,34 @@ type ClassificationPolicy struct {
 	Prompt           string             `json:"prompt,omitempty"`
 	Labels           map[Workload]Label `json:"labels,omitempty"`
 	CategoryPrompt   string             `json:"category_prompt,omitempty"`
-	Categories       map[string]Label   `json:"categories,omitempty"`
+	Categories       map[string]Label   `json:"categories,omitzero"`
 	RetryPool        string             `json:"retry_pool,omitempty"`
 }
 
 func explicitClassification() ClassificationPolicy {
-	policy := ClassificationPolicy{
-		MediaPlaceholder: defaultMediaPlaceholder,
-		ToolPlaceholder:  defaultToolPlaceholder,
-		Prompt:           defaultClassifierPrompt,
-		CategoryPrompt:   defaultCategoryPrompt,
-		RetryPool:        string(Standard),
-		Labels:           maps.Clone(defaultMessages.Classification.Labels),
-	}
-	for _, example := range defaultExamples {
-		label := policy.Labels[example.Work]
-		label.Examples = append(label.Examples, example.Task)
-		policy.Labels[example.Work] = label
-	}
-
-	return policy
+	return ClassificationPolicy{
+		RetryPool: string(Standard),
+	}.withDefaults()
 }
 
 func (policy ClassificationPolicy) withDefaults() ClassificationPolicy {
 	if policy.Prompt == "" && len(policy.Labels) == 0 {
-		defaults := explicitClassification()
-		policy.Prompt, policy.Labels = defaults.Prompt, defaults.Labels
+		policy.Prompt = defaultClassifierPrompt
+		policy.Labels = maps.Clone(defaultMessages.Classification.Labels)
+		for _, example := range defaultExamples {
+			label := policy.Labels[example.Work]
+			label.Examples = append(label.Examples, example.Task)
+			policy.Labels[example.Work] = label
+		}
 	}
 
 	policy.MediaPlaceholder = cmp.Or(policy.MediaPlaceholder, defaultMediaPlaceholder)
 	policy.ToolPlaceholder = cmp.Or(policy.ToolPlaceholder, defaultToolPlaceholder)
 	policy.CategoryPrompt = cmp.Or(policy.CategoryPrompt, defaultCategoryPrompt)
+	if policy.Categories == nil {
+		policy.Categories = maps.Clone(defaultMessages.Classification.Categories)
+	}
+
 	return policy
 }
 
@@ -125,7 +122,7 @@ func (policy ClassificationPolicy) rules() (decisionRules, error) {
 
 	prompt := policy.Prompt
 	if useDescriptions {
-		defaults := explicitClassification()
+		defaults := &defaultMessages.Classification
 		var descriptions []string
 		for _, name := range labels {
 			description := strings.TrimSpace(policy.Labels[name].Description)
@@ -293,37 +290,33 @@ func (workers *pool) classify(ctx context.Context, worker Endpoint, input classi
 	return result.Workload, nil
 }
 
-func (workers *pool) taskRoute(ctx context.Context, classifier Endpoint, mode string, facts categoryFacts, activity *requestLog) (string, RoutePreference, error) {
+func (workers *pool) taskCategory(ctx context.Context, classifier Endpoint, mode string, facts *categoryFacts, activity *requestLog) (string, error) {
 	limits, err := workers.policy.classify.Decide(classifierFacts{facts.requestFacts, classifier.Name, mode, "category"})
 	if err != nil {
-		return "", RoutePreference{}, classifierError("category limit rule failed")
+		return "", classifierError("category limit rule failed")
 	}
 
 	facts.Text = limits.sample(facts.Text)
-	category, err := workers.policy.category.Decide(facts)
+	category, err := workers.policy.category.Decide(*facts)
 	if err != nil {
-		return "", RoutePreference{}, classifierError("category override rule failed")
+		return "", classifierError("category override rule failed")
 	}
 
 	if rules := workers.rules.category; category == "" && rules != nil {
+		taskProgress(ctx).report(progressStage{Stage: "classifying", Pool: classifier.Pool})
 		var result struct{ Category string }
 		if err := classifier.classifierResult(ctx, rules.input(facts.Text, limits), rules.decisionSchema, &result, limits, workers.stats, activity); err != nil {
-			return "", RoutePreference{}, err
+			return "", err
 		}
 
 		if !slices.Contains(rules.choices, result.Category) {
-			return "", RoutePreference{}, classifierError("classifier returned an unknown category")
+			return "", classifierError("classifier returned an unknown category")
 		}
 
 		category = result.Category
 	}
 
-	route, err := workers.policy.route.Decide(routeFacts{facts, category})
-	if err != nil {
-		return "", RoutePreference{}, classifierError("task routing rule failed")
-	}
-
-	return category, route, nil
+	return category, nil
 }
 
 func decisionFormat[Name ~string](name, field string, labels []Name) decisionSchema {
@@ -433,17 +426,25 @@ func (worker Endpoint) classifierAttempt(ctx context.Context, request map[string
 	defer response.Body.Close()
 	decoder := json.NewDecoder(io.LimitReader(response.Body, int64(limits.MaxResponseBytes)))
 	if response.StatusCode != http.StatusOK {
+		var envelope struct{ Error providerFailure }
+		if response.StatusCode == http.StatusPaymentRequired {
+			return errInsufficientQuota
+		}
+		if decoder.Decode(&envelope) != nil {
+			envelope.Error = providerFailure{}
+		}
+		if envelope.Error.insufficientQuota() {
+			return errInsufficientQuota
+		}
+
 		switch response.StatusCode {
 		case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
-			if classifierContextExceeded(decoder) {
+			if envelope.Error.contextExceeded() {
 				return errClassifierContext
 			}
 
 		case http.StatusInternalServerError:
-			var failure struct {
-				Error struct{ Message string }
-			}
-			if decoder.Decode(&failure) == nil && strings.Contains(failure.Error.Message, "Unexpected empty grammar stack") {
+			if strings.Contains(envelope.Error.Message, "Unexpected empty grammar stack") {
 				return classifierError("classifier returned HTTP 500: empty grammar stack during structured generation; check the classifier runtime")
 			}
 		}
@@ -458,6 +459,7 @@ func (worker Endpoint) classifierAttempt(ctx context.Context, request map[string
 	}
 
 	var completion struct {
+		Error   *providerFailure
 		Usage   json.RawMessage
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
@@ -466,6 +468,10 @@ func (worker Endpoint) classifierAttempt(ctx context.Context, request map[string
 	}
 	if decoder.Decode(&completion) != nil {
 		return classifierError("classifier returned an invalid completion")
+	}
+
+	if completion.Error != nil && completion.Error.insufficientQuota() {
+		return errInsufficientQuota
 	}
 
 	if completion.Usage != nil {
@@ -492,21 +498,8 @@ func (worker Endpoint) classifierAttempt(ctx context.Context, request map[string
 	return nil
 }
 
-type classifierFailure struct {
-	Code    json.RawMessage
-	Type    string
-	Message string
-}
-
-func classifierContextExceeded(decoder *json.Decoder) bool {
-	var failure struct{ Error classifierFailure }
-	return decoder.Decode(&failure) == nil && failure.Error.contextExceeded()
-}
-
-func (failure classifierFailure) contextExceeded() bool {
-	var code string
-	json.Unmarshal(failure.Code, &code)
-	for _, identifier := range []string{code, failure.Type} {
+func (failure providerFailure) contextExceeded() bool {
+	for _, identifier := range []string{failure.code(), failure.Type} {
 		switch identifier {
 		case "context_length_exceeded", "context_window_exceeded", "exceed_context_size_error":
 			return true

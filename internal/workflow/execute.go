@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/heucuva/llmgw/internal/gateway"
 )
 
 type Result struct {
@@ -23,15 +25,16 @@ type Result struct {
 
 type Run struct {
 	Request
-	ID         string    `json:"id"`
-	Parent     string    `json:"parent,omitempty"`
-	Directory  string    `json:"directory"`
-	Team       string    `json:"team,omitempty"`
-	Started    time.Time `json:"started"`
-	State      string    `json:"state"`
-	Steps      []Result  `json:"steps"`
-	Persistent bool      `json:"persistent"`
-	Definition string    `json:"definition"`
+	Inference  *gateway.WorkflowResult `json:"inference,omitempty"`
+	ID         string                  `json:"id"`
+	Parent     string                  `json:"parent,omitempty"`
+	Directory  string                  `json:"directory"`
+	Team       string                  `json:"team,omitempty"`
+	Started    time.Time               `json:"started"`
+	State      string                  `json:"state"`
+	Steps      []Result                `json:"steps"`
+	Persistent bool                    `json:"persistent"`
+	Definition string                  `json:"definition"`
 }
 
 func (plan *Plan) execute(ctx context.Context, step Step, outputs map[string]string, result *Result) error {

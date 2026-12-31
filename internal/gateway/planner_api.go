@@ -346,23 +346,30 @@ func (activity *requestLog) planProgress(stage string) error {
 		activity.Header().Set("Cache-Control", "no-cache")
 		activity.Header().Add("Trailer", EndpointHeader)
 		activity.Header().Add("Trailer", ResumeHeader)
+		if activity.Header().Get(RunIDHeader) != "" {
+			activity.Header().Add("Trailer", SnapshotHeader)
+		}
 	}
 
 	_, err := fmt.Fprintf(streamWriter{activity}, ": llmgw stage=%s round=%d\n\n", stage, activity.planRound)
 	return err
 }
 
-func (activity *requestLog) planStreamError(api string, status int, message string) {
+func (gateway *router) planStreamError(activity *requestLog, api string, status int, cause error) {
 	activity.stage = "stream_error"
-	activity.plannerError = fmt.Sprintf("planner HTTP %d round=%d", status, activity.planRound)
-	failure := map[string]any{"code": "gateway_error", "message": message}
+	failure := map[string]any{"type": "gateway_error", "code": "gateway_error", "message": gateway.planning.StreamErrorMessage}
+	if errors.Is(cause, errInsufficientQuota) {
+		status = gateway.workers.runtime.QuotaStatus
+		failure = gateway.workers.runtime.quotaError()
+	}
+
+	activity.plannerError = fmt.Sprintf("planner HTTP %d round=%d code=%s", status, activity.planRound, failure["code"])
 	if api == ResponsesAPI {
 		failure["type"], failure["sequence_number"], failure["param"] = "error", 0, nil
 		fmt.Fprintf(streamWriter{activity}, "event: error\ndata: %s\n\n", planJSON(failure))
 		return
 	}
 
-	failure["type"] = "gateway_error"
 	fmt.Fprintf(streamWriter{activity}, "data: %s\n\n", planJSON(map[string]any{"error": failure}))
 }
 

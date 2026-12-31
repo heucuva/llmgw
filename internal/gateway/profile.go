@@ -37,6 +37,7 @@ type Settings struct {
 type Model struct {
 	Target
 	Name                    string   `json:"name"`
+	PricingProvider         string   `json:"pricing_provider,omitempty"`
 	Remote                  bool     `json:"remote,omitempty"`
 	Disabled                bool     `json:"disabled,omitempty"`
 	Capacity                int      `json:"capacity"`
@@ -104,8 +105,9 @@ func (settings Settings) explicit() map[string]any {
 func (policy PlannerPolicy) explicit() any {
 	var expanded struct {
 		PlannerPolicy
-		MaxQueuedCalls int `json:"max_queued_calls"`
-		Compaction     struct {
+		FollowupWorkload Workload `json:"followup_workload"`
+		MaxQueuedCalls   int      `json:"max_queued_calls"`
+		Compaction       struct {
 			CompactionPolicy
 			Specialist struct {
 				SpecialistEscalation
@@ -117,6 +119,7 @@ func (policy PlannerPolicy) explicit() any {
 		} `json:"compaction"`
 	}
 	expanded.PlannerPolicy = policy.withDefaults()
+	expanded.FollowupWorkload = policy.FollowupWorkload
 	expanded.MaxQueuedCalls = policy.MaxQueuedCalls
 	expanded.Compaction.CompactionPolicy = expanded.PlannerPolicy.Compaction
 	specialist := &expanded.Compaction.Specialist
@@ -149,6 +152,7 @@ func (config Config) fileSettings() any {
 	config.Runtime = config.Runtime.WithDefaults()
 	config.Costs = config.Costs.withDefaults()
 	config.PlannerCache = config.PlannerCache.WithDefaults()
+	config.Router, config.Workflows = config.workflowDefaults()
 	if config.Admin != nil {
 		config.Admin = new(config.Admin.WithDefaults())
 	}
@@ -177,6 +181,7 @@ func (config Config) fileSettings() any {
 
 		fields := model.Settings.explicit()
 		fields["name"], fields["model"], fields["base_url"] = model.Name, model.Model, model.BaseURL
+		fields["pricing_provider"] = model.PricingProvider
 		if model.NPU != nil {
 			fields["npu"] = model.NPU.WithDefaults()
 		}
@@ -256,6 +261,10 @@ func (config Config) yamlOverrides() Config {
 
 	if config.Classification.CategoryPrompt == defaultCategoryPrompt {
 		config.Classification.CategoryPrompt = ""
+	}
+
+	if reflect.DeepEqual(config.Classification.Categories, policy.Categories) {
+		config.Classification.Categories = nil
 	}
 
 	if config.Classification.RetryPool == defaults.Classification.RetryPool {
@@ -618,7 +627,9 @@ func (group PoolConfig) validate(policy ClassificationPolicy, labels []Workload,
 		return nil
 	}
 
-	if len(group.Classifications) == 0 && group.Name != exceptionalPool && group.Name != policy.RetryPool && !compactor {
+	builtin := group.Name == string(Simple) || group.Name == string(Standard) || group.Name == string(Complex)
+	dedicated := !builtin && group.Classifications != nil
+	if len(group.Classifications) == 0 && !dedicated && group.Name != exceptionalPool && group.Name != policy.RetryPool && !compactor {
 		return fmt.Errorf("pool %q has no classifications", group.Name)
 	}
 
@@ -703,6 +714,7 @@ func (config Config) validatePools(port string) error {
 	}
 
 	groups := make(map[string]bool)
+	ordinaryPools := make(map[string]bool)
 	roles := make(map[string]string)
 	availableRoutes := make(map[Workload]bool)
 	var enabled, classifierEnabled, plannerEnabled bool
@@ -762,6 +774,10 @@ func (config Config) validatePools(port string) error {
 			}
 
 			if !worker.Disabled && (!worker.Remote || config.AllowRemote) {
+				if group.Name != plannerPool && role == "answer" {
+					ordinaryPools[group.Name] = true
+				}
+
 				if group.Name == plannerPool {
 					plannerEnabled = true
 				} else if worker.IsClassifier() {
@@ -778,7 +794,58 @@ func (config Config) validatePools(port string) error {
 		}
 	}
 
+	registry, err := config.registry()
+	if err != nil {
+		return err
+	}
+
+	for _, rule := range registry.Workloads {
+		if !availableRoutes[rule.Then] {
+			return fmt.Errorf("router.workloads: no enabled pool for %q", rule.Then)
+		}
+	}
+	for name, definition := range registry.definitions {
+		for key, input := range definition.Inputs {
+			for _, option := range input.Options {
+				if pool := option.PoolName(); pool != "" && !ordinaryPools[pool] {
+					return fmt.Errorf("workflows.%s.inputs.%s: no enabled ordinary pool named %q", name, key, pool)
+				}
+			}
+		}
+
+		for role, label := range config.Workflows[name].RoleRoutes {
+			if !slices.Contains(definition.Roles, role) || !availableRoutes[label] {
+				return fmt.Errorf("workflows.%s: invalid role route %q: %q", name, role, label)
+			}
+		}
+		for _, step := range definition.Steps {
+			for category, pool := range step.CategoryPools {
+				if category != "*" && (rules.category == nil || !slices.Contains(rules.category.choices, category)) {
+					return fmt.Errorf("workflows.%s step %s: unknown or disabled category %q", name, step.Name, category)
+				}
+
+				if !ordinaryPools[pool] {
+					return fmt.Errorf("workflows.%s step %s: no enabled ordinary pool named %q", name, step.Name, pool)
+				}
+			}
+
+			if step.Pool != "" && !ordinaryPools[step.Pool] {
+				return fmt.Errorf("workflows.%s step %s: no enabled ordinary pool named %q", name, step.Name, step.Pool)
+			}
+
+			if step.Workload != "" && !availableRoutes[step.Workload] {
+				return fmt.Errorf("workflows.%s: no enabled pool for %q", name, step.Workload)
+			}
+		}
+	}
 	for index, rule := range stages.Route {
+		switch name := rule.Then.Workflow; name {
+		case "", directFlow, delegateFlow, parallelFlow, reviewFlow:
+		default:
+			if registry.definitions[name] == nil && !registry.disabled[name] {
+				return fmt.Errorf("rules.route[%d]: unknown workflow %q", index, name)
+			}
+		}
 		for _, name := range rule.Then.Prefer {
 			if roles[name] != "answer" {
 				return fmt.Errorf("rules.route[%d]: expected an ordinary worker, got %q",
@@ -788,8 +855,12 @@ func (config Config) validatePools(port string) error {
 		}
 	}
 
-	if err := config.Planner.Compaction.SpecialistEscalation.validatePools(groups); err != nil {
+	if err := config.Planner.Compaction.validatePools(groups); err != nil {
 		return err
+	}
+
+	if label := config.Planner.FollowupWorkload; label != "" && !availableRoutes[label] {
+		return fmt.Errorf("planner.followup_workload: no enabled ordinary pool for %q", label)
 	}
 
 	for role, label := range config.Planner.RoleRoutes {

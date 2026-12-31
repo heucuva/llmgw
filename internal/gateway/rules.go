@@ -96,9 +96,7 @@ func (route RoutePreference) validate() error {
 		return errors.New("expected a workflow or preferred workers")
 	}
 
-	switch route.Workflow {
-	case "", directFlow, delegateFlow, parallelFlow, reviewFlow:
-	default:
+	if route.Workflow != "" && !routeName.MatchString(route.Workflow) {
 		return fmt.Errorf("invalid planner workflow %q", route.Workflow)
 	}
 

@@ -8,10 +8,10 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/heucuva/llmgw/internal/gateway"
+	"github.com/heucuva/llmgw/internal/pipeline"
 )
 
 type Call struct {
@@ -106,7 +106,7 @@ func (runner *Runner) invoke(ctx context.Context, id, prompt string) Call {
 func (runner *Runner) query(ctx context.Context, step Step, calls *[]Call) (string, error) {
 	ids := runner.Roles[step.Role].Backends
 	groups := make([][]Call, len(ids))
-	invoke := func(index int) bool {
+	invoke := func(ctx context.Context, index int) bool {
 		id := ids[index]
 		if status := runner.status(id); status.Problem != "" {
 			groups[index] = []Call{{Backend: id, Model: status.Model, Error: status.Problem}}
@@ -122,20 +122,29 @@ func (runner *Runner) query(ctx context.Context, step Step, calls *[]Call) (stri
 		}
 	}
 
-	var pending sync.WaitGroup
-	for index, id := range ids {
-		if step.Execution == parallel {
+	if step.Execution == parallel {
+		executor := pipeline.NewExecutor[bool](ctx, len(ids))
+		defer executor.Close()
+		for index, id := range ids {
 			if backend := runner.backend(id); backend.Enabled == nil || *backend.Enabled {
-				pending.Go(func() { invoke(index) })
+				executor.Start(func(ctx context.Context) bool { return invoke(ctx, index) })
 			}
-		} else if step.Execution == first && runner.status(id).Problem != "" {
-			continue
-		} else if invoke(index) || step.Execution == first || ctx.Err() != nil {
-			break
+		}
+		for executor.Available() < len(ids) {
+			executor.Next()
+		}
+	} else {
+		for index, id := range ids {
+			if step.Execution == first && runner.status(id).Problem != "" {
+				continue
+			}
+
+			if invoke(ctx, index) || step.Execution == first || ctx.Err() != nil {
+				break
+			}
 		}
 	}
 
-	pending.Wait()
 	var outputs []string
 	var failures []error
 	for _, attempts := range groups {

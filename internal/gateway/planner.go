@@ -15,6 +15,7 @@ import (
 
 	"github.com/heucuva/llmgw/internal/codec"
 	"github.com/heucuva/llmgw/internal/documents"
+	"github.com/heucuva/llmgw/internal/workflow/inference"
 )
 
 const (
@@ -44,9 +45,17 @@ var internalTools = []planTool{
 }
 
 func (policy planningPolicy) workflow(work Workload, task taskInput, body map[string]json.RawMessage, preferred string) string {
+	if !supportsPlan(task, body) {
+		return directFlow
+	}
+
+	return cmp.Or(preferred, policy.Workflows[work], directFlow)
+}
+
+func supportsPlan(task taskInput, body map[string]json.RawMessage) bool {
 	if len(task.turns) == 0 || task.turns[len(task.turns)-1].role != "user" ||
 		body["n"] != nil && string(body["n"]) != "1" {
-		return directFlow
+		return false
 	}
 
 	if raw := body["text"]; raw != nil {
@@ -54,37 +63,37 @@ func (policy planningPolicy) workflow(work Workload, task taskInput, body map[st
 			Format struct{ Type string } `json:"format"`
 		}
 		if codec.Decode(raw, &text) != nil || text.Format.Type != "" && text.Format.Type != "text" {
-			return directFlow
+			return false
 		}
 	}
 
 	if raw := body["response_format"]; raw != nil && string(raw) != "null" {
 		var format struct{ Type string }
 		if codec.Decode(raw, &format) != nil || format.Type != "text" {
-			return directFlow
+			return false
 		}
 	}
 
 	switch string(body["tool_choice"]) {
 	case "", `"auto"`, "null":
 	default:
-		return directFlow
+		return false
 	}
 
 	if raw := body["tools"]; raw != nil {
 		var tools []struct{ Type string }
 		if json.Unmarshal(raw, &tools) != nil {
-			return directFlow
+			return false
 		}
 
 		for _, tool := range tools {
 			if tool.Type != "function" {
-				return directFlow
+				return false
 			}
 		}
 	}
 
-	return cmp.Or(preferred, policy.Workflows[work], directFlow)
+	return true
 }
 
 func planningRequest(api string, body map[string]json.RawMessage) bool {
@@ -205,6 +214,9 @@ func (gateway *router) startPlan(api string, body map[string]json.RawMessage, ow
 			return nil, errors.New("unexpected planner tool call ID")
 		}
 
+		if pending.Notification {
+			continue
+		}
 		plan.toolResult(pending, output)
 		plan.returnedFile(pending, gateway.readLoop)
 		name := gateway.planning.preview(pending.Call.Function.Name)
@@ -225,12 +237,13 @@ func (gateway *router) startPlan(api string, body map[string]json.RawMessage, ow
 	plan.Pending = nil
 	plan.resumeID = id
 	plan.transcript = turns
-	if (len(plan.Queued) > 0 || plan.NextCalls != nil) && string(plan.Options["parallel_tool_calls"]) == "false" {
+	if (plan.Run != nil || len(plan.Queued) > 0 || plan.NextCalls != nil) && string(plan.Options["parallel_tool_calls"]) == "false" {
 		options["parallel_tool_calls"] = plan.Options["parallel_tool_calls"]
 	}
 
 	if plan.Checkpoint {
 		plan.Checkpoint = false
+		plan.CheckpointReply = ""
 		plan.Files = fileCache{}
 		plan.Reads = readWindow{}
 		plan.Messages = append(plan.Messages, last)
@@ -331,7 +344,7 @@ func (policy planningPolicy) lookupDocument(cache *documents.Cache, owner string
 
 func (plan *planState) dispatchTools(cache *documents.Cache, owner string, start assignmentRef, policy planningPolicy, activity *requestLog) error {
 	calls := plan.Messages[start.Turn].ToolCalls[start.Call:]
-	limit := policy.callLimit(plan.Options)
+	limit := policy.batchLimit(plan.Options, calls, plan.Run != nil)
 	if (policy.MaxQueuedCalls > 0 || plan.NextCalls != nil) && len(calls) > limit {
 		if start.Call == 0 {
 			for _, call := range calls[limit:] {
@@ -405,22 +418,56 @@ func (gateway *router) recordPlan(owner string, plan *planState) (planTurn, int,
 	}
 
 	plan.savedID = id
+	return plan.publicReply(owner, gateway.session), 0, nil
+}
+
+func (plan *planState) publicReply(owner, session string) planTurn {
+	if plan.Checkpoint {
+		return textTurn("assistant", plan.CheckpointReply)
+	}
+
 	if len(plan.Pending) == 0 {
-		return plan.Messages[len(plan.Messages)-1], 0, nil
+		return plan.Messages[len(plan.Messages)-1]
 	}
 
 	reply := planTurn{Role: "assistant"}
-	handoff := newHandoff(owner, plan.API, id, gateway.session, len(plan.Pending))
+	handoff := newHandoff(owner, plan.API, plan.savedID, session, len(plan.Pending))
 	for index, pending := range plan.Pending {
 		call := pending.Call
 		call.ID = handoff.callID(index)
 		reply.ToolCalls = append(reply.ToolCalls, call)
 	}
 
-	return reply, 0, nil
+	return reply
 }
 
-var errContinuationClaim = errors.New("continuation already in use, consumed or evicted")
+var (
+	errContinuationClaim = errors.New("continuation already in use, consumed or evicted")
+	errWorkflowChanged   = errors.New("saved workflow definition changed or no longer available")
+)
+
+func (plan *planState) responseHeaders(header http.Header) {
+	if plan.Run != nil {
+		header.Set(RunIDHeader, plan.Run.ID)
+	}
+
+	if plan.Workflow != "" {
+		header.Set(WorkflowHeader, plan.Workflow)
+		if plan.Category != "" {
+			header.Set(CategoryHeader, plan.Category)
+		}
+
+		if plan.Work != "" {
+			header.Set(WorkloadHeader, string(plan.Work))
+		}
+	}
+}
+
+func (plan *planState) snapshotHeader(header http.Header) {
+	if plan.savedID != "" && plan.Run != nil && plan.flow.ClientContract != "none" {
+		header.Set(SnapshotHeader, cacheLabel("run", plan.savedID))
+	}
+}
 
 func (gateway *router) plan(ctx context.Context, api string, body map[string]json.RawMessage, needs requirements, activity *requestLog, control planControl) (reply planTurn, status int, err error) {
 	activity.Header().Set(WorkloadHeader, plannerPool)
@@ -439,16 +486,16 @@ func (gateway *router) plan(ctx context.Context, api string, body map[string]jso
 		return planTurn{}, http.StatusBadRequest, err
 	}
 
-	if plan.Workflow != "" {
-		activity.Header().Set(WorkflowHeader, plan.Workflow)
-		if plan.Category != "" {
-			activity.Header().Set(CategoryHeader, plan.Category)
+	if err := gateway.bindRun(plan, control); err != nil {
+		if errors.Is(err, documents.ErrMissing) {
+			return planTurn{}, http.StatusGone, errWorkflowChanged
 		}
 
-		if plan.Work != "" {
-			activity.Header().Set(WorkloadHeader, string(plan.Work))
-		}
+		return planTurn{}, http.StatusBadRequest, err
 	}
+
+	plan.responseHeaders(activity.Header())
+	defer plan.snapshotHeader(activity.Header())
 
 	if plan.recoveryID != "" {
 		activity.recovery = "replan"
@@ -491,7 +538,7 @@ func (gateway *router) plan(ctx context.Context, api string, body map[string]jso
 
 	plan.reader = gateway.readLoop.reader(plan.Tools, plan.Options["tool_choice"])
 	plan.prepareFiles(gateway.readLoop, needs.identity)
-	policy := gateway.planning
+	policy := plan.policy(gateway.planning)
 	switch control.mode {
 	case "normal":
 		plan.UntilDone = false
@@ -503,130 +550,57 @@ func (gateway *router) plan(ctx context.Context, api string, body map[string]jso
 		}
 	}
 
-	progress := func(stage string) error {
-		taskProgress(ctx).report(progressStage{Stage: "planning", Phase: stage, Round: activity.planRound})
-		if plan.Workflow == "" || !*policy.StreamProgress || string(body["stream"]) != "true" {
-			return nil
-		}
-
-		return activity.planProgress(stage)
+	var program inference.Program[Workload]
+	if plan.flow != nil {
+		program = plan.flow.program
+	} else {
+		program = inference.Legacy[Workload](plan.Workflow)
 	}
 
-	for autonomous := 0; ; autonomous++ {
-		activity.planRound = plan.Rounds + 1
-		if len(plan.Components) > 0 {
-			if err := progress("workers"); err != nil {
-				return planTurn{}, http.StatusBadGateway, err
-			}
-		}
+	tools := planTools{
+		ctx:      ctx,
+		gateway:  gateway,
+		plan:     plan,
+		program:  program,
+		policy:   policy,
+		needs:    needs,
+		activity: activity,
+		stream:   plan.Workflow != "" && *policy.StreamProgress && string(body["stream"]) == "true",
+	}
+	err = program.Run(ctx, &tools)
+	if err == nil && plan.resumeID != "" && control.resumeID == "" && *gateway.planning.RedeliverInterrupted {
+		activity.deliveryID = plan.savedID
+	}
 
-		for {
-			draining := len(plan.Queued) > 0
-			if draining {
-				plan.Pending, plan.Queued = plan.Queued, nil
-			} else if status, err := gateway.runComponents(ctx, needs.identity, plan, *activity); err != nil {
-				return planTurn{}, status, err
-			}
-
-			if len(plan.Pending) == 0 {
-				if plan.NextCalls == nil {
-					break
-				}
-
-				if err := plan.dispatchTools(gateway.documents, needs.identity, *plan.NextCalls, policy, activity); err != nil {
-					return planTurn{}, http.StatusBadGateway, planFailure(err.Error())
-				}
-
-				continue
-			}
-
-			if limit := policy.callLimit(plan.Options); (draining || policy.MaxQueuedCalls > 0) && len(plan.Pending) > limit {
-				plan.Pending, plan.Queued = plan.Pending[:limit:limit], plan.Pending[limit:]
-				activity.queuedCalls(limit, len(plan.Queued))
-			}
-
-			denied := activity.deniedCalls()
-			plan.screenReads(gateway.readLoop, activity)
-			if len(plan.Pending) > 0 {
-				return gateway.recordPlan(needs.identity, plan)
-			}
-
-			if activity.deniedCalls() == denied {
-				continue
-			}
-
-			if plan.Reads.Corrections >= *gateway.readLoop.MaxCorrections {
-				plan.Messages = append(plan.Messages, textTurn("assistant", activity.stopReply(gateway.readLoop)))
-				return gateway.recordPlan(needs.identity, plan)
-			}
-
-			plan.Reads.Corrections++
-		}
-
-		if !plan.UntilDone && *policy.SoftRounds > 0 && autonomous >= *policy.SoftRounds {
-			return gateway.checkpoint(needs.identity, plan, activity, "")
-		}
-
-		stage := "coordinator"
-		if plan.Reviewed {
-			stage = "revision"
-		}
-
-		if err := progress(stage); err != nil {
-			return planTurn{}, http.StatusBadGateway, err
-		}
-
-		plan.Rounds++
-		gateway.previewPlan(needs.identity, plan)
-		requireAction := *policy.RequireFirstAction && plan.recoveryID == "" && (plan.Rounds == 1 || plan.Workflow != "" && !plan.Delegated)
-		turn, status, err := gateway.plannerTurn(ctx, plan, needs, activity, requireAction)
-		if err != nil {
-			var conflict *completedTaskConflict
-			if errors.As(err, &conflict) && ctx.Err() == nil {
-				return gateway.checkpoint(needs.identity, plan, activity, policy.ConflictMessage)
-			}
-
-			return planTurn{}, status, err
-		}
-
-		plan.Messages = append(plan.Messages, turn)
-		if len(turn.ToolCalls) == 0 {
-			if requireAction {
-				return planTurn{}, http.StatusBadGateway, planFailure("planner did not delegate, request a tool or consult the cache")
-			}
-
-			if len(plan.Blocked) > 0 {
-				plan.Messages = plan.Messages[:len(plan.Messages)-1]
-				return gateway.checkpoint(needs.identity, plan, activity, "")
-			}
-
-			if plan.Workflow == reviewFlow && !plan.Reviewed {
-				if err := progress("review"); err != nil {
-					return planTurn{}, http.StatusBadGateway, err
-				}
-
-				if status, err := gateway.reviewDraft(ctx, needs.identity, plan, turn, *activity); err != nil {
-					return planTurn{}, status, err
-				}
-
-				continue
-			}
-
-			return gateway.recordPlan(needs.identity, plan)
-		}
-
-		delete(plan.Options, "tool_choice")
-		if err := plan.dispatchTools(gateway.documents, needs.identity, assignmentRef{Turn: len(plan.Messages) - 1}, policy, activity); err != nil {
-			return planTurn{}, http.StatusBadGateway, planFailure(err.Error())
+	if err != nil && tools.status == 0 {
+		tools.status = http.StatusBadGateway
+		if ctx.Err() != nil {
+			tools.status = http.StatusRequestTimeout
 		}
 	}
+
+	return tools.reply, tools.status, err
 }
 
-func (gateway *router) plannerTurn(ctx context.Context, plan *planState, needs requirements, activity *requestLog, requireAction bool) (planTurn, int, error) {
-	policy := gateway.planning
+func (runner *planTools) plannerTurn(requireAction bool) (planTurn, int, error) {
+	ctx, gateway, plan := runner.ctx, runner.gateway, runner.plan
+	needs, activity, proposal := runner.needs, runner.activity, &runner.proposal
+	policy := runner.policy
+	policy.Prompt = cmp.Or(proposal.prompt, policy.Prompt)
 	messages := append([]planTurn{textTurn("system", policy.Prompt)}, plan.Messages...)
-	tools := slices.Concat(plan.Tools, internalTools)
-	for index := len(plan.Tools); index < len(tools); index++ {
+	view := *plan
+	manageProgress := plan.todo != "" || plan.flow != nil && plan.flow.ClientContract != "auto"
+	restricted := func(name string) bool {
+		kind := policy.ClientTools[name]
+		return manageProgress && kind == progressTool || plan.flow != nil && !*plan.flow.ClientDelegation && kind == agentTool
+	}
+	if plan.flow != nil {
+		view.Tools = slices.DeleteFunc(slices.Clone(plan.Tools), func(tool planTool) bool {
+			return restricted(tool.Function.Name)
+		})
+	}
+	tools := slices.Concat(view.Tools, internalTools)
+	for index := len(view.Tools); index < len(tools); index++ {
 		function := &tools[index].Function
 		function.Description = policy.ToolDescriptions[function.Name]
 	}
@@ -635,26 +609,50 @@ func (gateway *router) plannerTurn(ctx context.Context, plan *planState, needs r
 		messages[0] = textTurn("system", policy.RevisionPrompt)
 		tools = nil
 	} else if plan.Workflow != "" {
-		messages[0] = textTurn("system", plan.coordinatorPrompt(policy))
-		tools[len(plan.Tools)].Function.Parameters = adaptiveTaskSchema
+		messages[0] = textTurn("system", view.coordinatorPrompt(policy))
+		schema := adaptiveTaskSchema
+		if plan.flow != nil {
+			schema = plan.flow.schema
+		}
+		tools[len(view.Tools)].Function.Parameters = schema
 	}
 
 	needs.planning = true
+	needs.privateDelegation = plan.Run != nil
 	needs.chatTools = len(tools) > 0 || slices.ContainsFunc(messages, func(turn planTurn) bool {
 		return turn.Role == "tool" || len(turn.ToolCalls) > 0
 	})
-	compacted := false
-	delegationRetries := 0
-	toolRetries := 0
-	for attempt := 0; ; attempt++ {
-		needs.planRetry = attempt > 0
-		needs.toolCallRetry = toolRetries > 0
+	if proposal.messages != nil {
+		messages = proposal.messages
+	}
+
+	var pools map[string]string
+	if plan.Run != nil {
+		pools = plan.Run.Pools
+	}
+
+	for {
+		needs.planRetry = proposal.attempts > 0
+		proposal.attempts++
+		needs.toolCallRetry = proposal.toolRetries > 0
 		request := plan.request(messages, tools, policy, needs.toolCallRetry)
+		if needs.privateDelegation && len(view.Tools) == 0 && !needs.toolCallRetry && policy.MaxCalls > 1 {
+			delete(request, "parallel_tool_calls")
+		}
 		if requireAction && (request["tool_choice"] == nil || string(request["tool_choice"]) == `"auto"`) {
 			request["tool_choice"] = json.RawMessage(`"required"`)
 		}
 
-		worker, release, err := gateway.workers.acquirePlanner(ctx, plan.API, needs)
+		work, target := runner.program.CoordinatorRoute(plan.Rounds, proposal.attempts, plan.recoveryID != "", policy.FollowupWorkload, pools)
+		needs.targetPool = target
+		if work != "" {
+			activity.Header().Set(WorkloadHeader, string(cmp.Or(plan.Work, work)))
+			activity.Header().Del(PoolHeader)
+			activity.Header().Del(EndpointHeader)
+		}
+
+		facts := requestFacts{API: plan.API, Vision: needs.vision, Effort: needs.effort}
+		selected, err := gateway.workers.acquireCoordinator(ctx, work, facts, needs)
 		if err != nil && ctx.Err() != nil {
 			return planTurn{}, http.StatusRequestTimeout, ctx.Err()
 		}
@@ -664,23 +662,22 @@ func (gateway *router) plannerTurn(ctx context.Context, plan *planState, needs r
 		}
 
 		mapped := needs
-		mapped.effort = worker.mappedEffort(needs.effort)
+		mapped.effort = selected.worker.mappedEffort(needs.effort)
 		if activity.logger != nil {
-			activity.selected(worker.planningAPI, plannerPool, worker, mapped, 0, request)
+			activity.selected(selected.worker.planningAPI, selected.work, selected.worker, mapped, 0, request)
 		}
 
-		facts := requestFacts{API: plan.API, Vision: needs.vision, Effort: needs.effort}
-		selected := reservation{worker: worker, release: release, work: plannerPool, facts: facts}
 		turn, status, err := gateway.complete(ctx, &selected, request, &mapped, &plan.Replay, activity)
 		activity.Header().Set(EndpointHeader, selected.worker.Name)
+		activity.Header().Set(PoolHeader, selected.worker.Pool)
 		if err != nil {
-			if policy.retryToolCalls(ctx, err, toolRetries, selected.worker, activity) {
-				toolRetries++
+			if policy.retryToolCalls(ctx, err, proposal.toolRetries, selected.worker, activity) {
+				proposal.toolRetries++
 				continue
 			}
 
 			var limit *completionLimitError
-			if !errors.As(err, &limit) || ctx.Err() != nil || compacted {
+			if !errors.As(err, &limit) || ctx.Err() != nil || proposal.compacted {
 				return planTurn{}, status, err
 			}
 
@@ -694,7 +691,7 @@ func (gateway *router) plannerTurn(ctx context.Context, plan *planState, needs r
 				return planTurn{}, status, err
 			}
 
-			compacted = true
+			proposal.compacted = true
 			continue
 		}
 
@@ -702,33 +699,17 @@ func (gateway *router) plannerTurn(ctx context.Context, plan *planState, needs r
 			return planTurn{}, http.StatusBadGateway, planFailure("revision must not call tools")
 		}
 
-		if err := plan.queueDelegations(turn.ToolCalls, policy); err != nil {
-			if plan.Workflow == "" || delegationRetries >= *policy.DelegationRetries || ctx.Err() != nil {
-				return planTurn{}, http.StatusBadGateway, selected.worker.failure(err, err.Error())
+		for _, call := range turn.ToolCalls {
+			if restricted(call.Function.Name) {
+				return planTurn{}, http.StatusBadGateway, planFailure("planner requested a restricted coordination tool")
 			}
-
-			delegationRetries++
-			if activity.logger != nil {
-				activity.printf("#%d delegation_retry endpoint=%q round=%d retry=%d reason=%q",
-					activity.id,
-					selected.worker.Name,
-					plan.Rounds,
-					delegationRetries,
-					err.Error())
-			}
-
-			feedback := policy.DelegationRetryPrompt + "\n" + err.Error()
-			var conflict *completedTaskConflict
-			if errors.As(err, &conflict) {
-				feedback += "\nConflicting completed task ID: " + string(planJSON(conflict.id))
-				feedback += "\nAvailable ID for genuinely new work: " + plan.nextTaskID()
-			}
-
-			messages[0] = textTurn("system", turnText(messages[0])+"\n"+feedback)
-			continue
 		}
 
-		plan.Replay.remember(selected.worker.Name, len(messages), turn)
+		if requireAction && len(turn.ToolCalls) == 0 {
+			return planTurn{}, http.StatusBadGateway, planFailure("planner did not delegate, request a tool or consult the cache")
+		}
+
+		proposal.messages, proposal.worker = messages, selected.worker
 		return turn, 0, nil
 	}
 }

@@ -25,6 +25,9 @@ archives:
       - README.md
       - docs/*.md
       - internal/gateway/rules.yaml
+      - src: internal/gateway/pricing/*.json
+        dst: pricing
+        strip_parent: true
       - examples/qwen4/README.md
       - examples/qwen4/Modelfile
       - examples/qwen4/Measure-Qwen.ps1

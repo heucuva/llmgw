@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/heucuva/llmgw/internal/pipeline"
 	"github.com/heucuva/llmgw/internal/units"
 )
 
@@ -45,7 +46,11 @@ func validMode(mode string) bool {
 	return mode == "" || mode == first || mode == parallel || mode == fallback
 }
 
-func (step Step) validate() error {
+func (step Step) Node() (string, []string) {
+	return step.Name, step.DependsOn
+}
+
+func (step Step) Validate() error {
 	if !identifier.MatchString(step.Name) || step.Timeout < 0 || !validMode(step.Execution) {
 		return errors.New("invalid name, timeout or execution mode")
 	}
@@ -78,61 +83,5 @@ func (step Step) validate() error {
 }
 
 func (definition Definition) ordered() ([]Step, error) {
-	if !identifier.MatchString(definition.Name) || len(definition.Steps) == 0 {
-		return nil, errors.New("workflow needs a valid name and at least one step")
-	}
-
-	steps := make(map[string]Step)
-	for _, step := range definition.Steps {
-		if _, exists := steps[step.Name]; exists {
-			return nil, fmt.Errorf("duplicate step %q", step.Name)
-		}
-
-		if err := step.validate(); err != nil {
-			return nil, fmt.Errorf("step %s: %w", step.Name, err)
-		}
-
-		steps[step.Name] = step
-	}
-
-	var ordered []Step
-	visited := make(map[string]bool)
-	var visit func(string) error
-	visit = func(name string) error {
-		if done, seen := visited[name]; seen {
-			if !done {
-				return fmt.Errorf("dependency cycle at %q", name)
-			}
-
-			return nil
-		}
-
-		step, exists := steps[name]
-		if !exists {
-			return fmt.Errorf("unknown dependency %q", name)
-		}
-
-		visited[name] = false
-		for index, dep := range step.DependsOn {
-			if slices.Contains(step.DependsOn[:index], dep) {
-				return fmt.Errorf("duplicate dependency %q", dep)
-			}
-
-			if err := visit(dep); err != nil {
-				return err
-			}
-		}
-
-		visited[name] = true
-		ordered = append(ordered, step)
-		return nil
-	}
-
-	for _, step := range definition.Steps {
-		if err := visit(step.Name); err != nil {
-			return nil, err
-		}
-	}
-
-	return ordered, nil
+	return pipeline.Compile(definition.Name, definition.Steps)
 }

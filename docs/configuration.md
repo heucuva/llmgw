@@ -29,6 +29,14 @@ in JSON. To customize the classifier prompt and keep its examples, uncomment
 the entire `classification` block. Explicit overrides such as `priority: 0`
 remain active.
 
+The top-level `router` selects [listener workflows](planning.md#listener-workflows).
+Top-level `workflows` defines those pipelines. `planner.workflows` is the
+older workload-to-strategy mapping used on the legacy path. These are
+separate from the [local administrative runner](workflows.md). See the
+[tested profile fragment](../examples/routing/workflows.yaml) for a custom
+agent and a tool-free summary pipeline. The [Chat tier selector](planning.md#workflow-pools-and-inputs)
+is built in and uses the profile's pool memberships.
+
 > **Before editing:** `setup` validates **and rewrites** the profile. It does
 > not preserve handwritten comments. Back up custom profiles before running
 > it. `serve` and `cli` read the profile without rewriting it.
@@ -76,17 +84,65 @@ gateway, check which changes [require approval or restart](operations.md#reloadi
 
 ## Cost estimates
 
-Tracking is off by default. Add a top-level `costs` section to the profile
-or replace the entire section with `setup --costs JSON`. Use your provider's
-prices **per million tokens**, not the total charges on a bill. Keep only
-registered model names or upstream `model` IDs used by your profile.
+Tracking is off by default. Enable it in the profile or replace the whole
+section with `setup --costs JSON`. This is enough for known OpenAI models:
 
-The [OpenAI Standard example](../examples/openai/costs.json) contains the
-value of `costs` for GPT-6 Luna, GPT-6.1 Terra, GPT-6.2 Sol and GPT-6.3 Astra.
-It uses [OpenAI's published rates](https://developers.openai.com/api/docs/pricing#text-tokens)
-as of 2026-12-30 and an example $100 budget. Rates are not fetched at runtime.
-Review them for your service tier and any provider discounts or premiums.
-For a profile with just Astra, the equivalent YAML is:
+```yaml
+costs:
+  enabled: true
+  monthly_budget: 100
+```
+
+### Provider pricing
+
+With tracking enabled, llmgw matches the exact `base_url` hostname and
+upstream `model` ID. The OpenAI catalog covers `api.openai.com` for GPT-6
+Luna, GPT-6.1 Terra, GPT-6.2 Sol and GPT-6.3 Astra, including long-context
+rates. Registrations sharing the same upstream ID can use the same card.
+An OpenAI-compatible API alone does not imply OpenAI prices. For a proxy,
+set `pricing_provider: openai` on the model or its `model_templates` entry
+to select that catalog explicitly. This does not change the destination,
+credentials or inference protocol.
+
+The source catalogs in `internal/gateway/pricing/` are embedded and also
+shipped in `pricing/` beside the executable. Installed files replace the
+corresponding embedded provider in full. A standalone executable uses its
+embedded prices when the files are absent. Set `costs.catalog_dir` to use a
+different directory for installed files, or `costs.use_catalog: false` to
+use only inline rates. A relative directory is relative to the process's
+working directory. Restart after editing catalog files; they are not watched.
+Prices are never fetched over the network.
+
+To add a provider, add a JSON file named after its lowercase `provider` ID,
+for example `example.json` with these illustrative prices:
+
+```json
+{
+  "provider": "example",
+  "hosts": ["api.example.com"],
+  "currency": "USD",
+  "per_million": {"model-id": {"input": 1, "output": 3}},
+  "long_context": {
+    "above_input_tokens": 100000,
+    "per_million": {"model-id": {"input": 2, "output": 6}}
+  }
+}
+```
+
+Each host can belong to only one provider. Use `hosts: []` for explicit
+selection only. Provider thresholds are independent. Unknown hosts, unknown
+model IDs and currency mismatches remain unpriced unless overridden. An
+unknown explicit provider or invalid pricing file fails validation when
+catalog pricing is enabled.
+
+### Profile price overrides
+
+Use prices **per million tokens** and only registration names or upstream
+IDs present in your profile. Inline base prices replace the provider's
+entire price schedule for that model, so include a `long_context` override
+if applicable. A long-context override alone retains the provider base price.
+Review the [OpenAI rates](https://developers.openai.com/api/docs/pricing#text-tokens)
+for your service tier, discounts and premiums. For example:
 
 ```yaml
 costs:
@@ -174,6 +230,8 @@ planner:
 | `request_timeout`, `probe_timeout`, `retry_after` | 15m inference and CLI deadline, 3s CLI probe/status deadline, 1s busy response hint (rounded up to HTTP seconds). Nested deadlines cannot extend their parent. |
 | `progress_interval` | `5s` between [agent progress](clients.md#agent-progress) events, minimum `1s`. Applies to new subscriptions. Each connection lasts at most `request_timeout`. |
 | `busy_status` | HTTP `503` for unavailable gateway capacity. Set to `429` only for clients that require it. |
+| `quota_status` | HTTP `402` for [exhausted provider credits](clients.md#provider-credits). Set to `429` for OpenAI status compatibility. The error code remains `insufficient_quota`. |
+| `quota_message` | Nonblank client-facing explanation of the upstream credit or billing limit. Applies to JSON replies and terminal planner stream errors. |
 | `header_timeout`, `read_timeout`, `idle_timeout`, `header_bytes` | 5s, 1m, 2m, 1 MiB for local HTTP servers. |
 | `request_bytes`, `reply_bytes`, `event_bytes` | 16 MiB each for incoming inference, buffered planner/worker generations and CLI input events/status. |
 | `metric_bytes`, `count_bytes`, `error_bytes` | 1 MiB inspection window, 4096-byte token count response, 16 KiB diagnostic input. |
@@ -192,13 +250,35 @@ planner:
 | `ollama_startup`, `ollama_interval`, `ollama_timeout` | 30s startup window, 200ms polling interval, 1s probe timeout. |
 
 `api_keys.default_duration` sets the [new listener key lifetime](security.md#manage-keys-and-unlock-slots)
-(`30d`). `admin.workflow_approval_timeout` sets the console's single-use
-workflow approval lifetime (`5m`). These belong to their respective sections,
-not `runtime`.
+(`30d`). `admin.workflow_directory` pins an absolute project directory for the
+[Local commands view](workflows.md#management-console) when the console is running.
+It defaults to empty (disabled), independently of `runtime.workflow_directory`.
+The [inference workflow library](workflows.md#inference-workflow-administration)
+is available to administrators without either directory.
+`admin.workflow_approval_timeout` sets the console's single-use workflow
+approval lifetime (`5m`). Changes to `admin` require a fresh `serve` process.
 
 On Windows, `api_keys.retry_window` (2s), `first_delay` (10ms) and `max_delay`
 (160ms) control retries for sharing failures during atomic replacement. These
 are profile options, not changes to the vault. Version 1 remains read-only.
+
+## Console listener preferences
+
+These `admin` settings apply to authenticated console inference requests,
+including live CLI runs. Changes require a fresh `serve` process.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `allow_listener_selection` | `true` | Administrators may select an active listener key by user and name. Set `false` to require manual tokens and ignore saved selections. |
+| `remember_listener` | `true` | Save the user and key name when selected or when a manual token authenticates. Set `false` to keep the picker without reading or writing preferences. |
+| `console_settings_file` | `<profile>.console.json` | Optional absolute `.json` path. Use a different file for each profile, separate from credentials. |
+
+The default settings file is shared by administrators of that profile. Version
+1 stores only `version` and `last_listener` (`username`, `name`). It contains
+no token, digest, key ID, or conversation. Restrict access to the file and
+its directory. An unreadable, malformed or unsupported version is ignored
+and left untouched; a save warning does not cancel an inference request.
+Disabling persistence does not delete an existing file.
 
 ## Migrating older profiles
 
@@ -670,12 +750,28 @@ separate check. Leave room for [client-side estimation differences](clients.md#v
   After reserving a worker, llmgw limits output to the remaining space.
   If there is no room or the input cap is exceeded, llmgw first tries
   [automatic compaction](planning.md#context-compaction) on that worker.
-  By default, eligible tool results and assistant text can be shortened.
+  `planner.compaction.strategy` defaults to `excerpts`, which shortens
+  eligible tool results and assistant text. The [whole-turn strategies](planning.md#input-strategies)
+  `compact_middle` and `rolling_window` can remove older user messages.
+  Both retain at least `keep_last_turns` recent turns; `compact_middle` also
+  protects `keep_first_turns` opening turns. Both counts default to 1.
+  [Adaptive compaction](planning.md#adaptive-compaction) adds configurable
+  `compress`, `micro`, `checkpoint` and `ranked` stages. Only `ranked` can
+  remove user messages in this strategy. Set `adaptive.trigger_percent`
+  below 100 to try an earlier reduction toward `adaptive.target_percent`.
   Each smaller copy must pass a fresh count. By default a provider counter
-  can see the original request plus up to three recounts per worker. Set
-  `planner.compaction.input_recounts: 1` to allow only the initial excerpt
-  pass. Set `planner.compaction.on_input_overflow`
+  can see the original request plus up to three recounts per worker (five
+  for `adaptive` when `input_recounts` is omitted). Set
+  `planner.compaction.input_recounts: 1` to allow only one attempt.
+  Set `planner.compaction.on_input_overflow`
   to `false` to keep full history on every attempt.
+
+  With `excerpts` and a local tokenizer, `planner.compaction.local_omission_fallback` allows
+  up to three more local recounts before escalation, ending with omission
+  markers for long eligible text if necessary. It defaults to `true` unless
+  `input_recounts` or `input_min_excerpt_runes` is explicitly configured.
+  Set it to `false` to require the ordinary excerpt minimum. These passes
+  never contact a provider or change the token ceiling or estimate margin.
 
   `planner.compaction.specialist_escalation.enabled: true` authorizes potentially
   billable [specialist edits](planning.md#specialist-summaries) to an encrypted

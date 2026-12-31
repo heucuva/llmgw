@@ -19,7 +19,13 @@ import (
 	"github.com/tmaxmax/go-sse"
 )
 
-const maxMetricSize = 1 << 20
+const (
+	maxMetricSize = 1 << 20
+
+	quotaCode = "insufficient_quota"
+)
+
+var errInsufficientQuota = errors.New(quotaCode)
 
 type routeFailure struct {
 	error
@@ -45,6 +51,56 @@ var (
 	providerParameter  = regexp.MustCompile(`^[a-z][a-z0-9_]*(?:\[[0-9]+\]|\.[a-z][a-z0-9_]*)*$`)
 )
 
+type providerFailure struct {
+	Code    json.RawMessage
+	Type    string
+	Message string
+	Param   string
+}
+
+func (failure providerFailure) code() string {
+	var code string
+	json.Unmarshal(failure.Code, &code)
+	return code
+}
+
+func (failure providerFailure) insufficientQuota() bool {
+	for _, identifier := range []string{failure.code(), failure.Type} {
+		switch identifier {
+		case quotaCode, "billing_hard_limit_reached", "insufficient_credits", "credits_exhausted":
+			return true
+		}
+	}
+
+	return false
+}
+
+func parseProviderFailure(data []byte) providerFailure {
+	var envelope struct {
+		providerFailure
+		Error *providerFailure
+	}
+	if json.Unmarshal(data, &envelope) != nil {
+		return providerFailure{}
+	}
+
+	if envelope.Error != nil {
+		return *envelope.Error
+	}
+
+	return envelope.providerFailure
+}
+
+func readProviderFailure(body io.Reader, limit int64) (providerFailure, io.Reader) {
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	replay := io.MultiReader(bytes.NewReader(data), body)
+	if err != nil || int64(len(data)) > limit {
+		return providerFailure{}, replay
+	}
+
+	return parseProviderFailure(data), replay
+}
+
 func (worker Endpoint) upstreamFailure(api string, response *http.Response, cause error) error {
 	reason := fmt.Sprintf("model %q %s", worker.Name, api)
 	if response == nil {
@@ -52,29 +108,22 @@ func (worker Endpoint) upstreamFailure(api string, response *http.Response, caus
 	}
 
 	reason += fmt.Sprintf(" returned HTTP %d", response.StatusCode)
-	var body struct {
-		Error struct {
-			Type  string `json:"type"`
-			Code  string `json:"code"`
-			Param string `json:"param"`
-		} `json:"error"`
+	settings := worker.settings()
+	failure, _ := readProviderFailure(response.Body, int64(settings.ErrorBytes))
+	if len(failure.Type) <= int(settings.IdentifierBytes) && providerIdentifier.MatchString(failure.Type) {
+		reason += " type=" + failure.Type
 	}
 
-	settings := worker.settings()
-	maxErrorBytes := int(settings.ErrorBytes)
-	data, err := io.ReadAll(io.LimitReader(response.Body, int64(maxErrorBytes)+1))
-	if err == nil && len(data) <= maxErrorBytes && json.Unmarshal(data, &body) == nil {
-		if len(body.Error.Type) <= int(settings.IdentifierBytes) && providerIdentifier.MatchString(body.Error.Type) {
-			reason += " type=" + body.Error.Type
-		}
+	if code := failure.code(); len(code) <= int(settings.IdentifierBytes) && providerIdentifier.MatchString(code) {
+		reason += " code=" + code
+	}
 
-		if len(body.Error.Code) <= int(settings.IdentifierBytes) && providerIdentifier.MatchString(body.Error.Code) {
-			reason += " code=" + body.Error.Code
-		}
+	if len(failure.Param) <= int(settings.ParameterBytes) && providerParameter.MatchString(failure.Param) {
+		reason += " param=" + failure.Param
+	}
 
-		if len(body.Error.Param) <= int(settings.ParameterBytes) && providerParameter.MatchString(body.Error.Param) {
-			reason += " param=" + body.Error.Param
-		}
+	if response.StatusCode == http.StatusPaymentRequired || failure.insufficientQuota() {
+		cause = errInsufficientQuota
 	}
 
 	return worker.failure(cause, reason)
@@ -111,6 +160,8 @@ type requestLog struct {
 	classifyError  string
 	plannerError   string
 	recovery       string
+	deliveryID     string
+	lastDenial     toolDenial
 	readsDenied    int
 	editsDenied    int
 	commandsDenied int
@@ -266,6 +317,10 @@ func (activity *requestLog) finish(ctx context.Context) {
 
 	if activity.commandsDenied > 0 {
 		details += fmt.Sprintf(" commands_denied=%d", activity.commandsDenied)
+	}
+
+	if activity.lastDenial.rule != "" {
+		details += fmt.Sprintf(" read_limit=%s:%d", activity.lastDenial.rule, activity.lastDenial.limit)
 	}
 
 	if activity.readsNative > 0 {

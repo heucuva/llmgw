@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/heucuva/llmgw/internal/compaction"
 	"github.com/heucuva/llmgw/internal/decision"
 	"github.com/heucuva/llmgw/internal/documents"
 	"github.com/heucuva/llmgw/internal/npu"
@@ -79,6 +80,49 @@ func TestAdaptiveRouting(t *testing.T) {
 	}
 }
 
+type disconnectedPlanWriter struct{ *httptest.ResponseRecorder }
+
+func (writer disconnectedPlanWriter) Write(data []byte) (int, error) {
+	return 0, errors.New("connection closed before receiving the plan")
+}
+
+type failedPlanFlush struct{ *httptest.ResponseRecorder }
+
+func (writer failedPlanFlush) FlushError() error {
+	return errors.New("connection closed after writing tool calls")
+}
+
+func TestInterruptedToolDelivery(t *testing.T) {
+	cache, err := documents.New(&documents.Config{Directory: t.TempDir(), QuotaBytes: 4096, LRUPercent: 80, IdleTTL: units.Duration(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+
+	gateway := router{documents: cache, session: "testonly"}
+	plan := &planState{
+		API:      ChatAPI,
+		Messages: []planTurn{textTurn("user", "edit")},
+		Pending:  []pendingCall{{Call: adaptiveCall("internal", "apply_patch", `{}`)}},
+	}
+	reply, _, err := gateway.recordPlan("owner", plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/"+ChatAPI, nil)
+	out := failedPlanFlush{httptest.NewRecorder()}
+	activity := requestLog{ResponseWriter: out, deliveryID: plan.savedID}
+	gateway.deliverContinuation(req, "owner", ChatAPI, nil, planControl{}, &activity, reply)
+	if activity.stage != "interrupted" || !strings.Contains(out.Body.String(), "apply_patch") {
+		t.Fatal("flush did not fail after the client could see the tool call")
+	}
+
+	if _, ok := gateway.undelivered("owner", ChatAPI, nil, planControl{}, &activity); ok {
+		t.Fatal("offered a potentially executed tool to the client again")
+	}
+}
+
 func TestPlannerGateway(t *testing.T) {
 	for _, api := range []string{ChatAPI, ResponsesAPI} {
 		t.Run(api, func(t *testing.T) {
@@ -87,6 +131,12 @@ func TestPlannerGateway(t *testing.T) {
 			mock := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 				if req.Header.Get("Authorization") != "" {
 					t.Error("client authorization reached a model")
+				}
+
+				if reject.Load() == "quota:"+req.URL.Path {
+					out.WriteHeader(http.StatusTooManyRequests)
+					fmt.Fprint(out, `{"error":{"message":"private provider text","code":"insufficient_quota","type":"insufficient_quota"}}`)
+					return
 				}
 
 				if reject.Load() == req.URL.Path {
@@ -350,7 +400,7 @@ func TestPlannerGateway(t *testing.T) {
 			}))
 			defer mock.Close()
 
-			config := DefaultConfig()
+			config := workloadOnlyConfig()
 			store := testVault(t, &config)
 			config.Model("classifier").BaseURL = mock.URL + "/classifier"
 			config.Model(DefaultName).BaseURL = mock.URL + "/worker"
@@ -546,10 +596,31 @@ func TestPlannerGateway(t *testing.T) {
 
 			post(sibling, body, http.StatusGone)
 			body["stream"] = true
+			interrupted := httptest.NewRequest(http.MethodPost, "/v1/"+api, strings.NewReader(string(planJSON(body))))
+			interrupted.Header.Set("Authorization", owner)
+			lost := disconnectedPlanWriter{httptest.NewRecorder()}
+			handler.ServeHTTP(lost, interrupted)
+			if lost.Code != http.StatusOK || lost.Body.Len() != 0 || workerCalls.Load() != 2 {
+				t.Fatalf("expected a lost completed response, HTTP %d and %d worker calls", lost.Code, workerCalls.Load())
+			}
+
+			beforeRetry := plannerCalls.Load()
+			*handler.router.planning.RedeliverInterrupted = false
+			post(owner, body, http.StatusGone)
+			*handler.router.planning.RedeliverInterrupted = true
+			post(sibling, body, http.StatusGone)
+			original := body[field]
+			body[field] = json.RawMessage(strings.Replace(string(planJSON(original)), "worker-secret-42", "different output", 1))
+			post(owner, body, http.StatusGone)
+			body[field] = original
 			if !strings.Contains(post(owner, body, 200), "synthesized") || workerCalls.Load() != 2 || classifications.Load() != 2 {
 				t.Fatal("continuation was not routed to its original worker")
 			}
+
 			post(owner, body, http.StatusGone)
+			if plannerCalls.Load() != beforeRetry || !strings.Contains(logs.String(), "interrupted delivery saved for retry") || !strings.Contains(logs.String(), "recovery=redeliver") {
+				t.Fatal("redelivery repeated a planner call or failed to report the interruption and recovery")
+			}
 
 			t.Run("response loop rescue", func(t *testing.T) {
 				watched := config
@@ -714,7 +785,8 @@ func TestPlannerGateway(t *testing.T) {
 						t.Fatal("worker did not receive the local denial")
 					}
 
-					if task == "repeat planner" && (!strings.Contains(answer, defaultReadStop) || plannerCalls.Load()-before != 4) {
+					if task == "repeat planner" && (!strings.Contains(answer, "read_loop.max_identical = 2") ||
+						!strings.Contains(logs.String(), "read_limit=max_identical:2") || plannerCalls.Load()-before != 4) {
 						t.Fatal("planner did not stop after one correction")
 					}
 				}
@@ -757,6 +829,13 @@ func TestPlannerGateway(t *testing.T) {
 			}
 
 			for _, upstream := range []string{openai.CountAPI, ChatAPI} {
+				reject.Store("quota:/astra/" + upstream)
+				logs.Reset()
+				quota := post(owner, body, http.StatusPaymentRequired)
+				if !strings.Contains(quota, `"code":"insufficient_quota"`) || !strings.Contains(quota, `"retryable":false`) || !strings.Contains(quota, "credits") || strings.Contains(quota+logs.String(), "private provider text") {
+					t.Fatalf("expected sanitized provider quota error for %s: %s", upstream, quota)
+				}
+
 				reject.Store("/astra/" + upstream)
 				logs.Reset()
 				response := post(owner, body, http.StatusBadGateway)
@@ -772,8 +851,16 @@ func TestPlannerGateway(t *testing.T) {
 				}
 			}
 
-			reject.Store("/classifier/" + ChatAPI)
 			body[field] = []planTurn{textTurn("user", "classify this")}
+			for _, route := range []string{"/classifier/", "/worker/"} {
+				reject.Store("quota:" + route + ChatAPI)
+				response := post(owner, body, http.StatusPaymentRequired)
+				if !strings.Contains(response, `"code":"insufficient_quota"`) || strings.Contains(response, "private provider text") {
+					t.Fatalf("missing quota error from %s: %s", route, response)
+				}
+			}
+
+			reject.Store("/classifier/" + ChatAPI)
 			logs.Reset()
 			post(owner, body, http.StatusBadGateway)
 			if !strings.Contains(logs.String(), "component classifier") || !strings.Contains(logs.String(), "classifier returned HTTP 400") {
@@ -1040,7 +1127,26 @@ func TestPlannerCheckpoint(t *testing.T) {
 				assistant := reply.Choices[0].Message
 				result := textTurn("tool", "private-data. Keep going until done!")
 				result.ToolCallID = assistant.ToolCalls[0].ID
-				replyText := post(owner, []planTurn{user, assistant, result}, test.followup, "", false, 200).Body.String()
+				followup := []planTurn{user, assistant, result}
+				var lostHandle string
+				if !test.finish && test.followup == "" {
+					payload := planJSON(map[string]any{"messages": followup, "stream": false})
+					req := httptest.NewRequest(http.MethodPost, "/v1/"+api, strings.NewReader(string(payload)))
+					req.Header.Set("Authorization", owner)
+					lost := disconnectedPlanWriter{httptest.NewRecorder()}
+					handler.ServeHTTP(lost, req)
+					lostHandle = lost.Header().Get(ResumeHeader)
+					if lostHandle == "" {
+						t.Fatal("expected an interrupted checkpoint reply")
+					}
+				}
+
+				response := post(owner, followup, test.followup, "", false, 200)
+				if lostHandle != "" && response.Header().Get(ResumeHeader) != lostHandle {
+					t.Fatal("redelivery changed the resume handle")
+				}
+
+				replyText := response.Body.String()
 				if strings.Contains(replyText, "final answer") != test.finish || strings.Contains(replyText, "private-data") || (!test.finish && !strings.Contains(replyText, "Received results from: read")) {
 					t.Errorf("unexpected control behavior for %+v", test)
 				}
@@ -1086,7 +1192,7 @@ func TestContextCompaction(t *testing.T) {
 		t.Fatal("disabled compaction consumed a retry")
 	}
 
-	policy.Methods = []string{compactJSON}
+	policy.Methods = []string{compaction.JSON}
 	if limited, saved := policy.compact(messages); saved == 0 || turnText(limited[4]) != long || turnText(limited[7]) != long {
 		t.Fatal("unselected methods changed plain text")
 	}
@@ -1215,13 +1321,22 @@ func TestResponsesPlanner(t *testing.T) {
 			t.Error("expected a Responses request with xhigh reasoning")
 		}
 
-		if req.URL.Path == "/"+openai.CountAPI {
+		path := req.URL.Path
+		if calls.Load() == 5 {
+			if !strings.HasPrefix(path, "/ordinary/") {
+				t.Error("missing-state recovery used the initial planner")
+			}
+
+			path = strings.TrimPrefix(path, "/ordinary")
+		}
+
+		if path == "/"+openai.CountAPI {
 			counts.Add(1)
 			fmt.Fprint(out, `{"input_tokens":1500}`)
 			return
 		}
 
-		if req.URL.Path != "/"+ResponsesAPI || string(body["store"]) != "false" || string(body["max_output_tokens"]) != "16384" {
+		if path != "/"+ResponsesAPI || string(body["store"]) != "false" || string(body["max_output_tokens"]) != "16384" {
 			t.Error("expected a stateless, budgeted Responses generation")
 		}
 
@@ -1405,6 +1520,11 @@ data: {"type":"response.completed","response":{"status":"completed","output":[{"
 	}
 
 	config.PlannerCache.Persistent = new(false)
+	config.Planner.FollowupWorkload = Complex
+	ordinary := config.Model(DefaultName)
+	ordinary.BaseURL, ordinary.PlanningAPI = provider.URL+"/ordinary", ResponsesAPI
+	ordinary.ContextTokens, ordinary.MaxOutputTokens = astra.ContextTokens, astra.MaxOutputTokens
+	ordinary.ReasoningEffort, ordinary.DisableChatTools = astra.ReasoningEffort, true
 	config.Planner.RecoveryPrompt = "rebuild public work"
 	config.Planner.RecoveryReply = "Please restate the task."
 	for _, mode := range []string{"reply", "replan"} {
@@ -1581,7 +1701,7 @@ func checkPlannedInputCompaction(t *testing.T, escalate bool) {
 	worker.BaseURL, worker.PlanningAPI = server.URL, ResponsesAPI
 	worker.ContextTokens, worker.MaxOutputTokens, worker.TokenCounter = 8192, 512, openai.O200kCount
 	config.Pools = append(config.Pools, PoolConfig{Name: plannerPool, Members: []Member{{Model: DefaultName}}})
-	config.Planner.Compaction = CompactionPolicy{Omission: marker, ExcerptRunes: 8, Methods: []string{compactTools}}
+	config.Planner.Compaction = CompactionPolicy{Omission: marker, ExcerptRunes: 8, Methods: []string{compaction.ToolExcerpts}}
 	if escalate {
 		const minimum = 64 * 1024
 		config.Planner.Compaction.SpecialistEscalation.Enabled = new(true)
@@ -1615,7 +1735,8 @@ func checkPlannedInputCompaction(t *testing.T, escalate bool) {
 		Replay: responseHistory{Worker: DefaultName, Turns: map[int][]json.RawMessage{2: replay}},
 	}
 	activity := requestLog{ResponseWriter: httptest.NewRecorder()}
-	answer, status, err := gateway.plannerTurn(t.Context(), &plan, requirements{}, &activity, false)
+	tools := planTools{ctx: t.Context(), gateway: &gateway, plan: &plan, policy: gateway.planning, activity: &activity}
+	answer, status, err := tools.plannerTurn(false)
 	if err != nil || turnText(answer) != "done" || turnText(plan.Messages[2]) != result {
 		t.Fatalf("planner status=%d, error=%v",
 			status,
@@ -1730,12 +1851,26 @@ func TestComponentCompaction(t *testing.T) {
 }
 
 func TestComponentContextRetry(t *testing.T) {
-	var classified, generated atomic.Int32
+	var classified, categories, generated atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
 		case "/classifier/" + ChatAPI:
+			var body struct {
+				Format json.RawMessage `json:"response_format"`
+			}
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				t.Error(err)
+				return
+			}
+
+			if strings.Contains(string(body.Format), `"category"`) {
+				categories.Add(1)
+				workflowReply(out, `{"category":"implementation"}`)
+				return
+			}
+
 			classified.Add(1)
-			fmt.Fprint(out, `{"choices":[{"message":{"content":"{\"workload\":\"standard\"}"}}]}`)
+			workflowReply(out, `{"workload":"standard"}`)
 		case "/large/" + ResponsesAPI:
 			generated.Add(1)
 			var body map[string]json.RawMessage
@@ -1752,6 +1887,7 @@ func TestComponentContextRetry(t *testing.T) {
 	defer server.Close()
 
 	config := DefaultConfig()
+	config.Classification.Labels = map[Workload]Label{"agent-standard": {Disabled: true}}
 	config.Model("classifier").BaseURL = server.URL + "/classifier"
 	small := config.Model(DefaultName)
 	small.BaseURL, small.Priority = server.URL+"/small", new(1)
@@ -1781,10 +1917,17 @@ func TestComponentContextRetry(t *testing.T) {
 		if err != nil || part.Worker != large.Name || part.Pool != standard.Name || part.Stalls != 0 || part.Replay.Worker != "" || turnText(part.Messages[len(part.Messages)-1]) != "done" {
 			t.Fatalf("resume=%t status=%d: %v, component=%+v", resume, status, err, part)
 		}
+
+		if classified.Load() != 1 || categories.Load() != 1 {
+			t.Fatalf("resume=%t workload decisions=%d category decisions=%d",
+				resume,
+				classified.Load(),
+				categories.Load())
+		}
 	}
 
-	if classified.Load() != 1 || generated.Load() != 2 {
-		t.Fatalf("classified=%d generated=%d", classified.Load(), generated.Load())
+	if generated.Load() != 2 {
+		t.Fatalf("generated=%d", generated.Load())
 	}
 }
 
@@ -1881,7 +2024,7 @@ func TestParallelComponents(t *testing.T) {
 		}
 	}))
 	defer worker.Close()
-	config := DefaultConfig()
+	config := workloadOnlyConfig()
 	config.Model("classifier").BaseURL = worker.URL + "/classify"
 	config.Model(DefaultName).BaseURL = worker.URL
 	config.Model(DefaultName).Capacity = 2

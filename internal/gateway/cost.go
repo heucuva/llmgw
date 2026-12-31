@@ -19,6 +19,8 @@ type CostPolicy struct {
 	Enabled       bool                  `json:"enabled"`
 	Currency      string                `json:"currency"`
 	MonthlyBudget float64               `json:"monthly_budget"`
+	UseCatalog    *bool                 `json:"use_catalog,omitempty"`
+	CatalogDir    string                `json:"catalog_dir"`
 	PerMillion    map[string]TokenRates `json:"per_million"`
 	LongContext   *LongContextRates     `json:"long_context,omitempty"`
 }
@@ -38,6 +40,10 @@ type TokenRates struct {
 
 func (policy CostPolicy) withDefaults() CostPolicy {
 	policy.Currency = cmp.Or(policy.Currency, defaultCurrency)
+	if policy.UseCatalog == nil {
+		policy.UseCatalog = new(true)
+	}
+
 	if policy.PerMillion == nil {
 		policy.PerMillion = make(map[string]TokenRates)
 	}
@@ -46,17 +52,30 @@ func (policy CostPolicy) withDefaults() CostPolicy {
 }
 
 func (policy CostPolicy) validate(models []Model) error {
+	known := make(map[string]bool)
+	for _, model := range models {
+		if model.PricingProvider != "" && !routeName.MatchString(model.PricingProvider) {
+			return fmt.Errorf("model %q: invalid pricing_provider %q", model.Name, model.PricingProvider)
+		}
+
+		known[model.Name], known[model.Model] = true, true
+	}
+
+	if err := policy.validateCards(known); err != nil {
+		return err
+	}
+
+	_, err := policy.catalog(models)
+	return err
+}
+
+func (policy CostPolicy) validateCards(known map[string]bool) error {
 	if len(policy.Currency) != 3 || strings.Trim(policy.Currency, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" {
 		return errors.New("costs.currency must be a three-letter uppercase currency code")
 	}
 
 	if policy.MonthlyBudget < 0 || math.IsNaN(policy.MonthlyBudget) || math.IsInf(policy.MonthlyBudget, 0) {
 		return errors.New("costs.monthly_budget must be finite and nonnegative")
-	}
-
-	known := make(map[string]bool)
-	for _, model := range models {
-		known[model.Name], known[model.Model] = true, true
 	}
 
 	if err := validateRates("costs.per_million", policy.PerMillion, known); err != nil {
@@ -76,7 +95,7 @@ func (policy CostPolicy) validate(models []Model) error {
 
 func validateRates(field string, cards map[string]TokenRates, known map[string]bool) error {
 	for name, rates := range cards {
-		if name == "" || !known[name] {
+		if name == "" || known != nil && !known[name] {
 			return fmt.Errorf("%s: unknown model %q", field, name)
 		}
 
@@ -159,47 +178,71 @@ type CostReport struct {
 }
 
 type costLedger struct {
-	currency    string
-	budget      float64
-	registered  []string
-	rates       map[string]TokenRates
-	longContext *LongContextRates
-	since       time.Time
-	models      map[string]*ModelCost
+	currency   string
+	budget     float64
+	registered []string
+	rates      map[string]modelRateCard
+	since      time.Time
+	models     map[string]*ModelCost
 }
 
-func newCostLedger(config Config) *costLedger {
+type modelRateCard struct {
+	standard TokenRates
+	long     TokenRates
+	above    int64
+}
+
+func profileRates(cards map[string]TokenRates, model Model) (TokenRates, bool) {
+	if price, ok := cards[model.Name]; ok {
+		return price, true
+	}
+
+	price, ok := cards[model.Model]
+	return price, ok
+}
+
+func newCostLedger(config Config) (*costLedger, error) {
 	if !config.Costs.Enabled {
-		return nil
+		return nil, nil
 	}
 
 	policy := config.Costs.withDefaults()
-	resolve := func(cards map[string]TokenRates) map[string]TokenRates {
-		rates := make(map[string]TokenRates, len(config.Models))
-		for _, model := range config.Models {
-			if price, ok := cards[model.Name]; ok {
-				rates[model.Name] = price
-			} else if price, ok := cards[model.Model]; ok {
-				rates[model.Name] = price
-			}
-		}
-
-		return rates
+	catalog, err := policy.catalog(config.Models)
+	if err != nil {
+		return nil, err
 	}
 
 	ledger := &costLedger{
-		currency: policy.Currency, budget: policy.MonthlyBudget, rates: resolve(policy.PerMillion),
-		since: time.Now().UTC(), models: make(map[string]*ModelCost),
+		currency: policy.Currency,
+		budget:   policy.MonthlyBudget,
+		rates:    make(map[string]modelRateCard, len(config.Models)),
+		since:    time.Now().UTC(),
+		models:   make(map[string]*ModelCost),
 	}
 	for _, model := range config.Models {
 		ledger.registered = append(ledger.registered, model.Name)
+		var rates modelRateCard
+		if price, ok := profileRates(policy.PerMillion, model); ok {
+			rates.standard = price
+		} else if prices, ok := catalog.lookup(model.PricingProvider, model.BaseURL); ok && prices.Currency == policy.Currency {
+			rates.standard = prices.PerMillion[model.Model]
+			if long := prices.LongContext; long != nil {
+				if price, ok := long.PerMillion[model.Model]; ok {
+					rates.long, rates.above = price, long.AboveInputTokens
+				}
+			}
+		}
+
+		if long := policy.LongContext; long != nil {
+			if price, ok := profileRates(long.PerMillion, model); ok {
+				rates.long, rates.above = price, long.AboveInputTokens
+			}
+		}
+
+		ledger.rates[model.Name] = rates
 	}
 
-	if long := policy.LongContext; long != nil {
-		ledger.longContext = &LongContextRates{AboveInputTokens: long.AboveInputTokens, PerMillion: resolve(long.PerMillion)}
-	}
-
-	return ledger
+	return ledger, nil
 }
 
 func (stats *statistics) inheritCosts(previous *statistics, next *costLedger) {
@@ -266,11 +309,10 @@ func (ledger *costLedger) record(name string, usage *tokenUsage, bin *Minute) {
 		bin.Cost += amount
 	}
 
-	rates := ledger.rates[name]
-	if long := ledger.longContext; long != nil && int64(cmp.Or(usage.PromptTokens, usage.InputTokens)) > long.AboveInputTokens {
-		if card, ok := long.PerMillion[name]; ok {
-			rates = card
-		}
+	card := ledger.rates[name]
+	rates := card.standard
+	if card.above > 0 && int64(cmp.Or(usage.PromptTokens, usage.InputTokens)) > card.above {
+		rates = card.long
 	}
 
 	add("input", tokens.input, rates.Input)

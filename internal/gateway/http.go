@@ -138,6 +138,7 @@ func authenticated(keys *apikey.Store, next http.Handler) http.Handler {
 }
 
 type router struct {
+	registry    *workflowRegistry
 	session     string
 	workers     *pool
 	planning    planningPolicy
@@ -219,6 +220,10 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 	}
 
 	api := &router{workers: workers, options: options, session: rand.Text()[:sessionLength]}
+	api.registry, err = config.registry()
+	if err != nil {
+		return nil, err
+	}
 	api.planning, _ = config.Planner.compile()
 	api.readLoop = config.ReadLoop.withDefaults()
 	api.history.capacity = api.workers.runtime.HistoryPrefixes
@@ -250,6 +255,7 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 	mux.HandleFunc("GET /v1/status", handler.serveStatus)
 	if options.Keys != nil {
 		mux.HandleFunc("GET "+progressPath, handler.serveProgress)
+		mux.HandleFunc("GET "+progressPath+"/{snapshot}", handler.serveRunSnapshot)
 		mux.HandleFunc("GET /v1/keys", api.listKeys)
 		mux.HandleFunc("GET /v1/cache", handler.serveCache)
 		mux.HandleFunc("GET /v1/cache/{ref}", handler.serveCache)
@@ -405,7 +411,11 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 	}
 
 	needs.direct = control.mode == directFlow
-	planRequest := gateway.workers.planner != nil && !needs.direct && (control.resumeID != "" ||
+	if err := gateway.selectWorkflow(req, api, body, task, &needs, &control); err != nil {
+		writeError(out, http.StatusBadRequest, err.Error())
+		return
+	}
+	planRequest := gateway.workers.planner != nil && !needs.direct && (control.workflow != "" || control.resumeID != "" ||
 		(gateway.planning.Mode == toolsMode && planningRequest(api, body)) ||
 		(gateway.planning.Mode == adaptiveMode && pendingHandoff(api, body)))
 	var selected reservation
@@ -429,22 +439,45 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 		}
 
 		control.work, control.workflow, control.category = selected.work, selected.workflow, needs.category
-		planRequest = control.workflow != "" && control.workflow != directFlow
+		planRequest = selected.release == nil && control.workflow != "" && control.workflow != directFlow
 		if control.workflow != "" {
 			out.Header().Set(WorkflowHeader, control.workflow)
 		}
 	}
 
+	if !planRequest && (control.concurrent != 0 || control.queued != nil) {
+		selected.release()
+		writeError(out, http.StatusBadRequest, "task limits require a named workflow")
+		return
+	}
+
 	if planRequest {
+		release, ok := gateway.registry.admit(entry.ID)
+		if !ok {
+			writeError(out, http.StatusTooManyRequests, "active workflow limit reached")
+			return
+		}
+		defer release()
 		activity.stage = plannerPool
 		turn, status, err := gateway.plan(ctx, api, body, needs, &activity, control)
+		if status == http.StatusGone && control.resumeID == "" && *gateway.planning.RedeliverInterrupted && pendingHandoff(api, body) {
+			if saved, ok := gateway.undelivered(entry.ID, api, body, control, &activity); ok {
+				turn, err = saved, nil
+			}
+		}
+
+		if err == nil && activity.deliveryID != "" {
+			gateway.deliverContinuation(req, entry.ID, api, body, control, &activity, turn)
+			return
+		}
+
 		if req.Context().Err() != nil {
 			return
 		}
 
 		if activity.status != 0 {
 			if err != nil {
-				activity.planStreamError(api, status, gateway.planning.StreamErrorMessage)
+				gateway.planStreamError(&activity, api, status, err)
 				return
 			}
 
@@ -461,6 +494,8 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 
 				if errors.Is(err, errContinuationClaim) {
 					reason = errContinuationClaim.Error()
+				} else if errors.Is(err, errWorkflowChanged) {
+					reason = errWorkflowChanged.Error()
 				}
 
 				activity.continuationGone(reason, gateway.planning.ContinuationMessage)
@@ -568,7 +603,27 @@ func (activity *requestLog) continuationGone(reason, message string) {
 	}})
 }
 
+func (settings Runtime) quotaError() map[string]any {
+	return map[string]any{
+		"type":      quotaCode,
+		"code":      quotaCode,
+		"retryable": false,
+		"message":   settings.QuotaMessage,
+	}
+}
+
 func (gateway *router) writeRouteError(out *requestLog, status int, err error) {
+	if errors.Is(err, errInsufficientQuota) {
+		if out.plannerError == "" {
+			out.plannerError = quotaCode
+		}
+
+		out.Header().Set("Content-Type", "application/json")
+		out.WriteHeader(gateway.workers.runtime.QuotaStatus)
+		json.NewEncoder(out).Encode(map[string]any{"error": gateway.workers.runtime.quotaError()})
+		return
+	}
+
 	if status == http.StatusRequestEntityTooLarge {
 		out.Header().Set("Content-Type", "application/json")
 		out.WriteHeader(status)
@@ -628,68 +683,124 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 		facts.API = api
 	}
 
-	classifier, releaseClassifier, err := gateway.workers.acquireClassifier(ctx, queueFacts)
-	if err != nil && ctx.Err() != nil {
-		return reservation{}, http.StatusRequestTimeout, ctx.Err()
-	}
-
-	if errors.Is(err, ErrBusy) {
-		return reservation{}, http.StatusServiceUnavailable, err
-	}
-
-	if err != nil {
-		return reservation{}, http.StatusServiceUnavailable, errors.New("no enabled classifier")
-	}
-
-	activity.classifier = classifier.Name
 	history := gateway.historyFor(needs.identity)
 	classifierInput := history.prepare(api, task)
 	needs.match = classifierInput.match
-	activity.classifyInput = classifierInput.mode
-	work, err := gateway.workers.classify(ctx, classifier, classifierInput, facts, activity)
-	if (err == errClassifierContext || err == errClassifierLength || retryNPUDecision(err)) && ctx.Err() == nil {
-		releaseClassifier()
-		retryPool := gateway.workers.retry.Name
-		if activity.logger != nil {
-			activity.printf("#%d classify classifier=%q classify_input=%s reason=%q retry=local_%s",
-				activity.id,
-				classifier.Name,
-				classifierInput.mode,
-				err.Error(),
-				retryPool)
-		}
+	selected := reservation{facts: facts, queueAPI: queueFacts.API, prefix: classifierInput.key, workflow: needs.workflow}
+	if needs.targetPool != "" {
+		selected.work = Workload(needs.targetPool)
+		return gateway.reserveAnswer(ctx, body, needs, activity, selected, 0)
+	}
 
-		classifier, releaseClassifier, err = gateway.workers.acquireWorker(ctx, Classification, ChatAPI, queueFacts, requirements{retry: true})
+	work := needs.workload
+	if work == "" && activity.component {
+		routes := gateway.planning.RoleRoutes
+		if gateway.registry != nil && gateway.registry.definitions[needs.workflow] != nil {
+			routes = gateway.registry.definitions[needs.workflow].RoleRoutes
+		}
+		work = routes[needs.role]
+	}
+	var err error
+	if work == "" && !needs.classifierRoute && gateway.registry != nil && gateway.registry.workload.Enabled() {
+		work, err = gateway.registry.workload.Decide(gateway.clues(queueFacts.API, task, body, needs, activity.component))
+		if err != nil {
+			return reservation{}, http.StatusInternalServerError, errors.New("workload rule failed")
+		}
+	}
+	var classifier Endpoint
+	releaseClassifier := func() {}
+	activity.classifyInput = "rule"
+	cache := needs.identity != "" && gateway.registry != nil && *gateway.registry.CacheWorkloads
+	if work == "" && !needs.classifierRoute && cache && classifierInput.mode == "replay" && classifierInput.facts == queueFacts && classifierInput.work != "" {
+		work = classifierInput.work
+		activity.classifyInput = "cached"
+	}
+
+	if work == "" || gateway.workers.rules.category != nil || api == ChatAPI && gateway.workers.exceptional != nil {
+		classifier, releaseClassifier, err = gateway.workers.acquireClassifier(ctx, queueFacts)
 		if err != nil && ctx.Err() != nil {
 			return reservation{}, http.StatusRequestTimeout, ctx.Err()
 		}
 
-		if err != nil {
-			activity.classifyError = "no local " + retryPool + " Chat worker for classification"
-			if errors.Is(err, ErrBusy) {
-				activity.classifyError = "local " + retryPool + " classifiers are temporarily unavailable"
-				return reservation{}, http.StatusServiceUnavailable, err
-			}
+		if errors.Is(err, ErrBusy) {
+			return reservation{}, http.StatusServiceUnavailable, err
+		}
 
-			return reservation{}, http.StatusServiceUnavailable, errors.New(activity.classifyError)
+		if err != nil {
+			return reservation{}, http.StatusServiceUnavailable, errors.New("no enabled classifier")
 		}
 
 		activity.classifier = classifier.Name
-		gateway.workers.notePrefill(classifier.Name, "", historyKey{})
-		work, err = gateway.workers.classify(ctx, classifier, classifierInput, facts, activity)
 	}
 
-	if route := gateway.planning.RoleRoutes[needs.role]; activity.component && route != "" {
-		work = route
-	}
-
-	var preference RoutePreference
-	if err == nil && (gateway.workers.rules.category != nil || gateway.workers.policy.route.Enabled()) {
-		input := categoryFacts{
+	routeTask := needs.category == "" && (gateway.workers.rules.category != nil || gateway.workers.policy.route.Enabled())
+	var input categoryFacts
+	if routeTask {
+		input = categoryFacts{
 			requestFacts: queueFacts, Label: string(work), Text: userRequest(task.user),
 			Role: needs.role, Component: activity.component, Tools: hasToolEntries(body["tools"]) || hasToolEntries(body["functions"]),
 		}
-		needs.category, preference, err = gateway.workers.taskRoute(ctx, classifier, classifierInput.mode, input, activity)
+	}
+
+	if routeTask && needs.categoryStep != nil && gateway.workers.rules.category != nil {
+		needs.category, err = gateway.workers.taskCategory(ctx, classifier, classifierInput.mode, &input, activity)
+		if pool := needs.categoryStep.CategoryPool(needs.category); pool != "" {
+			needs.targetPool, work = pool, Workload(pool)
+			activity.classifyInput = "category"
+		}
+	}
+
+	classify := err == nil && work == ""
+	if classify {
+		activity.classifyInput = classifierInput.mode
+		work, err = gateway.workers.classify(ctx, classifier, classifierInput, facts, activity)
+		if (err == errClassifierContext || err == errClassifierLength || retryNPUDecision(err)) && ctx.Err() == nil {
+			releaseClassifier()
+			retryPool := gateway.workers.retry.Name
+			if activity.logger != nil {
+				activity.printf("#%d classify classifier=%q classify_input=%s reason=%q retry=local_%s",
+					activity.id,
+					classifier.Name,
+					classifierInput.mode,
+					err.Error(),
+					retryPool)
+			}
+
+			classifier, releaseClassifier, err = gateway.workers.acquireWorker(ctx, Classification, ChatAPI, queueFacts, requirements{retry: true})
+			if err != nil && ctx.Err() != nil {
+				return reservation{}, http.StatusRequestTimeout, ctx.Err()
+			}
+
+			if err != nil {
+				activity.classifyError = "no local " + retryPool + " Chat worker for classification"
+				if errors.Is(err, ErrBusy) {
+					activity.classifyError = "local " + retryPool + " classifiers are temporarily unavailable"
+					return reservation{}, http.StatusServiceUnavailable, err
+				}
+
+				return reservation{}, http.StatusServiceUnavailable, errors.New(activity.classifyError)
+			}
+
+			activity.classifier = classifier.Name
+			gateway.workers.notePrefill(classifier.Name, "", historyKey{})
+			work, err = gateway.workers.classify(ctx, classifier, classifierInput, facts, activity)
+		}
+	}
+
+	var preference RoutePreference
+	if err == nil && routeTask {
+		input.Label = string(work)
+		if needs.category == "" {
+			needs.category, err = gateway.workers.taskCategory(ctx, classifier, classifierInput.mode, &input, activity)
+		}
+
+		if err == nil {
+			preference, err = gateway.workers.policy.route.Decide(routeFacts{input, needs.category})
+			if err != nil {
+				err = classifierError("task routing rule failed")
+			}
+		}
+
 		if len(preference.Prefer) != 0 {
 			needs.route = &preference
 		}
@@ -698,20 +809,63 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 	if err != nil {
 		releaseClassifier()
 		activity.classifyError = "classifier request failed"
-		if failure, ok := err.(classifierError); ok {
+		if errors.Is(err, errInsufficientQuota) {
+			activity.classifyError = quotaCode
+		} else if failure, ok := err.(classifierError); ok {
 			activity.classifyError = failure.Error()
 		}
 
 		return reservation{}, http.StatusBadGateway, err
 	}
 
-	history.remember(classifierInput)
+	if classify {
+		if cache {
+			classifierInput.work, classifierInput.facts = work, queueFacts
+		}
+		history.remember(classifierInput)
+	}
 	var workflow string
 	if needs.direct {
 		workflow = directFlow
-	} else if !activity.component && gateway.workers.planner != nil && gateway.planning.Mode == adaptiveMode {
+		if needs.workflow != "" {
+			workflow = needs.workflow
+		}
+	} else if !activity.component && gateway.workers.planner != nil && (gateway.planning.Mode == adaptiveMode || preference.Workflow != "") {
 		workflow = gateway.planning.workflow(work, task, body, preference.Workflow)
-		if workflow != directFlow {
+		var definition *compiledWorkflow
+		if gateway.registry != nil {
+			if gateway.registry.disabled[workflow] {
+				workflow = directFlow
+			}
+
+			definition = gateway.registry.definitions[workflow]
+		}
+		if definition != nil && definition.Steps[0].Type == directFlow {
+			step := definition.Steps[0]
+			selection, err := definition.resolveInputs(nil)
+			if err != nil {
+				releaseClassifier()
+				return reservation{}, http.StatusInternalServerError, err
+			}
+
+			if selection.classify && !classify {
+				releaseClassifier()
+				needs.direct, needs.workflow, needs.classifierRoute = true, workflow, true
+				needs.workload = ""
+				return gateway.assign(ctx, api, body, task, needs, activity)
+			}
+
+			if target := step.TargetPool(selection.pools); target != "" {
+				releaseClassifier()
+				needs.targetPool = target
+				selected.work, selected.workflow = Workload(target), workflow
+				return gateway.reserveAnswer(ctx, body, needs, activity, selected, time.Since(classifyStart))
+			}
+
+			if label := step.Workload; label != "" {
+				work = label
+			}
+		} else if workflow != directFlow {
 			releaseClassifier()
 			return reservation{work: work, workflow: workflow}, 0, nil
 		}
@@ -726,20 +880,26 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 	}
 
 	releaseClassifier()
-	classification := time.Since(classifyStart)
+	selected.work, selected.workflow = work, workflow
+	return gateway.reserveAnswer(ctx, body, needs, activity, selected, time.Since(classifyStart))
+}
+
+func (gateway *router) reserveAnswer(ctx context.Context, body map[string]json.RawMessage, needs *requirements, activity *requestLog, selected reservation, classification time.Duration) (reservation, int, error) {
 	activity.stage = "route"
-	worker, release, err := gateway.workers.acquireWorker(ctx, work, api, queueFacts, *needs)
+	queueFacts := selected.facts
+	queueFacts.API = selected.queueAPI
+	worker, release, err := gateway.workers.acquireWorker(ctx, selected.work, selected.facts.API, queueFacts, *needs)
 	if err != nil && ctx.Err() != nil {
-		return reservation{work: work}, http.StatusRequestTimeout, ctx.Err()
+		return selected, http.StatusRequestTimeout, ctx.Err()
 	}
 
 	if err != nil {
-		return reservation{work: work}, http.StatusServiceUnavailable, err
+		return selected, http.StatusServiceUnavailable, err
 	}
 
 	if worker.Exceptional {
 		if needs.promotedLabel != "" {
-			work = needs.promotedLabel
+			selected.work = needs.promotedLabel
 		}
 
 		if needs.escalation == "" {
@@ -751,10 +911,11 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 
 	needs.effort = worker.mappedEffort(needs.effort)
 	if activity.logger != nil {
-		activity.selected(api, work, worker, *needs, classification, body)
+		activity.selected(selected.facts.API, selected.work, worker, *needs, classification, body)
 	}
 
-	return reservation{worker: worker, release: release, work: work, facts: facts, queueAPI: queueFacts.API, prefix: classifierInput.key, workflow: workflow}, 0, nil
+	selected.worker, selected.release = worker, release
+	return selected, 0, nil
 }
 
 func (gateway *router) forward(ctx context.Context, out http.ResponseWriter, request generationRequest, needs requirements, selected reservation, activity *requestLog) (stall error) {
@@ -797,7 +958,7 @@ func (gateway *router) forward(ctx context.Context, out http.ResponseWriter, req
 	}
 
 	if err != nil {
-		writeError(out, http.StatusBadGateway, err.Error())
+		gateway.writeRouteError(activity, http.StatusBadGateway, err)
 		return
 	}
 
@@ -809,6 +970,15 @@ func (gateway *router) forward(ctx context.Context, out http.ResponseWriter, req
 	}
 
 	var source io.Reader = response.Body
+	if response.StatusCode >= http.StatusBadRequest {
+		var failure providerFailure
+		failure, source = readProviderFailure(source, int64(gateway.workers.runtime.ErrorBytes))
+		if response.StatusCode == http.StatusPaymentRequired || failure.insufficientQuota() {
+			gateway.writeRouteError(activity, http.StatusPaymentRequired, errInsufficientQuota)
+			return
+		}
+	}
+
 	checkReads := reads != nil && response.StatusCode == http.StatusOK
 	if checkReads && !streaming {
 		limit := int64(gateway.workers.runtime.ReplyBytes)

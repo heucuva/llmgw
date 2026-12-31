@@ -55,7 +55,7 @@ func (plan *planState) cacheBatch(policy ReadLoopPolicy, now time.Time) bool {
 	}
 
 	for index, pending := range plan.Pending {
-		if span, ok := plan.reader.span(policy, pending.Call); ok && pending.Component != plannerCaller {
+		if span, ok := plan.reader.span(policy, pending.Call); ok {
 			plan.Pending[index].coveredBy = plan.Files.covering(span, policy, now) + 1
 			continue
 		}
@@ -71,7 +71,7 @@ func (plan *planState) cacheBatch(policy ReadLoopPolicy, now time.Time) bool {
 }
 
 func (plan *planState) returnedFile(pending pendingCall, policy ReadLoopPolicy) {
-	if pending.ReadAt.IsZero() || pending.Component == plannerCaller || plan.Files.Reader == "" {
+	if pending.ReadAt.IsZero() || plan.Files.Reader == "" {
 		return
 	}
 
@@ -80,10 +80,13 @@ func (plan *planState) returnedFile(pending pendingCall, policy ReadLoopPolicy) 
 		return
 	}
 
-	entry := cachedRange{
-		Span: span, Fetched: pending.ReadAt, Source: len(plan.Completed) + pending.Component,
-		Turn: len(plan.Components[pending.Component].Messages) - len(pending.Joined) - 1,
+	source, turns := plannerCaller, len(plan.Messages)
+	if pending.Component != plannerCaller {
+		source = len(plan.Completed) + pending.Component
+		turns = len(plan.Components[pending.Component].Messages)
 	}
+
+	entry := cachedRange{Span: span, Fetched: pending.ReadAt, Source: source, Turn: turns - len(pending.Joined) - 1}
 	plan.rememberFile(entry, policy, time.Now())
 }
 
@@ -126,14 +129,17 @@ func (cache *fileCache) possible(path string) bool {
 }
 
 func (plan *planState) fileResult(entry cachedRange) json.RawMessage {
-	if entry.Source < 0 || entry.Turn < 0 {
+	if entry.Source < plannerCaller || entry.Turn < 0 {
 		return nil
 	}
 
 	var messages []planTurn
-	if entry.Source < len(plan.Completed) {
+	switch {
+	case entry.Source == plannerCaller:
+		messages = plan.Messages
+	case entry.Source < len(plan.Completed):
 		messages = plan.Completed[entry.Source].Messages
-	} else {
+	default:
 		index := entry.Source - len(plan.Completed)
 		if index >= len(plan.Components) {
 			return nil

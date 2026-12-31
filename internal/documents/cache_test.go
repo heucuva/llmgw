@@ -185,6 +185,67 @@ func TestPersistentCache(t *testing.T) {
 	}
 }
 
+func TestUndeliveredTurn(t *testing.T) {
+	config := &Config{Directory: t.TempDir(), Persistent: new(true), QuotaBytes: 4096, LRUPercent: 80, IdleTTL: units.Duration(time.Hour)}
+	aead := testCipher(t)
+	open := func() *Cache {
+		t.Helper()
+		cache, err := OpenPersistent(config, aead, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		t.Cleanup(func() { cache.Close() })
+		return cache
+	}
+
+	cache := open()
+	first, err := cache.PutCheckpoint("owner", "first", "")
+	if err != nil || !cache.SetClaimed("owner", first, true) {
+		t.Fatal("cannot prepare claimed handoff", err)
+	}
+
+	second, err := cache.SaveTurn("owner", "next", "", first, "")
+	if err != nil || cache.MarkUndelivered("other", second, "request") != ErrMissing || cache.MarkUndelivered("owner", second, "request") != nil {
+		t.Fatal("cannot mark interrupted delivery", err)
+	}
+
+	if err := cache.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restored := open()
+	if _, _, err := restored.TakeUndelivered("other", "request"); err != ErrMissing {
+		t.Fatal("other owner could access saved reply")
+	}
+
+	results := make(chan error, 2)
+	for range 2 {
+		go func() {
+			id, data, err := restored.TakeUndelivered("owner", "request")
+			if err == nil && (id != second || string(data) != `"next"`) {
+				t.Error("redelivered the wrong turn")
+			}
+
+			results <- err
+		}()
+	}
+
+	one, two := <-results, <-results
+	if !((one == nil && two == ErrMissing) || (two == nil && one == ErrMissing)) {
+		t.Fatalf("expected one delivery, got %v and %v", one, two)
+	}
+
+	if err := restored.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened := open()
+	if _, _, err := reopened.TakeUndelivered("owner", "request"); err != ErrMissing || !reopened.SetClaimed("owner", second, true) {
+		t.Fatal("a restart replayed the reply or lost the successor's own continuation")
+	}
+}
+
 func TestSnapshotSetting(t *testing.T) {
 	for _, value := range []string{`1`, `3`, `"full"`} {
 		var config Config

@@ -32,6 +32,10 @@ type Config struct {
 	OIDC                    *Provider      `json:"oidc,omitempty"`
 	SessionTTL              units.Duration `json:"session_ttl,omitempty"`
 	ChallengeTTL            units.Duration `json:"challenge_ttl,omitempty"`
+	AllowListenerSelection  *bool          `json:"allow_listener_selection,omitempty"`
+	RememberListener        *bool          `json:"remember_listener,omitempty"`
+	ConsoleSettingsFile     string         `json:"console_settings_file,omitempty"`
+	WorkflowDirectory       string         `json:"workflow_directory,omitempty"`
 	WorkflowApprovalTimeout units.Duration `json:"workflow_approval_timeout,omitempty"`
 	MaxPending              int            `json:"max_pending,omitempty"`
 }
@@ -65,6 +69,14 @@ func (config Config) WithDefaults() Config {
 		config.ChallengeTTL = units.Duration(challengeTTL)
 	}
 
+	if config.AllowListenerSelection == nil {
+		config.AllowListenerSelection = new(true)
+	}
+
+	if config.RememberListener == nil {
+		config.RememberListener = new(true)
+	}
+
 	if config.WorkflowApprovalTimeout == 0 {
 		config.WorkflowApprovalTimeout = units.Duration(DefaultApprovalTimeout)
 	}
@@ -79,6 +91,14 @@ func (config Config) WithDefaults() Config {
 func (config Config) Validate(listener *apikey.Config) error {
 	if min(config.SessionTTL, config.ChallengeTTL, config.WorkflowApprovalTimeout) < 0 || config.MaxPending < 0 {
 		return errors.New("admin timeouts and max_pending must be positive")
+	}
+
+	if config.WorkflowDirectory != "" && !filepath.IsAbs(config.WorkflowDirectory) {
+		return errors.New("admin.workflow_directory must be an absolute path")
+	}
+
+	if path := config.ConsoleSettingsFile; path != "" && (!filepath.IsAbs(path) || !strings.EqualFold(filepath.Ext(path), ".json")) {
+		return errors.New("admin.console_settings_file must be an absolute .json path")
 	}
 
 	switch config.Mode {
@@ -110,7 +130,7 @@ func (config Config) Validate(listener *apikey.Config) error {
 		return errors.New("admin.passkeys_file must be an absolute .json path")
 	}
 
-	paths := []string{config.PublicKey, config.PasskeysFile}
+	paths := []string{config.PublicKey, config.PasskeysFile, config.ConsoleSettingsFile}
 	if config.PasskeysFile != "" {
 		paths = append(paths, config.PasskeysFile+".lock")
 	}

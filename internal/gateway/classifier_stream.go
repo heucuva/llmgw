@@ -27,17 +27,9 @@ func retryNPUDecision(err error) bool {
 }
 
 func classifierGenerationError(data []byte) error {
-	var envelope struct {
-		classifierFailure
-		Error *classifierFailure
-	}
-	if json.Unmarshal(data, &envelope) != nil {
-		return errClassifierGeneration
-	}
-
-	failure := envelope.classifierFailure
-	if envelope.Error != nil {
-		failure = *envelope.Error
+	failure := parseProviderFailure(data)
+	if failure.insufficientQuota() {
+		return errInsufficientQuota
 	}
 
 	if failure.contextExceeded() {

@@ -1,9 +1,133 @@
-# Local workflows
+# Workflows
 
-Workflows run on the machine hosting llmgw. They are separate from [planning](planning.md)
-and are not tools exposed to inference clients. Use the CLI or an explicitly enabled,
+`llmgw workflows` lists both local and inference names. The command you choose
+determines which kind runs, even when the names match. `llmgw workflows run`
+uses the live gateway for inference. `llmgw run` executes a local administrative
+workflow, which can run host commands. Neither falls back to the other.
+
+## Inference workflow administration
+
+Sign in to the web console and open **Workflows > Inference**. No project
+directory is required. The built-in `chat` opens first when enabled. It streams
+each reply and sends prior turns with your next message. **New chat** clears
+the conversation. Switching workflows preserves the thread and draft in the
+browser tab. Browser chats are not saved as manual runs.
+
+Built-in Chat shows an **Intelligence** selector with Automatic and the
+[tiers enrolled in the profile](planning.md#workflow-pools-and-inputs).
+Automatic classifies each message and routes by workload. A fixed tier
+selects its pool directly, without a classifier call.
+Changing the tier affects the next message without dropping earlier turns.
+**New chat** resets it to Automatic. Custom workflows can also define select
+inputs for **Chat** or **Run**. Manual run results record submitted values.
+
+On keyed profiles, **Chat** and **Run** share a required **Listener API key**
+field. Select an active `user / name` or choose **Enter manually** and enter
+the listener token. By default the console remembers a named selection as soon
+as you pick it, even before sending a message or starting a run. For manual
+entry it remembers the name only after the vault accepts the token. It never
+saves the token. After a reload or restart, the picker restores the name only
+if it is still active. The console checks the vault again on each request
+and never silently switches to another key. See the
+[selection and persistence settings](configuration.md#console-listener-preferences).
+
+Select `agent` or a custom workflow to run a single prompt. **Definition**
+shows the pipeline and inherited settings. Use **Edit** to replace the definition or
+**Create workflow** to add a named one. The editor accepts a single JSON
+definition, not the surrounding `workflows` map. See the [supported steps,
+contracts and limits](planning.md#listener-workflows).
+
+- **Enabled** preserves the definition when switched off. An automatic match
+  then routes directly; an explicit request fails. Existing routing references
+  become usable again when re-enabled.
+- **Delete** removes a custom definition. Remove references to it first. For a
+  built-in, deletion discards overrides and suppresses the original even after
+  restart. **Deleted built-ins > Restore** brings the shipped version back.
+  **Restore** on an edited built-in also discards its override.
+- **Run** sends one prompt through the selected workflow and the gateway's
+  normal model pools. It can incur provider charges. It grants no client tools,
+  shell access or project permissions. The default `agent` requires a running
+  keyed planner pool. A workflow requiring a client todo tool needs a compatible
+  listener client instead. **Cancel** stops the request.
+- **History** shows manual results and separate summaries of retained routed
+  requests. With an unlocked listener vault, manual prompts, answers and task
+  progress are encrypted under `<profile>.inference.runs`. Without that vault
+  the result is returned but not archived. Routed history comes from the
+  planner cache, expires with it and omits prompts, outputs, task text and
+  owner credentials. Deleting a definition does not purge history.
+
+The same operations are available as `/workflows ...` in interactive `cli`
+and from the shell. Use `-c PATH` to select a profile in the shell.
+
+```sh
+llmgw workflows list
+llmgw workflows show chat --definition
+llmgw workflows run chat "Summarize this paragraph"
+llmgw workflows show agent
+llmgw workflows show agent --definition
+llmgw workflows create summary summary.yaml
+llmgw workflows edit agent agent.json
+llmgw workflows disable agent --live
+llmgw workflows enable agent --live
+llmgw workflows delete summary --yes
+llmgw workflows restore agent --yes
+llmgw workflows run agent "Compare the two approaches" --api-key-name USER/NAME
+llmgw workflows history
+llmgw workflows history RUN_ID
+```
+
+`workflows run chat` is a one-shot manual run with the same history policy as
+other manual runs. It does not read or update the browser conversation.
+Use `--input NAME=VALUE` once per selection. For example, with an enabled
+`complex` pool, run built-in Chat with
+`llmgw workflows run chat "Compare these designs" --input tier=high`.
+Use the option value (`high`), not its display label (`High`) or its mapped
+pool (`complex`). Omit the flag to use the configured default.
+
+`show --definition` returns just the editable JSON. `create` and `edit`
+accept JSON or YAML. For example, a standalone `summary.yaml` can contain:
+
+```yaml
+steps:
+  - name: summarize
+    type: query
+    workload: simple
+    prompt: Summarize the supplied material.
+```
+
+By default, definition commands use the profile's CLI administration policy
+and work offline. Reload a running gateway after an offline change before
+making further live changes. `--live` targets the authenticated console;
+`run` and `history` always use it. Enter the temporary web key or active
+admin session token at the hidden prompt. For automation use
+`--console-key-env NAME` or `--console-key-file PATH` with a private file.
+Use `--web-port PORT` when the console's actual port differs from the profile
+or was dynamically assigned. These options imply live mode. A listener API
+key is not an administrative credential.
+
+On keyed profiles, `workflows run` also requires `--api-key-name USER/NAME`,
+`--api-key-env NAME`, `--api-key-file PATH` or a listener token at the hidden
+prompt. Use `/NAME` for a legacy unassigned key. The CLI never implicitly
+uses a stored choice. Its authenticated runs update the same preference as
+the browser. Listing or editing definitions does not require a listener key.
+
+The GUI and live CLI check the saved revision before changing or running a
+workflow. Save validates the entire profile and verifies a sibling
+`.pre-workflows-*.bak` backup before replacement. A workflow-only change
+requests a drain and reload; wait for completion before starting a run.
+Resolve unrelated pending changes separately. While the listener is stopped
+you can still edit definitions for the next start. Manual administration
+does not change the public `router.selectable` allowlist. Definitions here
+are shared profile settings, not personal workflows.
+
+## Local workflows
+
+These local administrative workflows run on the machine hosting llmgw.
+They share dependency validation and execution primitives with [listener workflows](planning.md#listener-workflows),
+but their definitions and host actions are never exposed to inference clients.
+Use the CLI or an explicitly enabled,
 authenticated [management console](operations.md). The CLI applies the profile's
-[administration policy](security.md). A listener API key does not authorize workflow runs.
+[administration policy](security.md). A listener API key does not authorize local administrative runs.
 
 ## First run
 
@@ -230,19 +354,32 @@ For workflow commands, `runtime.workflow_directory` (absolute path),
 `--output` and `--debug`. Resume uses the saved directory and team. These
 defaults never grant permission to run project-supplied workflows or backends.
 
-```powershell
-llmgw serve --web --workflow-dir 'D:\projects\billing' --workflow-approval-timeout 5m
+The **Local commands** view is off by default. Set `admin.workflow_directory`
+to an existing absolute project directory. This is the working directory for
+commands, not the [directory of workflow definitions](#discovery-and-trust).
+For an existing `admin` section, keep its authentication settings and add the
+directory there. A profile using temporary console keys can use:
+
+```yaml
+admin:
+  mode: ephemeral
+  web: true
+  workflow_directory: 'D:\projects\billing'
 ```
 
-Workflows are off in the console by default. `runtime.workflow_team` supplies
-the console team unless `--team` is given. `admin.workflow_approval_timeout`
-defaults to `5m`; `--workflow-approval-timeout` overrides it. The console
-requires explicit `--workflow-dir` even with a CLI default. Pin an absolute path when starting
-`serve`; project trust flags are server options, not browser choices. Sign in and
-open **Workflows**. Choose a workflow and team, enter arguments, then select **Preview**.
+Start a fresh `llmgw serve` after changing `admin`. The directory alone does
+not start the web console or trust project definitions or backends. The view
+appears when inference is running. `serve --workflow-dir PATH` overrides the
+saved directory; `serve --workflow-dir=` disables only local commands for that launch.
+`runtime.workflow_team` supplies the console team unless `--team` is given.
+`admin.workflow_approval_timeout` defaults to `5m`; `--workflow-approval-timeout`
+overrides it. Project trust flags are server options, not browser choices.
+
+Sign in and open **Workflows > Local commands**. Choose a workflow and team, enter arguments,
+then select **Preview**.
 Review the commands, destinations and verification settings before **Approve and run**.
-The latest server preview is single-use, tied to the admin session, expires after five
-minutes by default and is rechecked against the live plan. The browser cannot supply
+The latest server preview is single-use, tied to the admin session and rechecked
+against the live plan before it expires. The browser cannot supply
 a working directory, inline script or backend definition. The console runs one workflow
 at a time. Cancel the run before leaving the page if necessary. History and resume are
 restricted to the pinned directory and require the listener vault.

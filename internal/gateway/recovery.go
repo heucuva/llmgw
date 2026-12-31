@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
@@ -39,6 +41,106 @@ func (batch handoff) callID(index int) string {
 	}
 
 	return id
+}
+
+func deliveryKey(api string, body map[string]json.RawMessage, control planControl) string {
+	digest := sha256.Sum256(planJSON([]any{api, control.mode, control.concurrent, control.queued, body}))
+	return base64.RawURLEncoding.EncodeToString(digest[:])
+}
+
+type deliveryWriter struct {
+	http.ResponseWriter
+	failed bool
+	bytes  int
+}
+
+func (writer *deliveryWriter) Write(data []byte) (int, error) {
+	if writer.failed {
+		return 0, io.ErrClosedPipe
+	}
+
+	written, err := writer.ResponseWriter.Write(data)
+	writer.bytes += written
+	if err != nil || written != len(data) {
+		writer.failed = true
+	}
+
+	return written, err
+}
+
+func (writer *deliveryWriter) FlushError() error {
+	err := http.NewResponseController(writer.ResponseWriter).Flush()
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		writer.failed = true
+	}
+
+	return err
+}
+
+func (gateway *router) deliverContinuation(req *http.Request, owner, api string, body map[string]json.RawMessage, control planControl, activity *requestLog, turn planTurn) {
+	writer := &deliveryWriter{ResponseWriter: activity}
+	if req.Context().Err() != nil {
+		writer.failed = true
+	} else if activity.status != 0 {
+		writePlanBody(writer, api, true, turn)
+	} else {
+		stream := string(body["stream"]) == "true"
+		sendPlan(writer, api, stream, turn)
+		if !stream {
+			writer.FlushError()
+		}
+	}
+
+	if !writer.failed {
+		return
+	}
+
+	activity.stage, activity.incomplete = "interrupted", true
+	if len(turn.ToolCalls) != 0 && writer.bytes != 0 {
+		activity.plannerError = "tool delivery interrupted after writing began"
+		return
+	}
+
+	if err := gateway.documents.MarkUndelivered(owner, activity.deliveryID, deliveryKey(api, body, control)); err != nil {
+		activity.plannerError = "could not retain interrupted delivery"
+		return
+	}
+
+	activity.plannerError = "interrupted delivery saved for retry"
+}
+
+func (gateway *router) undelivered(owner, api string, body map[string]json.RawMessage, control planControl, activity *requestLog) (planTurn, bool) {
+	id, data, err := gateway.documents.TakeUndelivered(owner, deliveryKey(api, body, control))
+	if err != nil {
+		return planTurn{}, false
+	}
+	defer clear(data)
+
+	var plan planState
+	if json.Unmarshal(data, &plan) != nil || plan.API != api || len(plan.Messages) == 0 || (plan.Checkpoint && plan.CheckpointReply == "") {
+		return planTurn{}, false
+	}
+
+	if plan.Run != nil {
+		if gateway.registry == nil {
+			return planTurn{}, false
+		}
+
+		plan.flow = gateway.registry.definitions[plan.Workflow]
+		if plan.flow == nil || plan.flow.signature != plan.Run.Signature {
+			return planTurn{}, false
+		}
+	}
+
+	if plan.Checkpoint {
+		activity.Header().Set(ResumeHeader, id)
+	}
+
+	activity.deliveryID, activity.recovery = id, "redeliver"
+	plan.savedID = id
+	plan.responseHeaders(activity.Header())
+	plan.snapshotHeader(activity.Header())
+	return plan.publicReply(owner, gateway.session), true
 }
 
 func (gateway *router) recoverHandoff(plan *planState, owner, id string, outputs map[string]json.RawMessage) (*planState, error) {

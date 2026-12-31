@@ -47,10 +47,13 @@ type PlannerPolicy struct {
 	WorkflowLabel           string              `json:"workflow_label,omitempty"`
 	CompletedLabel          string              `json:"completed_label,omitempty"`
 	OutstandingLabel        string              `json:"outstanding_label,omitempty"`
+	ConflictingIDLabel      string              `json:"conflicting_id_label,omitempty"`
+	AvailableIDLabel        string              `json:"available_id_label,omitempty"`
 	WorkerPrompt            string              `json:"worker_prompt,omitempty"`
 	ReviewPrompt            string              `json:"review_prompt,omitempty"`
 	RevisionPrompt          string              `json:"revision_prompt,omitempty"`
 	Mode                    string              `json:"mode,omitempty"`
+	FollowupWorkload        Workload            `json:"followup_workload,omitempty"`
 	Workflows               map[Workload]string `json:"workflows,omitempty"`
 	SoftRounds              *int                `json:"soft_rounds,omitempty"`
 	MaxComponents           int                 `json:"max_components,omitempty"`
@@ -75,6 +78,7 @@ type PlannerPolicy struct {
 	CheckpointTemplate      string              `json:"checkpoint_template,omitempty"`
 	RequireFirstAction      *bool               `json:"require_first_action,omitempty"`
 	MissingToolState        string              `json:"missing_tool_state,omitempty"`
+	RedeliverInterrupted    *bool               `json:"redeliver_interrupted,omitempty"`
 	RecoveryPrompt          string              `json:"recovery_prompt,omitempty"`
 	RecoveryReply           string              `json:"recovery_reply,omitempty"`
 	ContinuationMessage     string              `json:"continuation_message,omitempty"`
@@ -117,6 +121,8 @@ func (policy PlannerPolicy) withDefaults() PlannerPolicy {
 	policy.WorkflowLabel = cmp.Or(policy.WorkflowLabel, defaultMessages.Planner.WorkflowLabel)
 	policy.CompletedLabel = cmp.Or(policy.CompletedLabel, defaultMessages.Planner.CompletedLabel)
 	policy.OutstandingLabel = cmp.Or(policy.OutstandingLabel, defaultMessages.Planner.OutstandingLabel)
+	policy.ConflictingIDLabel = cmp.Or(policy.ConflictingIDLabel, defaultMessages.Planner.ConflictingIDLabel)
+	policy.AvailableIDLabel = cmp.Or(policy.AvailableIDLabel, defaultMessages.Planner.AvailableIDLabel)
 	policy.WorkerPrompt = cmp.Or(policy.WorkerPrompt, defaultWorkerPrompt)
 	policy.ReviewPrompt = cmp.Or(policy.ReviewPrompt, defaultReviewPrompt)
 	policy.RevisionPrompt = cmp.Or(policy.RevisionPrompt, defaultRevisionPrompt)
@@ -166,6 +172,10 @@ func (policy PlannerPolicy) withDefaults() PlannerPolicy {
 	policy.ResumeHint = cmp.Or(policy.ResumeHint, defaultMessages.Planner.ResumeHint)
 	policy.CheckpointTemplate = cmp.Or(policy.CheckpointTemplate, defaultCheckpointTemplate)
 	policy.MissingToolState = cmp.Or(policy.MissingToolState, "replan")
+	if policy.RedeliverInterrupted == nil {
+		policy.RedeliverInterrupted = new(true)
+	}
+
 	policy.RecoveryPrompt = cmp.Or(policy.RecoveryPrompt, defaultRecoveryPrompt)
 	policy.RecoveryReply = cmp.Or(policy.RecoveryReply, defaultRecoveryReply)
 	policy.ContinuationMessage = cmp.Or(policy.ContinuationMessage, defaultMessages.Planner.ContinuationMessage)
@@ -224,9 +234,9 @@ func (policy PlannerPolicy) compile() (planningPolicy, error) {
 		}
 	}
 
-	for _, label := range []string{policy.WorkflowLabel, policy.CompletedLabel, policy.OutstandingLabel} {
+	for _, label := range []string{policy.WorkflowLabel, policy.CompletedLabel, policy.OutstandingLabel, policy.ConflictingIDLabel, policy.AvailableIDLabel} {
 		if strings.TrimSpace(label) == "" || strings.ContainsAny(label, "\r\n") {
-			return planningPolicy{}, errors.New("planner workflow_label, completed_label and outstanding_label must be nonblank single lines")
+			return planningPolicy{}, errors.New("planner workflow_label, completed_label, outstanding_label, conflicting_id_label and available_id_label must be nonblank single lines")
 		}
 	}
 
@@ -317,12 +327,15 @@ func (policy PlannerPolicy) compile() (planningPolicy, error) {
 }
 
 type planControl struct {
-	work     Workload
-	category string
-	workflow string
-	resumeID string
-	mode     string
-	goal     string
+	pools      map[string]string
+	concurrent int
+	queued     *int
+	work       Workload
+	category   string
+	workflow   string
+	resumeID   string
+	mode       string
+	goal       string
 }
 
 func turnText(turn planTurn) string {
@@ -418,6 +431,10 @@ func (gateway *router) checkpoint(owner string, plan *planState, activity *reque
 
 	reply := textTurn("assistant", report.String())
 	plan.Checkpoint = true
+	if plan.resumeID != "" && *gateway.planning.RedeliverInterrupted {
+		plan.CheckpointReply = report.String()
+	}
+
 	marker := fingerprint(plan.API, append(plan.transcript, reply))
 	id, err := gateway.documents.SaveTurn(owner, plan, marker, plan.resumeID, plan.recoveryID)
 	if errors.Is(err, documents.ErrQuota) {

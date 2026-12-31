@@ -168,7 +168,7 @@ func costSummary(report *gateway.CostReport) string {
 
 func writeCosts(out io.Writer, report *gateway.CostReport) error {
 	if report == nil {
-		_, err := fmt.Fprintln(out, "Cost tracking is disabled. Set costs.enabled and costs.per_million in the gateway profile.")
+		_, err := fmt.Fprintln(out, "Cost tracking is disabled. Set costs.enabled to true in the gateway profile.")
 		return err
 	}
 

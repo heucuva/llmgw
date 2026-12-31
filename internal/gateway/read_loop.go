@@ -242,46 +242,56 @@ func readFingerprint(call functionCall) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (window *readWindow) check(policy ReadLoopPolicy, call functionCall) string {
-	return window.screen(policy, call, &window.Paging)
+type toolDenial struct {
+	message string
+	rule    string
+	limit   int
 }
 
-func (window *readWindow) screen(policy ReadLoopPolicy, call functionCall, paging *readSequence) string {
+func (window *readWindow) check(policy ReadLoopPolicy, call functionCall) string {
+	return window.screen(policy, call, &window.Paging).message
+}
+
+func (window *readWindow) screen(policy ReadLoopPolicy, call functionCall, paging *readSequence) toolDenial {
 	if len(policy.activeTools()) == 0 {
-		return ""
+		return toolDenial{}
 	}
 
 	if matchesTool(policy.EditTools, call.Function.Name) {
-		return window.checkEdit(policy, call)
+		return toolDenial{message: window.checkEdit(policy, call)}
 	}
 
 	span, shell := policy.shellRead(call)
 	if shell {
 		call.Function.Name, call.Function.Arguments = "read_file", string(planJSON(span))
 	} else if matchesTool(policy.ShellTools, call.Function.Name) {
-		return window.checkCommand(policy, call)
+		return toolDenial{message: window.checkCommand(policy, call)}
 	} else if !matchesTool(policy.ReadTools, call.Function.Name) {
-		return ""
+		return toolDenial{}
 	} else {
 		span, _ = nativeSpan(call)
 	}
 
-	window.Total++
-	if window.Total > policy.MaxReads {
-		return policy.notice(true)
+	if window.Total >= policy.MaxReads {
+		return toolDenial{message: policy.notice(true), rule: "max_reads", limit: policy.MaxReads}
+	}
+
+	key := readFingerprint(call)
+	if window.Seen[key] >= policy.MaxIdentical {
+		return toolDenial{message: policy.notice(false), rule: "max_identical", limit: policy.MaxIdentical}
+	}
+
+	if reason := paging.advance(policy, span); reason != "" {
+		return toolDenial{message: reason, rule: "max_sequential", limit: *policy.MaxSequential}
 	}
 
 	if window.Seen == nil {
 		window.Seen = make(map[string]int)
 	}
 
-	key := readFingerprint(call)
+	window.Total++
 	window.Seen[key]++
-	if window.Seen[key] > policy.MaxIdentical {
-		return policy.notice(false)
-	}
-
-	return paging.advance(policy, span)
+	return toolDenial{}
 }
 
 func (policy ReadLoopPolicy) notice(total bool) string {
@@ -360,19 +370,7 @@ func (plan *planState) screenReads(policy ReadLoopPolicy, activity *requestLog) 
 	plan.Pending, _ = plan.reader.batch(policy, plan.Pending, activity)
 	allowed := plan.Pending[:0]
 	for _, pending := range plan.Pending {
-		paging := &plan.Reads.Paging
-		if pending.Component != plannerCaller {
-			paging = &plan.Components[pending.Component].Paging
-		}
-
-		reason := plan.Reads.screen(policy, pending.Call, paging)
-		if reason != "" {
-			activity.denyTool(policy, pending.Call)
-			plan.toolResult(pending, planJSON(reason))
-			continue
-		}
-
-		if cacheable && pending.Component != plannerCaller && pending.Call.Function.Name == plan.reader.name {
+		if cacheable && pending.Call.Function.Name == plan.reader.name {
 			span, ok := plan.reader.span(policy, pending.Call)
 			if ok && absoluteFile.MatchString(span.Path) && !strings.ContainsAny(span.Path, "\x00\r\n") {
 				if output := plan.cachedFile(span, policy, now); output != nil {
@@ -381,9 +379,23 @@ func (plan *planState) screenReads(policy ReadLoopPolicy, activity *requestLog) 
 					continue
 				}
 
-				activity.readsMissed++
 				pending.ReadAt = now
 			}
+		}
+
+		paging := &plan.Reads.Paging
+		if pending.Component != plannerCaller {
+			paging = &plan.Components[pending.Component].Paging
+		}
+
+		if denial := plan.Reads.screen(policy, pending.Call, paging); denial.message != "" {
+			activity.denyTool(policy, pending.Call, denial)
+			plan.toolResult(pending, planJSON(denial.message))
+			continue
+		}
+
+		if !pending.ReadAt.IsZero() {
+			activity.readsMissed++
 		}
 
 		allowed = append(allowed, pending)

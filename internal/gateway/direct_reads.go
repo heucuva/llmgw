@@ -93,8 +93,8 @@ func (guard *directReads) filter(calls []functionCall, activity *requestLog) *pl
 	var allowed []functionCall
 	for _, item := range pending {
 		call := item.Call
-		if guard.window.check(guard.policy, call) != "" {
-			activity.denyTool(guard.policy, call)
+		if denial := guard.window.screen(guard.policy, call, &guard.window.Paging); denial.message != "" {
+			activity.denyTool(guard.policy, call, denial)
 			continue
 		}
 

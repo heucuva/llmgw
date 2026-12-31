@@ -103,8 +103,10 @@ entire conversation, including images and tool results.
 | Understand classification, queues, overflow and escalation | [Routing](docs/routing.md) |
 | Protect the listener, sign in or manage credentials | [Security](docs/security.md) |
 | Monitor requests, use the console or reload a profile | [Operations](docs/operations.md) |
+| Route clients into a replaceable agent or a custom pipeline | [Listener workflows](docs/planning.md#listener-workflows) |
 | Delegate tasks and resume work after tool calls | [Planning](docs/planning.md) |
-| Run multi-model reviews, verify edits or resume encrypted runs | [Local workflows](docs/workflows.md) |
+| Chat or customize the built-in chat and agent workflows | [Inference workflows](docs/workflows.md#inference-workflow-administration) |
+| Run multi-model reviews, verify edits or resume encrypted runs | [Local workflows](docs/workflows.md#local-workflows) |
 | Detect repeated reads, stalled reasoning and looping answers | [Guardrails](docs/guardrails.md) |
 | Set up a local Qwen4 pool with optional LAN and paid overflow | [Qwen4 walkthrough](examples/qwen4/README.md) |
 | Run a classifier on supported NPU hardware | [WinNPU](docs/npu.md) |

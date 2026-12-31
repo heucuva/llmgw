@@ -206,7 +206,7 @@ tabs for this console address. Select **System** to resume automatic changes.
   **Restart** stop new inference, drain active requests within
   `runtime.request_timeout` and release the listener, managed workers and cache.
   Restart starts them again with the saved profile. Stop leaves the console
-  running, with status and Configuration available. Cache, Chat, API keys and live
+  running, with status and Configuration available. Cache, chat, API keys and live
   reload require a running gateway. A failed startup leaves the console open
   for corrections and another Start; check the terminal for the error.
 - **Configuration** edits the full YAML or JSON file, including provider URLs,
@@ -216,9 +216,14 @@ tabs for this console address. Select **System** to resume automatic changes.
 - **API keys** lists metadata and creates, rotates or deletes scoped keys in
   the running vault. Changes apply immediately. New tokens appear once.
   Legacy v1 remains read-only. Initialize, upgrade or rekey vaults via the CLI.
-- **Chat** streams through the running gateway. Keyed listeners require a
-  separate listener API key. The console key is not a chat credential. The
-  conversation stays in the tab and prior messages accompany each new prompt.
+- **Workflows** combines [inference workflows](workflows.md#inference-workflow-administration)
+  and chat. Select `chat` for a streaming conversation or `agent` for a planner
+  run. Old `#chat` links open `chat` here. On keyed profiles both views require
+  a listener key. Select an active user and key name or enter a token manually.
+  By default the [selected name](configuration.md#console-listener-preferences)
+  survives console restarts, even before the first run or when the port changes.
+  The separate [Local commands](workflows.md#management-console) view requires
+  a pinned project directory and preview approval.
 
 ### Live requests
 
@@ -422,7 +427,8 @@ can need different fixes.
 | `413` with `context_length_exceeded` | No attempted worker could fit the input. Check [compaction settings](planning.md#context-compaction) and [model budgets](configuration.md#optional-worker-controls), then shorten the history or lower the client's input limit. |
 | `413` with a byte limit | Reduce the serialized request, especially inline images. This is `runtime.request_bytes`, not a token limit. |
 | `503` or `429` with `gateway_busy` | Check `error.pool` and `error.reason`. Look for [queue pressure](routing.md#routing-rules), closed schedules or an exhausted [cooldown](configuration.md#cooldowns-and-schedules). |
-| Upstream `429` | Respect the provider's `Retry-After` and check its quota. More gateway slots will not raise that quota. |
+| `402` or `429` with `insufficient_quota` | Check the upstream provider's credit balance, billing limits and project budget. Stop automatic retries until billing is resolved. [Streaming clients](clients.md#provider-credits) can receive this code after HTTP `200`. |
+| Temporary upstream `429` | Respect the provider's `Retry-After` and check its rate limits. More gateway slots will not raise those limits. |
 | `404` from `responses/input_tokens` | The worker may not implement provider counting. Choose a [local token counter](configuration.md#optional-worker-controls) for that model. |
 | `400` with `completion_token_limit` | Inspect the generation's `limit`, `limited_by` and reasoning usage. Reduce the task or adjust the relevant output budget. |
 | `502` during classification or planning | Check `stage` and `reason` in the logs. Verify that the classifier supports structured Chat output and that the selected worker supports the requested API and tools. |
@@ -453,15 +459,37 @@ Example output:
 - `503` with `error.code: gateway_busy` identifies local scheduling pressure,
   not a provider rate limit. Check `error.pool` and `error.reason` or the
   logged `reason`. With `runtime.busy_status: 429`, clients may display
-  "Rate limit exceeded". Direct upstream `429` responses keep the
-  provider's original status, body and `Retry-After`.
+  "Rate limit exceeded". Direct upstream rate limits keep the provider's
+  original status, body and `Retry-After`.
+- Provider HTTP `402` or an explicit error code or type of `insufficient_quota`,
+  `billing_hard_limit_reached`, `insufficient_credits` or `credits_exhausted`
+  identifies a billing failure. The gateway uses `runtime.quota_message`
+  instead of forwarding the provider's private error text. A `429` alone
+  does not identify exhausted credits.
 - `context_compaction` with `trigger=input state=compacting` appears before
-  each pass. `pass=1/3` means the first of up to three passes. The next
+  each pass. `pass=1/3` means the first of up to three passes. With a local
+  tokenizer, [omission fallback](planning.md#context-compaction) can raise
+  the default `excerpts` maximum to six. The next
   compaction line for that request and worker reports `state=fit`,
   `state=over_limit`, `state=failed` (recount error), or `state=skipped`
   (too little saved to recount). Compare `original_input` with `input`
   for each successful `recount`.
-  `excerpt_runes` is the text limit for that pass; `saved_bytes` measures
+  [Window strategies](planning.md#input-strategies) report `strategy` and
+  `removed_turns` relative to the full conversation. `strategy=adaptive`
+  also records the [stage](planning.md#adaptive-compaction): `compress`,
+  `micro`, `checkpoint` or `ranked`. Only `ranked` removes whole turns.
+  On hard overflow `assistant_excerpts` can follow these stages locally;
+  `excerpt_runes` gives its current text limit. An exhausted adaptive `413`
+  reports `last_stage` for the last actual recount (`none` if skipped).
+  For inline message arrays `retained_bytes` breaks down the remaining
+  serialized input by category, without message text. `tools` measures tool
+  definitions, separately from calls and results. These are bytes, not token
+  counts, and exclude framing between messages.
+  `adaptive trigger_percent` in the reason indicates an optional early
+  attempt. An unreachable early target leaves the original request in use;
+  an actual overflow still requires a successful count. For `excerpts`,
+  `excerpt_runes` is the text limit for that pass. A zero means long
+  eligible text can be replaced with the omission marker alone. `saved_bytes` measures
   JSON bytes saved relative to the original, not tokens. `context_retry`
   means llmgw switched workers and started again with the full history.
   By default a final `413` reports the last count and either the original count and

@@ -37,6 +37,9 @@ type Console struct {
 	login        *adminauth.Login
 	profile      string
 	profileMu    sync.Mutex
+	settingsMu   sync.Mutex
+	selectable   bool
+	settingsFile string
 	gateway      *gateway.Handler
 	keys         *apikey.Store
 	keyConfig    *apikey.Config
@@ -62,6 +65,8 @@ func newConsole(host, path string, handler *gateway.Handler, store *apikey.Store
 	}
 	if handler == nil {
 		console.state = "stopped"
+	} else {
+		console.configureListener()
 	}
 
 	console.api.HandleFunc("GET /api/status", console.status)
@@ -75,7 +80,12 @@ func newConsole(host, path string, handler *gateway.Handler, store *apikey.Store
 	console.api.HandleFunc("POST /api/restart", console.control(Restart))
 	console.api.HandleFunc("GET /api/keys", console.listKeys)
 	console.api.HandleFunc("POST /api/keys", console.changeKey)
+	console.api.HandleFunc("PUT /api/keys/selection", console.selectListener)
 	console.api.HandleFunc("POST /api/chat", console.chat)
+	console.api.HandleFunc("GET /api/inference-workflows", console.inferenceLibrary)
+	console.api.HandleFunc("PUT /api/inference-workflows", console.inferenceLibrary)
+	console.api.HandleFunc("GET /api/inference-workflows/runs", console.inferenceRuns)
+	console.api.HandleFunc("GET /api/inference-workflows/runs/{id}", console.inferenceRuns)
 	return console, key
 }
 
@@ -107,6 +117,7 @@ func (console *Console) Attach(config gateway.Config, handler *gateway.Handler, 
 	defer console.bindings.Unlock()
 	console.gateway, console.Profiles = handler, profiles
 	console.keys, console.keyConfig = keys, config.APIKeys
+	console.configureListener()
 	console.listen, console.timing = config.Listen, config.Runtime.WithDefaults()
 	console.state = "running"
 }
@@ -232,9 +243,13 @@ func (console *Console) ServeHTTP(out http.ResponseWriter, req *http.Request) {
 		console.workflowHTTP(out, req, sha256.Sum256([]byte(key)))
 		return
 	}
+	if req.Method == http.MethodPost && req.URL.Path == "/api/inference-workflows/run" {
+		console.runInference(out, req, sha256.Sum256([]byte(key)))
+		return
+	}
 
 	switch req.URL.Path {
-	case "/api/chat", "/api/keys", "/api/reload":
+	case "/api/chat", "/api/keys", "/api/keys/selection", "/api/reload":
 		console.controlMu.Lock()
 		if console.state != "running" {
 			console.controlMu.Unlock()
@@ -317,7 +332,13 @@ func (console *Console) status(out http.ResponseWriter, req *http.Request) {
 }
 
 func (console *Console) chat(out http.ResponseWriter, req *http.Request) {
+	if version := req.Header.Get("If-Match"); version != "" && console.Profiles != nil && !console.Profiles.Active(version) {
+		http.Error(out, "Profile changed or reload pending; refresh workflows before chatting", http.StatusConflict)
+		return
+	}
+
 	var input struct {
+		Inputs   map[string]string `json:"inputs"`
 		Messages []struct {
 			Role    string `json:"role"`
 			Content string `json:"content"`
@@ -340,17 +361,20 @@ func (console *Console) chat(out http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	chat.Header.Set("Content-Type", "application/json")
-	if console.keys != nil {
-		chat.Header.Set("Authorization", "Bearer "+req.Header.Get("X-LLMGW-Key"))
+	entry, ok := console.listener(out, req)
+	if !ok {
+		return
 	}
 
+	chat.Header.Set("Content-Type", "application/json")
+	ctx := gateway.WithConsoleListener(chat.Context(), entry)
+	chat = chat.WithContext(gateway.WithWorkflowInputs(ctx, input.Inputs))
 	controller := http.NewResponseController(out)
 	if controller.SetWriteDeadline(time.Now().Add(time.Duration(console.gateway.Runtime().RequestTimeout))) == nil {
 		defer controller.SetWriteDeadline(time.Time{})
 	}
 
-	console.gateway.ServeHTTP(out, chat)
+	console.gateway.ServeConsoleChat(out, chat)
 }
 
 func (console *Console) listKeys(out http.ResponseWriter, req *http.Request) {
@@ -372,16 +396,24 @@ func (console *Console) listKeys(out http.ResponseWriter, req *http.Request) {
 	}
 
 	now := time.Now()
+	last := console.lastListener()
+	var selected *listenerName
 	keys := make([]apikey.Metadata, 0, len(entries))
 	for _, entry := range entries {
 		keys = append(keys, entry.Metadata(now))
+		if last.Name != "" && last.matches(entry) && !entry.Expired(now) {
+			selected = &last
+		}
 	}
 
 	respond(out, map[string]any{
-		"version":          version,
-		"writable":         version == apikey.CurrentVersion,
-		"keys":             keys,
-		"default_duration": console.keys.DefaultDuration(),
+		"selectable":        console.selectable,
+		"remember_listener": console.settingsFile != "",
+		"last_listener":     selected,
+		"version":           version,
+		"writable":          version == apikey.CurrentVersion,
+		"keys":              keys,
+		"default_duration":  console.keys.DefaultDuration(),
 	})
 }
 

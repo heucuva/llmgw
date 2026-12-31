@@ -61,21 +61,27 @@ func (gateway *router) historyFor(identity string) *classificationHistory {
 
 type classificationHistory struct {
 	mu       sync.Mutex
-	starts   map[historyKey]int
+	starts   map[historyKey]classificationRecord
 	recent   []historyKey
 	capacity int
 	next     int
 }
 
+type classificationRecord struct {
+	start int
+	work  Workload
+	facts requestFacts
+}
+
 type classificationInput struct {
+	classificationRecord
 	key   historyKey
 	match historyKey
-	start int
 	mode  string
 	text  string
 }
 
-func (history *classificationHistory) lookup(key historyKey) (int, bool) {
+func (history *classificationHistory) lookup(key historyKey) (classificationRecord, bool) {
 	history.mu.Lock()
 	defer history.mu.Unlock()
 	start, ok := history.starts[key]
@@ -93,14 +99,14 @@ func (history *classificationHistory) prepare(api string, task taskInput) classi
 		digest.Write(size[:])
 		io.WriteString(digest, turn.text)
 		digest.Sum(input.key[:0])
-		start, ok := history.lookup(input.key)
+		record, ok := history.lookup(input.key)
 		if !ok {
 			continue
 		}
 
 		input.match = input.key
 		if index == len(task.turns)-1 {
-			input.start, input.mode = start, "replay"
+			input.classificationRecord, input.mode = record, "replay"
 		} else {
 			input.start, input.mode = index+1, "delta"
 		}
@@ -114,7 +120,7 @@ func (history *classificationHistory) remember(input classificationInput) {
 	history.mu.Lock()
 	defer history.mu.Unlock()
 	if history.starts == nil {
-		history.starts = make(map[historyKey]int)
+		history.starts = make(map[historyKey]classificationRecord)
 		if history.capacity == 0 {
 			history.capacity = maxClassificationPrefixes
 		}
@@ -129,7 +135,7 @@ func (history *classificationHistory) remember(input classificationInput) {
 	delete(history.starts, history.recent[history.next])
 	history.recent[history.next] = input.key
 	history.next = (history.next + 1) % len(history.recent)
-	history.starts[input.key] = input.start
+	history.starts[input.key] = input.classificationRecord
 }
 
 func (task taskInput) classifierText(start int) string {

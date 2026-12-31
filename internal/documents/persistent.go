@@ -34,6 +34,7 @@ type catalog struct {
 type storedDocument struct {
 	ID, Owner                 string
 	Checkpoint, RecoveredFrom string
+	Undelivered               string `json:",omitempty"`
 	Plan                      string `json:",omitempty"`
 	Revision                  int    `json:",omitempty"`
 	Size                      int64
@@ -162,7 +163,8 @@ func (cache *Cache) restore() error {
 
 		entry := &document{
 			id: item.ID, owner: item.Owner, checkpoint: item.Checkpoint, recoveredFrom: item.RecoveredFrom,
-			plan: item.Plan, revision: item.Revision,
+			undelivered: item.Undelivered,
+			plan:        item.Plan, revision: item.Revision,
 			size: item.Size, accessed: item.Accessed, claimed: item.Consumed, consumed: item.Consumed,
 		}
 		cache.index[entry.id] = cache.recent.PushBack(entry)
@@ -193,7 +195,8 @@ func (cache *Cache) persist() error {
 		entry := element.Value.(*document)
 		saved.Documents = append(saved.Documents, storedDocument{
 			ID: entry.id, Owner: entry.owner, Checkpoint: entry.checkpoint, RecoveredFrom: entry.recoveredFrom,
-			Plan: entry.plan, Revision: entry.revision,
+			Undelivered: entry.undelivered,
+			Plan:        entry.plan, Revision: entry.revision,
 			Size: entry.size, Accessed: entry.accessed, Consumed: entry.consumed,
 		})
 	}

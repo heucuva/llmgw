@@ -18,7 +18,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/heucuva/llmgw/internal/adminauth"
 	"github.com/heucuva/llmgw/internal/apikey"
+	"github.com/heucuva/llmgw/internal/codec"
+	"github.com/heucuva/llmgw/internal/console"
 	"github.com/heucuva/llmgw/internal/documents"
 	"github.com/heucuva/llmgw/internal/gateway"
 	"github.com/heucuva/llmgw/internal/npu"
@@ -71,8 +74,175 @@ func TestWorkflowCommands(t *testing.T) {
 		t.Fatalf("explicit workflow output did not override the profile: %q, %v", text, err)
 	}
 
+	if text, err := invoke("workflows"); err != nil || !strings.Contains(text, `"agent"`) || !strings.Contains(text, `"repository-review"`) {
+		t.Fatal("missing inference or local workflow", text, err)
+	}
+	definition := filepath.Join(dir, "summary.yaml")
+	if err := os.WriteFile(definition, []byte("steps: [{name: answer, type: direct}]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := invoke("workflows", "delete", "agent"); err == nil {
+		t.Fatal("deleted workflow without confirmation")
+	}
+	for _, args := range [][]string{
+		{"create", "summary", definition}, {"edit", "agent", definition}, {"disable", "agent"},
+		{"enable", "agent"}, {"delete", "agent", "--yes"}, {"restore", "agent", "--yes"}, {"delete", "summary", "--yes"},
+	} {
+		if _, err := invoke(append([]string{"workflows"}, args...)...); err != nil {
+			t.Fatal(args, err)
+		}
+	}
+	if text, err := invoke("workflows", "show", "agent"); err != nil || !hasAgentStages(text) {
+		t.Fatal("expected restored agent pipeline", err)
+	}
+
 	if _, err := invoke("runs", "list"); err == nil {
 		t.Fatal("expected keyless history error")
+	}
+}
+
+func hasAgentStages(text string) bool {
+	data, err := codec.YAMLToJSON([]byte(text))
+	var output struct {
+		gateway.WorkflowDefinition
+		Definition *gateway.WorkflowDefinition `json:"definition"`
+	}
+	if err != nil || json.Unmarshal(data, &output) != nil {
+		return false
+	}
+
+	if output.Definition != nil {
+		output.WorkflowDefinition = *output.Definition
+	}
+
+	return slices.EqualFunc(output.Steps, []string{"plan", "build", "execute", "synthesize"}, func(step gateway.WorkflowStep, kind string) bool {
+		return step.Type == kind
+	})
+}
+
+func TestLiveWorkflowCommands(t *testing.T) {
+	t.Run("keyless", func(t *testing.T) { testLiveWorkflowCommands(t, false) })
+	t.Run("keyed", func(t *testing.T) { testLiveWorkflowCommands(t, true) })
+}
+
+func testLiveWorkflowCommands(t *testing.T, keyed bool) {
+	model := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		io.WriteString(out, `{"choices":[{"message":{"role":"assistant","content":"from mock"},"finish_reason":"stop"}]}`)
+	}))
+	defer model.Close()
+	path := filepath.Join(t.TempDir(), "profile.yaml")
+	config := gateway.DefaultConfig()
+	config.Model(gateway.DefaultName).BaseURL = model.URL
+	if err := json.Unmarshal([]byte(`{"answer":{
+		"inputs":{"tier":{"type":"select","label":"Tier","default":"simple","options":[
+			{"value":"simple","label":"Low"},{"value":"high","label":"High","pool":"complex"}]}},
+		"steps":[{"name":"answer","type":"direct","pool_from":"tier"}]}}`), &config.Workflows); err != nil {
+		t.Fatal(err)
+	}
+	var store *apikey.Store
+	const listenerEnv = "LLMGW_TEST_WORKFLOW_LISTENER"
+	if keyed {
+		config.APIKeys = &apikey.Config{Vault: path + ".vault", UnlockFile: path + ".unlock"}
+		if err := config.APIKeys.Init(nil); err != nil {
+			t.Fatal(err)
+		}
+
+		var err error
+		store, err = config.APIKeys.Open(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		token, err := store.IssueFor("owner", "editor", time.Hour, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(listenerEnv, string(token))
+	}
+
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	config, err := gateway.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handler, err := gateway.NewWithOptions(config, gateway.Options{Keys: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.Close()
+	server := httptest.NewUnstartedServer(nil)
+	host := server.Listener.Addr().String()
+	_, port, err := net.SplitHostPort(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	web, key := console.New(host, path, handler, store, config.APIKeys, time.ParseDuration)
+	server.Config.Handler = web
+	server.Start()
+	defer server.Close()
+	const variable = "LLMGW_TEST_SESSION"
+	invoke := func(args ...string) (string, error) {
+		root := newRoot()
+		var result strings.Builder
+		root.SetIn(strings.NewReader(""))
+		root.SetOut(&result)
+		root.SetArgs(append([]string{"-c", path, "workflows", "--live", "--web-port", port, "--console-key-env", variable}, args...))
+		err := root.ExecuteContext(t.Context())
+		return result.String(), err
+	}
+	t.Setenv(variable, "not-an-admin")
+	if _, err := invoke(); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatal("expected console authentication", err)
+	}
+
+	t.Setenv(variable, key)
+	if !chatManagementCommand("workflows") || chatManagementCommand("run") {
+		t.Fatal("incorrect interactive workflow commands")
+	}
+
+	if text, err := invoke("show", "agent", "--definition"); err != nil || !hasAgentStages(text) || strings.Contains(text, "permissions") {
+		t.Fatal("expected editable definition", err)
+	}
+
+	args := []string{"run", "answer", "a", "question"}
+	if keyed {
+		if _, err := invoke(args...); err == nil || !strings.Contains(err.Error(), "api-key-env") {
+			t.Fatal("missing listener key accepted", err)
+		}
+		if text, err := invoke(append(args, "--api-key-name", "owner/editor")...); err != nil || !strings.Contains(text, "from mock") {
+			t.Fatal("named run failed", err)
+		}
+
+		args = append(args, "--api-key-env", listenerEnv)
+	}
+
+	if text, err := invoke(args...); err != nil || !strings.Contains(text, "from mock") {
+		t.Fatal("live run failed", text, err)
+	}
+
+	if text, err := invoke(append(args, "--input", "tier=high", "--output", "json")...); err != nil || !strings.Contains(text, `"tier":"high"`) {
+		t.Fatal("workflow selection was not recorded", text, err)
+	}
+
+	if _, err := invoke(append(args, "--input", "tier=planner")...); err == nil {
+		t.Fatal("undeclared workflow choice accepted")
+	}
+
+	if text, err := invoke("history"); err != nil || !strings.Contains(text, "persistent") {
+		t.Fatal("missing history response", err)
+	}
+
+	if _, err := invoke("disable", "agent"); err != nil {
+		t.Fatal(err)
+	}
+
+	if text, err := invoke("list"); err != nil || !strings.Contains(text, "disabled") {
+		t.Fatal("missing disabled workflow", err)
 	}
 }
 
@@ -231,14 +401,28 @@ func TestOllamaProbeCancellation(t *testing.T) {
 }
 
 func TestServeLifecycle(t *testing.T) {
-	for _, mode := range []string{"--web", "--console-only"} {
-		t.Run(mode, func(t *testing.T) { testServeLifecycle(t, mode) })
-	}
+	t.Run("--web", func(t *testing.T) {
+		testServeLifecycle(t, "--web", t.TempDir(), true)
+	})
+	t.Run("--console-only", func(t *testing.T) {
+		testServeLifecycle(t, "--console-only", "", false)
+	})
+	t.Run("override", func(t *testing.T) {
+		testServeLifecycle(t, "--console-only", filepath.Join(t.TempDir(), "missing"), true, "--workflow-dir", t.TempDir())
+	})
+	t.Run("disable", func(t *testing.T) {
+		testServeLifecycle(t, "--console-only", t.TempDir(), false, "--workflow-dir=")
+	})
 }
 
-func testServeLifecycle(t *testing.T, mode string) {
+func testServeLifecycle(t *testing.T, mode, directory string, workflows bool, flags ...string) {
 	dir := t.TempDir()
 	config := gateway.DefaultConfig()
+	config.Runtime.WorkflowDirectory = dir
+	if directory != "" {
+		config.Admin = &adminauth.Config{Mode: adminauth.Ephemeral, WorkflowDirectory: directory}
+	}
+
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -271,11 +455,7 @@ func testServeLifecycle(t *testing.T, mode string) {
 	root.SetIn(strings.NewReader(""))
 	root.SetErr(writer)
 	args := []string{"--config", path, "serve", mode, "--web-port", "0"}
-	if mode == "--web" {
-		args = append(args, "--workflow-dir", dir)
-	}
-
-	root.SetArgs(args)
+	root.SetArgs(append(args, flags...))
 	done := make(chan error, 1)
 	go func() {
 		done <- root.ExecuteContext(ctx)
@@ -324,6 +504,29 @@ func testServeLifecycle(t *testing.T, mode string) {
 			}
 
 			if action == "restart" {
+				status, err := http.NewRequestWithContext(ctx, http.MethodGet, host+"api/status", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				status.Header.Set("Authorization", "Bearer "+key)
+				response, err := http.DefaultClient.Do(status)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var state struct {
+					Workflows bool `json:"workflows"`
+				}
+				err = json.NewDecoder(response.Body).Decode(&state)
+				response.Body.Close()
+				if err != nil || response.StatusCode != http.StatusOK || state.Workflows != workflows {
+					t.Fatalf("console status: %d, workflows=%t, %v",
+						response.StatusCode,
+						state.Workflows,
+						err)
+				}
+
 				if err := os.Rename(path, path+".offline"); err != nil {
 					t.Fatal(err)
 				}
@@ -455,6 +658,7 @@ func TestCLIInMemory(t *testing.T) {
 
 	config := gateway.DefaultConfig()
 	config.Listen = address
+	config.Classification.Categories = map[string]gateway.Label{}
 	config.Model("classifier").BaseURL = worker.URL + "/classify"
 	config.Model(gateway.DefaultName).BaseURL = worker.URL + "/answer"
 	path := filepath.Join(t.TempDir(), "profile.json")
@@ -528,6 +732,7 @@ func TestAuthenticatedCLI(t *testing.T) {
 
 	config.Listen = listener.Addr().String()
 	listener.Close()
+	config.Classification.Categories = map[string]gateway.Label{}
 	config.Model("classifier").BaseURL = worker.URL + "/classify"
 	config.Model(gateway.DefaultName).BaseURL = worker.URL + "/answer"
 	path := filepath.Join(dir, "profile.json")
@@ -983,7 +1188,9 @@ func TestAdminSetup(t *testing.T) {
 	path := filepath.Join(dir, "config.yaml")
 	keyPath := filepath.Join(dir, "admin.key")
 	settings, err := json.Marshal(map[string]any{
-		"mode": "vault", "session_ttl": "9m", "web_port": 0, "workflow_approval_timeout": "8m",
+		"mode": "vault", "session_ttl": "9m", "web_port": 0,
+		"console_settings_file": filepath.Join(dir, "console.json"), "remember_listener": false,
+		"workflow_directory": dir, "workflow_approval_timeout": "8m",
 		"vault": apikey.Config{Vault: filepath.Join(dir, "admin.vault"), UnlockFile: filepath.Join(dir, "admin.unlock")},
 	})
 	if err != nil {
@@ -1020,11 +1227,35 @@ func TestAdminSetup(t *testing.T) {
 		t.Fatalf("admin settings did not round trip: %v", err)
 	}
 
-	if time.Duration(config.Admin.WorkflowApprovalTimeout) != 8*time.Minute {
-		t.Fatal("workflow approval timeout did not survive setup")
+	if config.Admin.WorkflowDirectory != dir || time.Duration(config.Admin.WorkflowApprovalTimeout) != 8*time.Minute {
+		t.Fatal("console workflow settings did not survive setup")
+	}
+
+	if config.Admin.ConsoleSettingsFile != filepath.Join(dir, "console.json") {
+		t.Fatal("console settings path did not survive setup")
+	}
+	if config.Admin.RememberListener == nil || *config.Admin.RememberListener {
+		t.Fatal("lost explicit preference opt-out")
+	}
+	if !strings.Contains(string(data), "allow_listener_selection: true") || !*config.Admin.WithDefaults().AllowListenerSelection {
+		t.Fatal("missing listener selection default")
 	}
 
 	invalid := *config.Admin
+	for _, file := range []string{"relative.json", filepath.Join(dir, "wrong.yaml"), invalid.Vault.Vault} {
+		invalid.ConsoleSettingsFile = file
+		if invalid.Validate(nil) == nil {
+			t.Fatal("accepted invalid console settings path")
+		}
+	}
+
+	invalid = *config.Admin
+	invalid.WorkflowDirectory = "relative"
+	if invalid.Validate(nil) == nil {
+		t.Fatal("accepted a relative console workflow directory")
+	}
+
+	invalid = *config.Admin
 	invalid.WorkflowApprovalTimeout = -1
 	if invalid.Validate(nil) == nil {
 		t.Fatal("accepted a negative approval timeout")

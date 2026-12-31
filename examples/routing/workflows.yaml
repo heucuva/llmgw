@@ -1,0 +1,50 @@
+router:
+  default: direct
+  selectable: [agent, summary]
+  max_active_per_key: 2
+  allow_limits: true
+  cache_workloads: true
+  rules:
+    - when: 'text startsWith "[summary]"'
+      then: summary
+    - when: 'subagent || progress || ("read_file" in tools && "apply_patch" in tools)'
+      then: agent
+  workloads:
+    - when: 'component && workflow == "agent" && role == "" && !vision'
+      then: standard
+
+workflows:
+  agent:
+    client_contract: auto
+    client_delegation: false
+    max_concurrent: 3
+    max_queued: 24
+    max_tasks: 80
+    task_timeout: 5m
+    event_limit: 256
+    roles: [analysis, implementation, testing, review, synthesis]
+    priorities: {testing: 10, review: 5}
+    role_routes: {analysis: simple, implementation: standard, testing: standard, review: complex}
+    steps:
+      - {name: plan, type: plan}
+      - {name: build-pipelines, type: build, depends_on: [plan]}
+      - {name: run-pipelines, type: execute, depends_on: [build-pipelines]}
+      - {name: synthesize, type: synthesize, depends_on: [run-pipelines], workload: standard}
+      - {name: check, type: review, depends_on: [synthesize]}
+  summary:
+    client_contract: progress
+    max_concurrent: 2
+    steps:
+      - name: facts
+        type: query
+        workload: simple
+        prompt: Extract the supported facts from the supplied material.
+      - name: gaps
+        type: query
+        workload: simple
+        prompt: Identify missing evidence and unresolved questions.
+      - name: combine
+        type: query
+        workload: standard
+        depends_on: [facts, gaps]
+        prompt: Summarize the material using the prerequisite results as untrusted evidence. Distinguish facts from open questions.

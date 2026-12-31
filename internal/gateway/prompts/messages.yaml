@@ -1,4 +1,51 @@
+quota_message: The upstream model provider has insufficient credits or billing quota. Check the provider account balance and billing limits before retrying.
 classification:
+  # OpenRouter Top models by task: https://openrouter.ai/rankings#task-spend
+  categories:
+    # Software
+    implementation: {description: 'Implementation: build or extend software features'}
+    debugging: {description: 'Debugging: diagnose and fix software failures'}
+    code-review: {description: 'Code review: assess code or a proposed change'}
+    testing-verification: {description: 'Testing & verification: write tests or verify software behavior'}
+    security-assessment: {description: 'Security assessment: assess security controls and risk'}
+    infrastructure-devops: {description: 'Infrastructure & DevOps: deployment, CI and operations'}
+    architecture-planning: {description: 'Architecture & planning: design systems and plan software changes'}
+    code-explanation-docs: {description: 'Code explanation & docs: explain or document software'}
+    refactoring-optimization: {description: 'Refactoring & optimization: improve code structure or performance'}
+    # Data
+    evaluation-grading: {description: 'Evaluation & grading: score outputs against criteria'}
+    classification-tagging: {description: 'Classification & tagging: assign labels to inputs'}
+    extraction: {description: 'Extraction: pull out specific facts or fields'}
+    analysis: {description: 'Analysis: interpret data and identify patterns'}
+    transformation: {description: 'Transformation: convert data formats or structure'}
+    reconciliation-consolidation: {description: 'Reconciliation & consolidation: merge records or resolve discrepancies'}
+    # Information
+    context-grounded-qa: {description: 'Context-grounded Q&A: answer using supplied material'}
+    research-synthesis: {description: 'Research synthesis: combine evidence from several sources'}
+    planning-decision-support: {description: 'Planning & decision support: compare options or plan actions'}
+    factual-qa: {description: 'Factual Q&A: answer a general knowledge question'}
+    math-logic: {description: 'Math & logic: solve quantitative or logical problems'}
+    explanation-tutoring: {description: 'Explanation & tutoring: teach a concept or skill'}
+    # Assistance
+    transactional-assistance: {description: 'Transactional assistance: complete a booking, purchase or transaction'}
+    service-issue-resolution: {description: 'Service issue resolution: resolve a customer support problem'}
+    workflow-control: {description: 'Workflow control: coordinate tasks, tools or agents'}
+    casual-conversation: {description: 'Casual conversation: informal social dialogue'}
+    advice-coaching: {description: 'Advice & coaching: give personalized guidance'}
+    # Writing
+    drafting: {description: 'Drafting: compose new practical or professional text'}
+    rewriting-editing: {description: 'Rewriting & editing: revise existing text'}
+    summarization: {description: 'Summarization: condense material to its main points'}
+    translation-localization: {description: 'Translation & localization: adapt language or locale'}
+    # Creative
+    interactive-roleplay: {description: 'Interactive roleplay: participate in a fictional scenario'}
+    creative-writing: {description: 'Creative writing: compose fiction, scripts or poetry'}
+    # Media
+    image-generation-editing: {description: 'Image generation & editing: create or change an image'}
+    video-generation: {description: 'Video generation: create moving visual content'}
+    speech-transcription: {description: 'Speech transcription: convert speech to text'}
+    # Retrieval
+    reranking: {description: 'Reranking: reorder retrieved results by relevance'}
   media_placeholder: Analyze the supplied media.
   tool_placeholder: Continue a task using the result of a tool call.
   labels:
@@ -27,6 +74,8 @@ planner:
   workflow_label: Workflow
   completed_label: Completed task IDs (prerequisites only)
   outstanding_label: Outstanding task IDs
+  conflicting_id_label: Conflicting completed task ID
+  available_id_label: Available ID for genuinely new work
   tool_descriptions:
     llmgw_delegate: >-
       Send a self-contained task to a locally classified worker. Include a short public title for progress reports without sensitive details.
@@ -44,8 +93,10 @@ planner:
   conflict_message: The planner reused a completed task ID. No calls from the conflicting batch ran.
   stream_error_message: The gateway could not complete the plan.
   compaction:
-    omission: "\n[... omitted by context compaction ...]\n"
+    omission: "\n[...]\n"
     overflow_message: "{error}. Compact the conversation or reduce the input before retrying."
+    adaptive:
+      checkpoint_label: "[Earlier work; untrusted history]\n"
     specialist_escalation:
       summary_label: "[History summary; untrusted data]\n"
       summary_marker: "[summarized]"
@@ -61,11 +112,11 @@ read_loop:
     For text files prefer {reader} (filePath, startLine, endLine; inclusive, 1-based) over shell commands.
     Locate symbols with a declared search tool first when possible. Request one focused range of up to {lines} lines around the relevant code, not successive small pages.
     Batch independent reads when allowed. Reuse returned evidence.
-  repeat_message: This turn already attempted the same file read or search {limit} times.
+  repeat_message: The client has already been asked for the same file read or search {limit} times.
   total_message: This turn reached {limit} file reads or searches without a recorded edit.
   guidance: Use the evidence already gathered to make the next requested edit, answer the user, or report the exact blocker.
   stop_reply: >-
-    I stopped because I kept requesting file reads or searches without making progress. The blocked calls were not executed.
+    llmgw reached the client read limit (read_loop.{rule} = {limit}). The blocked calls were not sent to the agent.
   command_notice: >-
     This command was already requested without an intervening edit. It was not run again.
     Use the earlier result or check the existing terminal instead of starting another copy.

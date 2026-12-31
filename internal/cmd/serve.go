@@ -47,7 +47,7 @@ func (application *app) serve() *cobra.Command {
 	cmd.Flags().Bool("web", false, "Start the loopback management console with the profile's admin policy")
 	cmd.Flags().Bool("console-only", false, "Start the web console and wait for an administrator to start inference")
 	cmd.Flags().Uint16("web-port", adminauth.WebPort, "Loopback console port (0 selects a free port)")
-	cmd.Flags().String("workflow-dir", "", "Enable administrator workflows pinned to an absolute project directory")
+	cmd.Flags().String("workflow-dir", "", "Override admin.workflow_directory for local console commands (empty disables them)")
 	cmd.Flags().Duration("workflow-approval-timeout", adminauth.DefaultApprovalTimeout, "Lifetime of one workflow preview approval")
 	workflowFlags(cmd, new(workflow.Options))
 	cmd.Flags().Bool("request-usage", false, "Ask streaming Chat workers for usage if the client did not specify it")
@@ -108,6 +108,10 @@ func (application *app) run(cmd *cobra.Command, startChat func(*conversation) er
 
 	if !web && !consoleOnly {
 		return application.runOnce(cmd, nil, &session)
+	}
+
+	if !cmd.Flags().Changed("workflow-dir") {
+		workDir = policy.WorkflowDirectory
 	}
 
 	port, err := cmd.Flags().GetUint16("web-port")

@@ -108,28 +108,34 @@ type contextRetry struct {
 }
 
 type requirements struct {
-	direct        bool
-	role          string
-	category      string
-	route         *RoutePreference
-	identity      string
-	match         historyKey
-	contextRetry  *contextRetry
-	localOnly     bool
-	retry         bool
-	planRetry     bool
-	toolCallRetry bool
-	vision        bool
-	chatTools     bool
-	planning      bool
-	compacting    bool
-	effort        string
-	escalation    string
-	promotedLabel Workload
-	specialty     string
-	taskID        [sha256.Size]byte
-	loopKey       [sha256.Size]byte
-	loopRetry     bool
+	privateDelegation bool
+	workflow          string
+	workload          Workload
+	targetPool        string
+	categoryStep      *WorkflowStep
+	classifierRoute   bool
+	direct            bool
+	role              string
+	category          string
+	route             *RoutePreference
+	identity          string
+	match             historyKey
+	contextRetry      *contextRetry
+	localOnly         bool
+	retry             bool
+	planRetry         bool
+	toolCallRetry     bool
+	vision            bool
+	chatTools         bool
+	planning          bool
+	compacting        bool
+	effort            string
+	escalation        string
+	promotedLabel     Workload
+	specialty         string
+	taskID            [sha256.Size]byte
+	loopKey           [sha256.Size]byte
+	loopRetry         bool
 }
 
 func (worker Endpoint) IsClassifier() bool {
@@ -373,7 +379,6 @@ func newPool(config Config) *pool {
 	policy, _ := config.Rules.withDefaults().compile()
 	workers := &pool{now: time.Now, rules: rules, policy: policy, runtime: config.Runtime.WithDefaults(), stats: &statistics{}}
 	workers.stats.configure(workers.runtime)
-	workers.stats.costs = newCostLedger(config)
 	workers.watchdog = config.Watchdog.withDefaults()
 	states := make(map[string]*modelState)
 	workers.models = states
@@ -474,6 +479,20 @@ func newPool(config Config) *pool {
 func (workers *pool) acquirePlanner(ctx context.Context, api string, needs requirements) (Endpoint, func(), error) {
 	facts := requestFacts{API: api, Vision: needs.vision, Effort: needs.effort}
 	return workers.acquireQueued(ctx, workers.planner, facts, needs)
+}
+
+func (workers *pool) acquireCoordinator(ctx context.Context, work Workload, facts requestFacts, needs requirements) (reservation, error) {
+	if work == "" {
+		worker, release, err := workers.acquirePlanner(ctx, facts.API, needs)
+		return reservation{worker: worker, release: release, work: plannerPool, facts: facts}, err
+	}
+
+	worker, release, err := workers.waitForSlot(ctx, facts, needs.reservationMode(), func(now time.Time) (*workerGroup, int, error) {
+		return workers.choose(work, ChatAPI, needs, now)
+	})
+	selected := reservation{worker: worker, release: release, work: work, facts: facts, queueAPI: facts.API}
+	selected.facts.API = ChatAPI
+	return selected, err
 }
 
 type reservationMode struct {
@@ -623,6 +642,15 @@ func (workers *pool) choose(work Workload, api string, needs requirements, now t
 	var unavailable *workerGroup
 	result := ErrUnsupported
 	for _, group := range workers.ordinary {
+		if needs.targetPool != "" {
+			if group.Name == needs.targetPool {
+				index, err := group.choose(api, needs, now)
+				return group, index, err
+			}
+
+			continue
+		}
+
 		if !slices.Contains(group.Classifications, work) {
 			continue
 		}
@@ -870,8 +898,12 @@ func (workers *pool) acquire(work Workload, api string, needs requirements) (End
 
 func (workers *pool) pick(work Workload, api string, needs requirements, now time.Time) (*workerGroup, int, error) {
 	group, best, err := workers.choose(work, api, needs, now)
+	if needs.targetPool != "" && (needs.categoryStep == nil || needs.escalation == "") {
+		return group, best, err
+	}
+
 	var overflow bool
-	if api == ChatAPI && !needs.localOnly && !needs.retry && workers.allowsOverflow(work) && (err == ErrBusy || err == ErrUnsupported) {
+	if needs.targetPool == "" && api == ChatAPI && !needs.localOnly && !needs.retry && workers.allowsOverflow(work) && (err == ErrBusy || err == ErrUnsupported) {
 		overflow, _ = workers.policy.overflow.Decide(overflowFacts{
 			requestFacts: requestFacts{API: api, Vision: needs.vision, Effort: needs.effort},
 			Label:        string(work), Busy: err == ErrBusy, Unsupported: err == ErrUnsupported,
@@ -893,9 +925,10 @@ func (workers *pool) reserve(group *workerGroup, best int, now time.Time, mode r
 	worker := selected.worker
 	if !mode.pinned {
 		group.next = (best + 1) % len(group.slots)
-		if selected.cooldown != nil {
-			worker.reservedAt = selected.cooldown.record(now)
-		}
+	}
+
+	if selected.cooldown != nil && (!mode.pinned || worker.modelCooldown != nil) {
+		worker.reservedAt = selected.cooldown.record(now)
 	}
 
 	workers.stats.reserved(worker, mode)

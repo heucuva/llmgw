@@ -6,6 +6,12 @@ Planning is optional. A planner coordinates work, delegates tasks to workers
 and combines their results. The client still selects `llmgw`, approves tools
 and executes them. It never needs to address an internal worker directly.
 
+With an enabled planner pool, compatible requests advertising a subagent
+tool, a progress tool, or both `read_file` and `apply_patch` select the
+built-in [agent workflow](#listener-workflows) before classification.
+The following table describes the fallback
+when no named workflow matches.
+
 | Configuration | When the planner runs |
 | --- | --- |
 | No enabled planner pool (fresh profile) | Never. Requests go to ordinary routing. |
@@ -43,6 +49,45 @@ across both roles. For an example with a smaller worker, see
 > multiple billable generations. The exceptional pool's cooldown does not
 > limit planner calls. Use a [model-level limit](configuration.md#cooldowns-and-schedules)
 > when a registration needs a shared request budget.
+
+The built-in Agent uses an enrolled `agent-complex` pool for later turns
+unless you set `planner.followup_workload`. Without either setting or a
+workflow-specific binding, the coordinator stays on the planner pool.
+To use the planner only for the first attempt of each new plan, including
+workflows without Agent pools, merge these settings into
+the profile. This example assumes the ordinary `complex` workload routes to
+the intended follow-up model and the pool named `complex` can edit context.
+
+```yaml
+router:
+  default: direct
+planner:
+  followup_workload: complex
+  compaction:
+    specialist_escalation:
+      enabled: true
+      pools: [complex]
+rules:
+  overflow: []
+```
+
+- `router.default: direct` keeps the existing agent selection rules but
+  sends unmatched requests to ordinary routing instead of legacy planning.
+- `planner.followup_workload` is an ordinary **workload label**. It covers
+  corrections to the first proposal, output retries, later planning rounds,
+  tool continuations, synthesis and post-review revision. Missing-state
+  recovery also uses this setting because the original workflow is unknown.
+  A fresh agent run starts a new plan, even in an existing conversation.
+- A `synthesize` step's `workload` overrides that setting for its workflow.
+  If neither is set, all turns stay on the planner pool. A configured
+  follow-up queues for a compatible ordinary worker or fails; it never
+  overflows to the exceptional pool. The worker uses its own `planning_api`
+  and effort map. Private Responses reasoning is not replayed across models.
+- Delegated workers still use their own routes. `rules.overflow: []` disables
+  automatic capacity overflow for ordinary work without changing explicit
+  [escalation rules](routing.md#exceptional-pool). [Specialist editing](#specialist-summaries)
+  uses **pool names**, defaults to `exceptional` when enabled, and can make
+  multiple calls. Leave it disabled if only local compaction is desired.
 
 The Qwen example includes a disabled remote planner. To use Astra, enable
 its registration, set `allow_remote: true`, supply its provider key in the
@@ -90,7 +135,7 @@ adaptive planner. Set `disabled: true` on the planner pool or remove it with
 
 | Failure | Setting | Default scope |
 | --- | --- | --- |
-| Input exceeds a worker's budget | `planner.compaction.on_input_overflow`, `input_recounts` | Up to 3 local compaction passes per worker per turn |
+| Input exceeds a worker's budget | `planner.compaction.strategy`, `on_input_overflow`, `input_recounts`, `local_omission_fallback` | Up to 3 ordinary passes by default (5 for `adaptive`); local counters can also try [smaller excerpts](#adaptive-compaction) |
 | Local passes cannot fit the input | `planner.compaction.specialist_escalation.enabled` | Off; opt in to one file-editing session per generation preflight |
 | No worker slot for a component | `planner.capacity_recoveries` | 1 recovery per plan |
 | Truncated generation | `planner.output_recoveries` | 1 recovery per plan |
@@ -142,19 +187,169 @@ proceeds to generation. If none fits, llmgw can request a specialist summary
 before [context routing](configuration.md#optional-worker-controls) continues
 with the original history.
 
+#### Input strategies
+
+Choose one `planner.compaction.strategy`. Requests that already fit keep
+their full history unless you opt into an early `adaptive` trigger.
+To disable both early and overflow compaction, set `on_input_overflow: false`.
+
+| Strategy | What the model receives on overflow |
+| --- | --- |
+| `excerpts` (default) | All turns, with eligible tool results and assistant text shortened using `methods`. Best for a single long tool-heavy task. |
+| `compact_middle` | The opening and newest turns, with a growing block of whole turns removed from the middle. |
+| `rolling_window` | The newest turns, with whole turns removed from the oldest end first. |
+| `adaptive` | Progressively compress old tool results, build local checkpoints, then remove lower-priority turns. [Choose the stages](#adaptive-compaction) to allow. |
+
+```yaml
+planner:
+  compaction:
+    strategy: compact_middle
+    keep_first_turns: 1
+    keep_last_turns: 2
+```
+
+A turn starts at a user message and includes the replies, tool calls and
+results up to the next user message. **Window strategies can remove older
+user messages**, including their attachments and replies. System and developer
+messages stay in order even inside the removed range. Leading context before
+the first user, top-level instructions and tool definitions stay intact.
+The gateway skips windowing if it cannot safely group the history, for example
+when a tool call and its result straddle a user message. Saved history is not
+changed.
+
+`keep_first_turns` (middle and adaptive) and `keep_last_turns` default to 1 each.
+They are minimums, not fixed window sizes. With five turns `A B C D E`,
+the example can remove `B C`, retaining `A D E`. A rolling window with the
+same settings can remove `A B C`. With multiple recounts the gateway tries
+removing one turn first and stops at the first fit. The final attempt, or the
+only attempt with `input_recounts: 1`, removes all unprotected turns.
+
+Windows never apply the local omission fallback to the retained turns. If the
+ends overlap or the smallest window is too large, the usual optional specialist
+and alternate-worker checks still apply. Otherwise the request returns `413`.
+
+#### Adaptive compaction
+
+For long agent sessions, start with the following profile. It keeps the first
+and last user turns out of checkpointing and removal, and protects the five
+newest tool results even if all calls belong to a single long user turn.
+
+```yaml
+planner:
+  compaction:
+    strategy: adaptive
+    keep_first_turns: 1
+    keep_last_turns: 1
+    input_recounts: 5
+    local_omission_fallback: true
+    adaptive:
+      stages: [compress, micro, checkpoint, ranked]
+      keep_recent_tools: 5
+      checkpoint_runes: 512
+      similarity_percent: 70
+      similarity_window: 8
+      trigger_percent: 100
+```
+
+Stages are cumulative. Use any nonempty subset in the order shown. **To keep
+every user message, omit `ranked`.** For just tool compression without clearing
+results or folding replies, set `stages: [compress]`.
+
+| Stage | Action |
+| --- | --- |
+| `compress` | Minify JSON objects and arrays without changing values. For other tool text, fold consecutive repeated lines and prefer high-signal lines over a plain head/tail excerpt when longer than `excerpt_runes`. |
+| `micro` | Replace stale tool text with `omission` where doing so saves more space. Keep call IDs and results paired. This and `compress` can shorten older results even inside the protected first and last turns. |
+| `checkpoint` | Keep the user request and replace a completed turn's replies and paired calls with a smaller labeled assistant message. Its JSON contains excerpts from assistant prose and a tool result count, never raw tool output, arguments or encrypted reasoning. |
+| `ranked` | Remove complete eligible turns, starting with likely duplicates. Prefer keeping turns matching the latest question, then those with important lines, then newer turns. Remaining messages stay in their original order. |
+
+`keep_recent_tools: 0` removes the recent-result protection. Detected tool
+failures, mixed media and annotated text stay intact; their turns are excluded
+from checkpointing and ranking. `tool_error_pattern` is a configurable Go
+regular expression for failure text and status, in addition to explicit error
+flags. The built-in pattern recognizes common failure words, nonzero exit
+codes and false success flags. Detection is heuristic. The gateway declines
+adaptive edits if it cannot establish safe turn and tool boundaries.
+
+`checkpoint_runes` bounds the assistant excerpt per checkpoint, excluding
+the label, JSON framing and omission marker. `checkpoint_label` overrides the
+embedded history label. `signal_pattern` selects important lines, such as
+decisions, file paths, warnings and next steps. Both patterns appear in
+explicit defaults. These are local extracts, not newly generated summaries or
+persistent resume checkpoints. The source transcript is unchanged.
+
+Ranking uses case-insensitive sets of words from user and assistant text.
+The similarity test divides the number of shared words by the number of
+distinct words in either turn (Jaccard similarity). A turn meeting
+`similarity_percent` against any of the next `similarity_window` eligible
+turns is considered redundant for removal order only. Use `0` to turn off
+duplicate preference. Similarity never merges results or rewrites a call ID.
+
+The first three stages each use at most one pass. Inactive stages and stages
+with too little cumulative savings are skipped. The remaining passes go to
+`ranked`: one turn first if multiple passes remain, then progressively more.
+The last or only ranked pass removes **all** eligible turns. An explicit
+`input_recounts` takes precedence over the adaptive default of 5. In
+particular, a small budget may run out before reaching later stages.
+
+**Hard overflow:** A long tool session can have just one user turn. If
+`compress` and `micro` save space but there are no turns eligible for
+`checkpoint` or `ranked`, two recounts can exhaust the ordinary stages.
+Increasing `input_recounts` alone cannot create more eligible turns.
+
+With `local_omission_fallback` enabled and a local tokenizer, the gateway
+can then shorten plain assistant replies in the retained history. This
+requires the `checkpoint` stage and the `assistant_excerpts` method. It
+starts from the last adaptive copy, preserving the tool savings. It does
+not shorten user or system instructions, tool calls, tool results, mixed
+media or annotated messages. It uses the [excerpt sequence](#excerpts-and-output-retries)
+with up to `input_recounts` sizes plus up to three smaller local sizes.
+Sizes that save too little do not trigger a token recount. The fallback
+defaults on unless `input_recounts` or `input_min_excerpt_runes` was set
+explicitly. Set `local_omission_fallback` explicitly to override that default.
+Protected content alone can still exceed the worker's input cap.
+
+**Early trigger:** Set `trigger_percent: 85` and `target_percent: 70` to try
+compaction before a hard overflow. The trigger defaults to 100 (off); the
+target defaults to the trigger and must not exceed it. The percentage applies
+to the smaller of `max_input_tokens` (if set) and `context_tokens` minus one
+output token. Actual counts include Chat reserves and any local safety margin.
+When usage exceeds the trigger but still fits, the gateway tries to reach the
+target. If it cannot, it uses the already valid original without trying the
+assistant fallback, requesting a specialist or changing workers. Hard overflows
+still use the actual input cap.
+Provider counters can receive additional recount requests. These stages make
+no inference calls; separately enabled specialist editing after hard overflow
+uses its own rules on the original history.
+
+Design references: [Nalar](https://github.com/alifsuryadi/nalar) for stale
+results, [Go Agent Harness](https://github.com/mzhl1111/Go-Agent-Harness) for
+retained user context plus checkpoints, [compaction-mcp](https://github.com/lukaszraczylo/compaction-mcp)
+for overlap and retention ranking, [ADK Rust](https://github.com/zavora-ai/adk-rust)
+for proactive thresholds and recent context, and [Ogham](https://github.com/signalbreak-labs/ogham)
+for content-specific compression, protected errors and progressive fallback.
+The gateway implements these policies locally without importing or running
+those projects, adding a memory service or calling a provider-native compactor.
+
+#### Excerpts and output retries
+
 **After generation**, a planner or component that still hits the output
 limit after ordinary recovery can retry that generation with a smaller copy.
-That retry can be billable. The listed methods run locally in order. An output
-cutoff by itself never triggers a specialist summary.
+That retry can be billable. Output retries always use the listed excerpt
+methods, independently of the input strategy. An output cutoff by itself
+never triggers a specialist summary.
 
 ```yaml
 planner:
   capacity_recoveries: 1
   output_recoveries: 1
   compaction:
+    strategy: excerpts
+    keep_first_turns: 1
+    keep_last_turns: 1
     on_input_overflow: true
     input_recounts: 3
     input_min_excerpt_runes: 32
+    local_omission_fallback: true
     specialist_escalation:
       enabled: false
       pools: [exceptional]
@@ -172,7 +367,7 @@ planner:
     methods: [json, deduplicate, tool_excerpts, assistant_excerpts]
     excerpt_runes: 2048
     min_savings_bytes: 256
-    omission: "\n[... omitted by context compaction ...]\n"
+    omission: "\n[...]\n"
     overflow_message: "{error}. Compact the conversation or reduce the input before retrying."
 ```
 
@@ -184,36 +379,48 @@ planner:
   retained characters per text part, excluding the omission marker. To avoid
   dropping middle sections, use `methods: [json, deduplicate]`.
 
-User, system and developer messages, images, tool definitions, assistant
-tool calls and provider replay are preserved. The encrypted transcript and
-file cache retain full results. Later turns use the full history again.
+With `excerpts`, user, system and developer messages, images, tool definitions,
+assistant tool calls and provider replay are preserved. The encrypted transcript
+and file cache retain full results. Later turns use the full history again.
 
 - `on_input_overflow` defaults to `true` unless `retries` is zero. Set it
   explicitly to enable or disable input compaction independently. A recount
   spends no output recovery or generation retry budget.
-- `input_recounts` limits passes per worker, excluding the original count.
-  Set it to `1` for the original fixed-size pass. With the default `3`, the
+- `input_recounts` limits ordinary passes per worker, excluding the original count.
+  For `excerpts`, set it to `1` for a fixed-size pass. With the default `3`, the
   first pass uses `excerpt_runes`. The next halves the longest eligible text
   length, capped at the previous excerpt size before halving. This also works
   when many short results together exceed the budget. The last pass uses
   `input_min_excerpt_runes`. For long results the default sequence is 2,048,
-  1,024, then 32 characters. If a recount does not reduce the token count,
-  the gateway stops the local passes on that worker.
-- `input_min_excerpt_runes` sets the smallest input excerpt, counting both
+  1,024, then 32 characters. Ordinary passes stop if the token count stops falling.
+- `input_min_excerpt_runes` sets the smallest ordinary excerpt, counting both
   ends together. It defaults to `32` or `excerpt_runes`, whichever is smaller.
   The smaller final excerpts keep 16 characters at each end by default, so
   hundreds of tool results can fit with less detail. Set `128` to keep the
   previous minimum. Increasing `input_recounts` adds intermediate attempts,
   not smaller final excerpts. The minimum must be positive and no larger
   than `excerpt_runes`. It does not enable excluded methods.
+- `local_omission_fallback` lets `o200k_base` and `cl100k_base` try smaller
+  copies before a specialist summary or worker switch. It defaults to `true`
+  unless you explicitly set `input_recounts` or `input_min_excerpt_runes`.
+  Set it to `false` to keep the ordinary limits, or `true` to allow the
+  fallback alongside custom limits. Provider counters never use these passes.
+  The gateway first trims whitespace around the omission marker, if any.
+  It then tries half the minimum (normally 8 characters at each end) if
+  both ends can be retained. As a last resort, eligible text longer than the
+  ordinary minimum can become just the marker. Each smaller copy must pass
+  the same token count, reserve and safety margin. The first fit wins.
 - `retries` limits compacted **output** retries across the whole plan,
   including components, handoffs and checkpoints, with at most one per turn.
   Set it to `0` to disable that fallback. Direct requests never retry a
   truncated generation. Compaction never raises a client or model token cap.
-- `omission` marks removed text in local excerpts. `overflow_message` sets
-  the final HTTP 413 `context_length_exceeded` message. Include `{error}`
-  for the gateway's diagnostic, or omit it for a fixed reply. Neither option
-  changes the status, error code or token checks.
+- `omission` marks removed text in local excerpts. The default `[...]` keeps
+  the overhead small because the marker counts against the input budget once
+  per excerpt. Explicit overrides still apply.
+- `overflow_message` sets the final HTTP 413 `context_length_exceeded` message.
+  Include `{error}` for the gateway's diagnostic, or omit it for a fixed reply.
+  If the smallest allowed copy still exceeds the budget,
+  compact the conversation in the client or start a new one with a summary.
 
 #### Specialist summaries
 
@@ -356,6 +563,318 @@ component can be waiting for its original worker even after its siblings ran.
   buffered before SSE dispatch so internal calls never appear in the stream.
   Direct routes still stream live. The `llmgw_` function namespace is reserved.
 
+## Listener workflows
+
+`chat` and `agent` are built in. The console's **Workflows > Inference > chat**
+conversation explicitly selects `chat` without adding it to `router.selectable`
+or changing the automatic routing of other clients. Its built-in
+[Intelligence selector](#workflow-pools-and-inputs) defaults to Automatic,
+which asks the classifier for a workload label. Chat requires no planner. An explicit
+`workflows.chat` replaces the whole definition, including the selector.
+For example, to pin the workload:
+
+```yaml
+workflows:
+  chat:
+    steps: [{name: respond, type: direct, workload: simple}]
+```
+
+Disabling or deleting `chat` prevents console conversation requests until it
+is enabled or restored. It does not disable the Chat Completions API.
+
+`agent` is available without a `workflows` entry. It needs the same
+[keyed planner pool](#planner-pool) as adaptive planning. Without enrolled
+Agent pools its steps are:
+
+```yaml
+workflows:
+  agent:
+    steps:
+      - {name: plan, type: plan}
+      - {name: build-pipelines, type: build, depends_on: [plan]}
+      - {name: run-pipelines, type: execute, depends_on: [build-pipelines]}
+      - {name: synthesize, type: synthesize, depends_on: [run-pipelines]}
+```
+
+These steps describe how to run a request. The tasks and their dependencies
+are different for each request. The coordinator proposes assignments, and
+the inference engine builds a task graph, runs ready workers, and passes
+results back for synthesis. If the coordinator asks for more work, the
+engine builds and executes another batch. Building the graph is local and
+does not add a model call. A client tool handoff saves the run; resuming it
+continues pending work before another coordinator turn. An ordinary tool
+alone is not an agent signal. Client capabilities are clues, not permissions.
+
+Administrators can [inspect, run and change these definitions](workflows.md#inference-workflow-administration)
+under **Workflows > Inference** or with `llmgw workflows show agent` and the
+other `workflows` commands. Removing an override restores the built-in. The
+delete action instead writes `agent: {disabled: true, deleted: true}` without
+steps. Both built-ins accept this marker; custom definitions do not.
+
+Disable the built-in agent without removing other named workflows:
+
+```yaml
+workflows:
+  agent: {disabled: true}
+```
+
+An automatic match on a disabled definition goes direct. Other requests
+still use the configured fallback. To disable **all** planning on the
+listener, including legacy tools and adaptive planning, use `router: {enabled: false}`.
+To keep only the previous selection behavior use `router: {rules: [], default: legacy}`.
+
+### Agent worker pools
+
+The first planning attempt uses `planner`. For each fresh assignment the
+`execute` step uses the [task category](routing.md#task-categories) to choose
+an enrolled pool. Model names belong in `pools[].members`, not the workflow.
+Use `classifications: []` for an ordinary pool reserved for workflow steps.
+
+| Pool | Built-in categories |
+| --- | --- |
+| `agent-simple` | `classification-tagging`, `extraction`, `transformation`, `factual-qa`, `casual-conversation`, `summarization`, `translation-localization`, `speech-transcription`, `reranking` |
+| `agent-complex` | `debugging`, `code-review`, `security-assessment`, `architecture-planning`, `refactoring-optimization`, `analysis`, `research-synthesis`, `planning-decision-support`, `math-logic` |
+| `agent-standard` | All others, including `implementation`, `testing-verification` and custom categories. |
+
+The classifier sees the assignment text, not prerequisite results. A mapped
+category takes precedence over role and effort rules and skips the workload
+model call. Disabled categories or a missing tier use existing workload
+routing. An enrolled tier that is busy, cooling down or off schedule follows
+the queue policy instead of switching tiers. Explicit exceptional promotions
+still apply. Worker tool requests go to the client; the result returns to
+the same worker without another category decision. `agent-complex` handles
+coordinator retries and synthesis unless [overridden](#remote-planners-and-cost).
+
+To customize this mapping, edit `category_pools` on the `execute` step of
+the full workflow definition. The keys are enabled categories and an optional
+`"*"` for otherwise unmapped categories. Values must name enabled ordinary
+pools. Omit `"*"` to use workload routing for unmatched categories. Do not
+combine `category_pools` with `pool` or `pool_from` on the same step.
+
+```yaml
+- name: run-pipelines
+  type: execute
+  depends_on: [build-pipelines]
+  category_pools:
+    code-review: agent-complex
+    summarization: agent-simple
+    "*": agent-standard
+```
+
+Defining `workflows.agent` **replaces** the built-in steps. This replacement
+never calls the coordinator or exposes client tools to the query worker:
+
+```yaml
+workflows:
+  agent:
+    steps:
+      - name: answer
+        type: query
+        workload: simple
+        prompt: Answer the user's question using the supplied material.
+```
+
+The [workflow example](../examples/routing/workflows.yaml) keeps built-in
+Chat and defines an agent using `standard` for the draft and revision and
+`complex` for independent review, plus a separate fan-out and join graph.
+Merge the fragment into a keyed profile with simple, standard and complex
+workers and `planner.max_components` of at least 3. It does not install
+models, grant filesystem access, or enable any administrative commands.
+
+### Workflow selection
+
+```yaml
+router:
+  enabled: true
+  default: legacy
+  rules:
+    - when: 'subagent || progress || ("read_file" in tools && "apply_patch" in tools)'
+      then: agent
+  workloads: []
+  selectable: []
+  allow_limits: true
+  max_active_per_key: 0
+  cache_workloads: false
+```
+
+1. Private tool replies and checkpoint resumes use the saved run. A fresh
+   `X-LLMGW-Run: direct` bypasses selection. Clients cannot switch workflows
+   on a continuation. A removed, disabled or changed definition cannot take
+   over a saved run; the listener returns 410.
+2. A fresh request can use `X-LLMGW-Workflow: NAME` only for a name in
+   `router.selectable`. Unknown, repeated or disallowed selections return 400.
+3. Otherwise the first matching `router.rules` entry wins. Supplying rules
+   replaces the defaults, including when supplying `[]`. `then` and `default`
+   take a definition name, `direct`, or `legacy`. `legacy` defers to
+   `planner.mode`, workload and category routing. An automatic named plan
+   falls back to direct forwarding for incompatible requests or an absent
+   planner pool. An explicit incompatible selection fails instead.
+4. `router.workloads` uses the same ordered rules but returns a workload
+  label. Outside [category-bound assignments](#agent-worker-pools), explicit
+  step workloads win, then role mappings, then workload
+  rules, then optional exact replay reuse, then model classification.
+  A direct workflow option with `route: classifier` explicitly requests
+  classification instead of using a workload rule or a replayed label.
+   `cache_workloads` is off by default. Reuse requires the same listener key,
+   classified conversation, API, vision and effort; the existing bounded
+   history and reload policy govern eviction. It caches no model answers.
+   Category rules, escalation, capacity and eligibility still apply.
+
+Conditions use `api`, `vision`, `effort`, `text`, `tools` (function names),
+`subagent` and `progress` (recognized by `planner.client_tools`). Workload
+rules also see `component`, `role` and `workflow`. For example,
+`'"read_file" in tools && "apply_patch" in tools'` matches that pair of
+advertised functions. Never treat client-supplied text as authorization.
+
+### Workflow pools and inputs
+
+Use `pool: complex` to request that exact ordinary pool. Use `workload: complex`
+to let routing choose among pools accepting the `complex` label. With
+`pool_from: tier`, the runner presents the choices under `inputs.tier` and
+the gateway resolves the selected value. Models belong in `pools[].members`,
+so changing the model behind a choice does not require editing the workflow.
+
+Built-in Chat supplies `inputs.tier` and a single `direct` step with
+`pool_from: tier`. No `workflows.chat` entry is needed. Automatic is always
+available. Other choices appear when the corresponding pool has an enabled
+Chat member allowed by the profile. Temporary capacity, schedule and cooldown
+limits still apply when a request runs.
+
+| Intelligence | Value | Pool |
+| --- | --- | --- |
+| Automatic (default) | `auto` | Eligible pool for the classifier's workload label |
+| Low | `low` | `simple` |
+| Medium | `medium` | `standard` |
+| High | `high` | `complex` |
+| Maximum | `max` | `max` |
+
+Automatic uses `route: classifier`. The classifier returns a workload label,
+not a pool name. For example, a `standard` decision can select any eligible
+pool whose `classifications` includes `standard`, in pool priority order.
+If the gateway already classified this request before selecting Chat, it
+uses that decision. It never reuses a previous request's label for Automatic.
+Category and exceptional routing policies still apply.
+
+To enable Maximum without making it eligible for automatic classification,
+append this entry to `pools`, replacing `premium` with an ordinary model
+registration. No model is enrolled in `max` by default.
+
+```yaml
+  - name: max
+    classifications: []
+    members: [{model: premium}]
+```
+
+To customize the choices instead, override Chat. This example offers just
+Automatic and a custom option mapped to `standard`:
+
+```yaml
+workflows:
+  chat:
+    inputs:
+      tier:
+        type: select
+        label: Route
+        default: auto
+        options:
+          - {value: auto, label: Automatic, route: classifier}
+          - {value: balanced, label: Balanced, pool: standard}
+    steps:
+      - {name: respond, type: direct, pool_from: tier}
+```
+
+Every `select` needs a label, unique nonempty option values with labels,
+and a default naming one of those values. Only `direct` steps support
+`route: classifier` on an option. It cannot be combined with `pool`.
+An option without `route` or `pool` uses its value as the pool name, except
+`auto`. A bare `auto` preserves the stage's usual routing, including workload
+rules and optional replay reuse. It cannot specify a pool. The console and
+[CLI runner](workflows.md#inference-workflow-administration) submit only
+declared choices. Missing inputs use defaults, including for listener
+requests. Unknown keys and values are rejected. The gateway does not pass
+these inputs to the model or accept a public pool-selection header.
+
+Each `direct`, `query`, `plan`, `execute`, `synthesize` or `review` stage
+can specify `pool` or `pool_from`, never both or together with `workload`.
+Multiple stages can share one input. A concrete pool overrides role and
+workload routing for that stage. It must be an enabled ordinary pool, not
+`classification`, `planner` or `exceptional`. The request waits or fails
+if no member is available; it cannot overflow or promote to another pool.
+
+`plan` covers only the first planning attempt. `execute` applies to each
+delegated worker. `synthesize` controls later coordinator turns, including
+retries and revision; without a concrete binding it uses the usual
+[follow-up policy](#remote-planners-and-cost). `review` selects the reviewer,
+not the reviser. Named plans still require a keyed planner. Saved runs keep
+their resolved choices across client tool handoffs and checkpoints.
+
+### Pipeline definitions
+
+Each definition has `steps` with unique `name` values and optional
+`depends_on` lists. The graph must be acyclic, reference existing steps,
+and have one final result. Only the following operations are registered:
+
+| `type` | Execution |
+| --- | --- |
+| `direct` | Single step only. Forward the original request, optionally using a fixed `workload`. No private run is created. |
+| `query` | Required `prompt`, optional `role` and `workload`. A private tool-free worker receives the request and its direct prerequisites. Independent queries can overlap. A query-only graph returns its final query result. |
+| `plan` | Initial coordinator turn after any queries. Optional `prompt` replaces the coordinator instructions. |
+| `build` | Validate each proposed task batch and construct its dependency graph. Optional `prompt` overrides the task instructions sent to the coordinator. |
+| `execute` | Dispatch ready tasks up to the workflow limits, route each worker, and collect results. Optional `prompt` overrides the worker instructions. |
+| `synthesize` | Subsequent coordinator turns can return an answer or request further work. Optional `prompt` replaces the plan instructions on these turns. Optional `workload` overrides [follow-up routing](#remote-planners-and-cost), including first-turn retries. |
+| `planner` | Backward-compatible shorthand for the four operations above, including the original coordinator `prompt` override. |
+| `review` | Optional final step depending on `synthesize` or the `planner` shorthand. Private review followed by one tool-free revision. Optional `prompt` and `workload`. |
+
+The four operations form one ordered chain. Step names are configurable;
+each operation after `plan` depends on its immediate predecessor. Put
+independent `query` branches before `plan` and declare their results in its
+`depends_on` list. Use a query-only graph for a fixed set of tasks.
+The console diagram and effective definition expand legacy `planner` steps.
+Editing a definition or requesting `--definition` still returns its source.
+Manual results and saved manual runs include the last reported stage and
+each published task's ID, prerequisites, role, pool and status when available.
+
+Use `roles` to replace the default task role list. `role_routes` inherits
+matching planner mappings when omitted; `{}` removes them. `priorities`
+maps roles to integers, higher first, with stable order for ties. Unlisted
+roles have priority zero. `task_prompt`, `client_prompt`, `worker_prompt`,
+`revision_prompt` and `require_first_action` inherit the planner settings.
+The task prompt expands `{roles}` and `{max_concurrent}`. Default model
+instructions are embedded. `setup --explicit-defaults` exposes the effective
+definition and router settings.
+
+These graphs and [administrative workflows](workflows.md) share dependency
+validation and worker execution machinery. The listener cannot load local
+workflow files, execute a host backend, apply patches or invoke a shell.
+
+### Task scheduling
+
+| Setting on each workflow | Default and meaning |
+| --- | --- |
+| `max_concurrent` | `planner.max_components`, also the upper bound. Refill a slot as soon as work completes and dependencies permit. |
+| `max_queued` | `100` additional outstanding tasks beyond the concurrency allowance. Zero permits no overflow. |
+| `max_tasks` | `0` (no separate lifetime cap). Counts query steps and accepted internal assignments, including new attempts at blocked tasks. |
+| `task_timeout` | `null` inherits the request deadline. A positive duration bounds an individual worker invocation, including routing and capacity waits. |
+| `client_contract` | `auto`, `todo`, `progress` or `none`. See [client delivery](clients.md#workflow-tasks). |
+| `todo_tool` | `manage_todo_list`. A replacement must be a configured progress tool with the same argument shape. |
+| `client_delegation` | `false`. Enable to allow the coordinator to request advertised client-hosted subagents. They are client actions, not internal pool workers. |
+| `event_limit` | `256` most recent task transitions. `0` keeps only current states. |
+
+`X-LLMGW-Max-Concurrent` (positive integer) and `X-LLMGW-Max-Queued`
+(nonnegative integer) can only lower named-run limits. Effective limits
+survive handoffs. `router.allow_limits: false` rejects those headers.
+Oversized initial graphs fail before dispatch; oversized dynamic assignment
+batches enter the bounded delegation-correction path without running a subset.
+`router.max_active_per_key` caps simultaneous executing plan requests per
+listener key (zero unlimited, HTTP 429 when full). A suspended run releases
+its slot. Disconnection cancels active execution; handoffs and checkpoints
+are resumable, not detached background work.
+
+`parallel_tool_calls: false` serializes client delivery. It does not serialize
+private-only named task batches. `planner.max_calls` and `max_queued_calls`
+still bound individual model tool batches. Pool capacity and `rules.queue`
+are separate from the workflow backlog.
+
 ## Adaptive orchestration
 
 Keep one client model, `llmgw`. With listener keys and an enabled planner
@@ -396,9 +915,8 @@ checkpoints resume the saved workflow. `parallel_tool_calls: false` prevents
 parallel calls. `X-LLMGW-Run: direct` skips planning for a fresh request, not
 for an outstanding private tool call or checkpoint.
 
-Each new component still goes through the classifier. `role_routes` replaces
-its workload label before normal scheduling and escalation. Use classification
-labels, not model names. Unmapped roles use the classifier result. Use the
+`role_routes` assigns a workload before model classification. Use classification
+labels, not model names. Unmapped roles use the normal routing path. Use the
 [local Qwen example](../examples/qwen4/README.md#optional-local-workers) to put
 research on a smaller registration. The `synthesis` role is for delegated
 summaries; the planner still owns the final answer. Separate conversations
@@ -458,7 +976,8 @@ planner:
     write_todos: progress
 ```
 
-The model chooses when to request these functions using the client's schema.
+On the legacy path the model chooses when to request these functions using
+the client's schema. Named workflows can instead [synchronize tasks](clients.md#workflow-tasks).
 Only the client approves and runs them. Unavailable capabilities are not
 invented: internal delegation works without a native agent host. A native
 subagent is a new client request; restrict its tools and use the direct header
@@ -467,7 +986,8 @@ workers cannot call the configured coordination functions. Override
 `task_prompt`, `client_prompt`, `worker_prompt`, `review_prompt` and
 `revision_prompt` alongside `prompt` as needed. `workflow_label`,
 `completed_label` and `outstanding_label` change the single-line headings
-for the workflow and task ID lists. `tool_descriptions` overrides individual
+for the workflow and task ID lists. `conflicting_id_label` and `available_id_label`
+customize the completed-ID retry feedback. `tool_descriptions` overrides individual
 descriptions by name (`llmgw_delegate`, `llmgw_search`, `llmgw_read`), not
 the tool schemas or permissions. Generate the effective defaults with
 `setup --explicit-defaults --output PATH`.
@@ -492,6 +1012,22 @@ whole stream, including framing. Providers that return ordinary JSON still
 work. Set this option to `false` for providers that reject streaming requests.
 
 ## Tool results after a restart
+
+If the gateway saves the next turn but detects a disconnect or write failure
+while returning it, retry the **same tool-result request** with the same API,
+key, body and run controls. With `planner.redeliver_interrupted: true` (the
+default), the gateway can return the saved reply once without running the
+planner, workers or tools again. The encrypted cache retains a request
+fingerprint with that turn, including across persistent restarts. A retry
+restores the original tool IDs or checkpoint handle. Logs show
+`recovery=redeliver`. Set the option to `false` to disable this behavior.
+
+The gateway does not resend a tool call once it has written any part of that
+reply: the client might already have executed it. A successful write followed
+by a client-side interruption is also indistinguishable from success. If a
+retry returns `410`, send a **new user message** summarizing the task and
+completed work, without a resume handle or pending tool results. Check the
+effects of any interrupted edits or commands before repeating them.
 
 With `planner_cache.persistent: true`, restarting with the same cache and
 vault restores the original plan, pending tool calls, component results,
@@ -618,7 +1154,8 @@ planner:
 
 `continuation_message` changes the unavailable-resume reply, `conflict_message`
 the explanation for a repeated completed task ID, and `stream_error_message`
-the planner stream failure text. Status codes and resume checks are unchanged.
+the generic planner stream failure text. [Provider credit errors](clients.md#provider-credits)
+use `runtime.quota_message` and the specific `insufficient_quota` code.
 
 ## Encrypted working documents
 

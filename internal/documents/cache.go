@@ -152,6 +152,7 @@ type document struct {
 	revision      int
 	checkpoint    string
 	recoveredFrom string
+	undelivered   string
 	size          int64
 	accessed      time.Time
 	claimed       bool
@@ -642,6 +643,55 @@ func (cache *Cache) SetClaimed(owner, id string, claimed bool) bool {
 
 	entry.claimed = claimed
 	return true
+}
+
+func (cache *Cache) MarkUndelivered(owner, id, request string) error {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	element := cache.index[id]
+	if element == nil || request == "" {
+		return ErrMissing
+	}
+
+	entry := element.Value.(*document)
+	if entry.owner != owner || entry.claimed || entry.consumed {
+		return ErrMissing
+	}
+
+	entry.undelivered = request
+	return cache.persist()
+}
+
+func (cache *Cache) TakeUndelivered(owner, request string) (string, []byte, error) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if request == "" {
+		return "", nil, ErrMissing
+	}
+
+	for _, element := range cache.index {
+		entry := element.Value.(*document)
+		if entry.owner != owner || entry.undelivered != request || entry.claimed || entry.consumed || time.Since(entry.accessed) >= time.Duration(cache.config.IdleTTL) {
+			continue
+		}
+
+		data, err := cache.decrypt(entry)
+		if err != nil {
+			return "", nil, err
+		}
+
+		entry.undelivered = ""
+		if err := cache.persist(); err != nil {
+			entry.undelivered = request
+			clear(data)
+			return "", nil, err
+		}
+
+		cache.touch(element)
+		return entry.id, data, nil
+	}
+
+	return "", nil, ErrMissing
 }
 
 func (cache *Cache) Get(owner, id string) ([]byte, error) {

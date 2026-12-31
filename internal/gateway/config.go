@@ -92,23 +92,25 @@ func legacyCooldown(minutes int) (units.Duration, error) {
 }
 
 type Config struct {
-	Listen           string               `json:"listen"`
-	Admin            *adminauth.Config    `json:"admin,omitempty"`
-	APIKeys          *apikey.Config       `json:"api_keys,omitempty"`
-	PlannerCache     *documents.Config    `json:"planner_cache,omitempty"`
-	Planner          PlannerPolicy        `json:"planner,omitzero"`
-	ReadLoop         ReadLoopPolicy       `json:"read_loop,omitzero"`
-	Watchdog         ReasoningWatchdog    `json:"reasoning_watchdog,omitzero"`
-	Runtime          Runtime              `json:"runtime,omitzero"`
-	Costs            CostPolicy           `json:"costs,omitzero"`
-	AllowRemote      bool                 `json:"allow_remote"`
-	ExplicitDefaults bool                 `json:"explicit_defaults,omitempty"`
-	Models           []Model              `json:"models,omitempty"`
-	Pools            []PoolConfig         `json:"pools,omitempty"`
-	Classification   ClassificationPolicy `json:"classification,omitzero"`
-	Rules            RuleSet              `json:"rules,omitzero"`
-	Escalation       *EscalationPolicy    `json:"escalation,omitempty"`
-	Endpoints        []Endpoint           `json:"endpoints,omitempty"`
+	Listen           string                        `json:"listen"`
+	Admin            *adminauth.Config             `json:"admin,omitempty"`
+	APIKeys          *apikey.Config                `json:"api_keys,omitempty"`
+	PlannerCache     *documents.Config             `json:"planner_cache,omitempty"`
+	Planner          PlannerPolicy                 `json:"planner,omitzero"`
+	Router           WorkflowRouting               `json:"router,omitzero"`
+	Workflows        map[string]WorkflowDefinition `json:"workflows,omitempty"`
+	ReadLoop         ReadLoopPolicy                `json:"read_loop,omitzero"`
+	Watchdog         ReasoningWatchdog             `json:"reasoning_watchdog,omitzero"`
+	Runtime          Runtime                       `json:"runtime,omitzero"`
+	Costs            CostPolicy                    `json:"costs,omitzero"`
+	AllowRemote      bool                          `json:"allow_remote"`
+	ExplicitDefaults bool                          `json:"explicit_defaults,omitempty"`
+	Models           []Model                       `json:"models,omitempty"`
+	Pools            []PoolConfig                  `json:"pools,omitempty"`
+	Classification   ClassificationPolicy          `json:"classification,omitzero"`
+	Rules            RuleSet                       `json:"rules,omitzero"`
+	Escalation       *EscalationPolicy             `json:"escalation,omitempty"`
+	Endpoints        []Endpoint                    `json:"endpoints,omitempty"`
 
 	templates modelTemplates
 }

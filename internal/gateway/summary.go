@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/heucuva/llmgw/internal/codec"
+	"github.com/heucuva/llmgw/internal/compaction"
 	"github.com/heucuva/llmgw/internal/documents"
 )
 
@@ -59,7 +60,7 @@ type summarySource struct {
 func (policy CompactionPolicy) summarySource(api string, body map[string]json.RawMessage, read *contextRead) summarySource {
 	var excerpts []summaryExcerpt
 	var available int64
-	policy.rewriteInput(api, maps.Clone(body), func(role, text string) (string, bool) {
+	compaction.Policy(policy).RewriteInput(api, maps.Clone(body), func(role, text string) (string, bool) {
 		if strings.TrimSpace(text) != "" {
 			available += int64(len(text))
 			excerpts = append(excerpts, summaryExcerpt{ID: len(excerpts) + 1, Role: role, Text: text, Runes: utf8.RuneCountInString(text)})
@@ -106,7 +107,7 @@ func (policy CompactionPolicy) summarySource(api string, body map[string]json.Ra
 		text := excerpt.Text
 		var encoded []byte
 		for {
-			excerpt.Text = sample.excerpt(text)
+			excerpt.Text = compaction.Policy(sample).Excerpt(text)
 			if read != nil && index == 0 && excerpt.Runes-excerpt.Offset > sample.ExcerptRunes {
 				excerpt.Text = string([]rune(text)[:sample.ExcerptRunes])
 			}
@@ -186,7 +187,7 @@ func (source summarySource) apply(policy CompactionPolicy, api string, body map[
 
 	policy.MinSavingsBytes = 1
 	var index int
-	saved, _ := policy.rewriteInput(api, body, func(role, text string) (string, bool) {
+	saved, _ := compaction.Policy(policy).RewriteInput(api, body, func(role, text string) (string, bool) {
 		if strings.TrimSpace(text) == "" {
 			return text, true
 		}

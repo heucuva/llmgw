@@ -45,7 +45,7 @@ type Runtime struct {
 	RetryAfter            units.Duration `json:"retry_after,omitempty"`
 	BusyStatus            int            `json:"busy_status,omitempty"`
 	QuotaStatus           int            `json:"quota_status,omitempty"`
-	QuotaMessage          string         `json:"quota_message,omitempty"`
+	QuotaMessage          *string        `json:"quota_message,omitempty"`
 	RequestBytes          units.ByteSize `json:"request_bytes,omitempty"`
 	ReplyBytes            units.ByteSize `json:"reply_bytes,omitempty"`
 	MetricBytes           units.ByteSize `json:"metric_bytes,omitempty"`
@@ -123,7 +123,9 @@ func (settings Runtime) WithDefaults() Runtime {
 	settings.RetryAfter = cmp.Or(settings.RetryAfter, units.Duration(time.Second))
 	settings.BusyStatus = cmp.Or(settings.BusyStatus, http.StatusServiceUnavailable)
 	settings.QuotaStatus = cmp.Or(settings.QuotaStatus, http.StatusPaymentRequired)
-	settings.QuotaMessage = cmp.Or(settings.QuotaMessage, defaultMessages.QuotaMessage)
+	if settings.QuotaMessage == nil {
+		settings.QuotaMessage = new(defaultMessages.QuotaMessage)
+	}
 	settings.RequestBytes = cmp.Or(settings.RequestBytes, maxRequestSize)
 	settings.ReplyBytes = cmp.Or(settings.ReplyBytes, maxRequestSize)
 	settings.MetricBytes = cmp.Or(settings.MetricBytes, maxMetricSize)
@@ -203,8 +205,8 @@ func (settings Runtime) Validate() error {
 		return errors.New("runtime.quota_status must be 402 or 429")
 	}
 
-	if strings.TrimSpace(settings.QuotaMessage) == "" {
-		return errors.New("runtime.quota_message must be nonblank")
+	if *settings.QuotaMessage != "" && strings.TrimSpace(*settings.QuotaMessage) == "" {
+		return errors.New("runtime.quota_message must be empty or contain non-whitespace text")
 	}
 
 	if settings.OllamaBinary != "" && !filepath.IsAbs(settings.OllamaBinary) {

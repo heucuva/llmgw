@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -3087,7 +3088,7 @@ func TestProviderRateLimit(t *testing.T) {
 }
 
 func TestQuotaSettings(t *testing.T) {
-	for _, settings := range []Runtime{{QuotaStatus: http.StatusBadGateway}, {QuotaMessage: " "}} {
+	for _, settings := range []Runtime{{QuotaStatus: http.StatusBadGateway}, {QuotaMessage: new(" ")}} {
 		if settings.Validate() == nil {
 			t.Fatal("accepted invalid quota settings")
 		}
@@ -3095,7 +3096,8 @@ func TestQuotaSettings(t *testing.T) {
 
 	config := DefaultConfig()
 	config.Runtime.QuotaStatus = http.StatusTooManyRequests
-	config.Runtime.QuotaMessage = "Contact the billing team."
+	const message = "Contact the billing team."
+	config.Runtime.QuotaMessage = new(message)
 	if err := config.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -3104,14 +3106,42 @@ func TestQuotaSettings(t *testing.T) {
 	out := httptest.NewRecorder()
 	activity := requestLog{ResponseWriter: out}
 	gateway.writeRouteError(&activity, http.StatusBadGateway, errInsufficientQuota)
-	if out.Code != http.StatusTooManyRequests || out.Header().Get("Retry-After") != "" || !strings.Contains(out.Body.String(), config.Runtime.QuotaMessage) || !strings.Contains(out.Body.String(), `"retryable":false`) {
+	if out.Code != http.StatusTooManyRequests || out.Header().Get("Retry-After") != "" || !strings.Contains(out.Body.String(), message) || !strings.Contains(out.Body.String(), `"retryable":false`) {
 		t.Fatalf("invalid quota compatibility response: %d %s", out.Code, out.Body.String())
 	}
 
 	stream := httptest.NewRecorder()
 	gateway.planStreamError(&requestLog{ResponseWriter: stream}, ResponsesAPI, http.StatusBadGateway, errInsufficientQuota)
-	if !strings.Contains(stream.Body.String(), config.Runtime.QuotaMessage) || !strings.Contains(stream.Body.String(), `"code":"insufficient_quota"`) {
+	if !strings.Contains(stream.Body.String(), message) || !strings.Contains(stream.Body.String(), `"code":"insufficient_quota"`) {
 		t.Fatal("missing quota override in stream", stream.Body.String())
+	}
+}
+
+func TestCompactQuotaMessage(t *testing.T) {
+	config := DefaultConfig()
+	config.Runtime.QuotaMessage = new("")
+	path := filepath.Join(t.TempDir(), "compact.yaml")
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gateway := router{workers: newPool(loaded)}
+	out := httptest.NewRecorder()
+	gateway.writeRouteError(&requestLog{ResponseWriter: out}, http.StatusBadGateway, errInsufficientQuota)
+	if out.Code != http.StatusPaymentRequired {
+		t.Fatalf("unexpected quota status: %d", out.Code)
+	}
+
+	stream := httptest.NewRecorder()
+	gateway.planStreamError(&requestLog{ResponseWriter: stream}, ResponsesAPI, http.StatusBadGateway, errInsufficientQuota)
+	for _, body := range []string{out.Body.String(), stream.Body.String()} {
+		if !strings.Contains(body, `"message":""`) || strings.Count(body, `"code":"insufficient_quota"`) != 1 || !strings.Contains(body, `"retryable":false`) {
+			t.Errorf("expected one compact quota error: %s", body)
+		}
 	}
 }
 

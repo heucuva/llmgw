@@ -613,7 +613,7 @@ func (settings Runtime) quotaError() map[string]any {
 		"type":      quotaCode,
 		"code":      quotaCode,
 		"retryable": false,
-		"message":   settings.QuotaMessage,
+		"message":   *settings.QuotaMessage,
 	}
 }
 

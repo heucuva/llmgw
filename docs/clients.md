@@ -140,6 +140,12 @@ Check `error.code`, not the message or status alone. Some installations use
 `runtime.quota_status: 429`. Stop automatic retries and alert the operator;
 changing the listener key or retrying immediately will not replenish credits.
 
+If a client such as VS Code repeats the server explanation in its error
+details, set `runtime.quota_message: ""`. The gateway sends an empty
+`message` string and keeps the status, `code` and `retryable` fields intact.
+This affects all clients using the profile. Omit the setting to restore the
+default explanation.
+
 Once planner progress has started, HTTP `200` is already committed. Read the
 terminal SSE error instead: Chat sends `data: {"error":{...}}` with
 `error.code`, while Responses sends `event: error` with `type: "error"` and

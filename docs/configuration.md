@@ -260,7 +260,7 @@ planner:
 | `progress_interval` | `5s` between [agent progress](clients.md#agent-progress) events, minimum `1s`. Applies to new subscriptions. Each connection lasts at most `request_timeout`. |
 | `busy_status` | HTTP `503` for unavailable gateway capacity. Set to `429` only for clients that require it. |
 | `quota_status` | HTTP `402` for [exhausted provider credits](clients.md#provider-credits). Set to `429` for OpenAI status compatibility. The error code remains `insufficient_quota`. |
-| `quota_message` | Nonblank client-facing explanation of the upstream credit or billing limit. Applies to JSON replies and terminal planner stream errors. |
+| `quota_message` | Explanation of the upstream credit or billing limit in JSON replies and terminal planner stream errors. Omit for the default text. Set to `""` for [clients that display their own quota warning](clients.md#provider-credits). |
 | `header_timeout`, `read_timeout`, `idle_timeout`, `header_bytes` | 5s, 1m, 2m, 1 MiB for local HTTP servers. |
 | `request_bytes`, `reply_bytes`, `event_bytes` | 16 MiB each for incoming inference, buffered planner/worker generations and CLI input events/status. |
 | `metric_bytes`, `count_bytes`, `error_bytes` | 1 MiB inspection window, 4096-byte token count response, 16 KiB diagnostic input. |

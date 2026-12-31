@@ -104,6 +104,35 @@ set `pricing_provider: openai` on the model or its `model_templates` entry
 to select that catalog explicitly. This does not change the destination,
 credentials or inference protocol.
 
+For [Amazon Bedrock](https://aws.amazon.com/bedrock/pricing/), set
+`pricing_provider: bedrock` explicitly. The catalog uses exact upstream
+`model` values, not local registration names. For example, `gpt-6.3-astra`
+uses the same prices as the `global.openai.gpt-6.3-astra` inference profile,
+while `openai.gpt-6.3-astra` uses US in-region prices. Keep the ID your
+endpoint accepts. The catalog does not add or remove region prefixes.
+See the [Bedrock pricing guide](../internal/gateway/pricing/bedrock.md)
+for model IDs, regional and long-context rates, and example costs.
+
+The Bedrock catalog also includes gateway aliases that are not AWS model
+IDs. These use public standard token prices from [Fireworks](https://fireworks.ai/pricing),
+[Together](https://www.together.ai/pricing) (`-together`),
+[Google Cloud](https://cloud.google.com/vertex-ai/generative-ai/pricing) (Gemini Global)
+and [BytePlus](https://docs.byteplus.com/en/docs/ModelArk/1544106) (dated DeepSeek Pro and GLM 5.2).
+These estimates exclude promotional credits and are not verified AWS or
+gateway contract rates. For example, `glm-5.3`, `glm-5.3-together` and
+`glm-5.3-bedrock` select distinct prices.
+
+For `gemini-3.1-pro-preview`, add this override under `costs` to apply
+Google's 200,000-token threshold independently of the catalog's 272,000-token
+GPT threshold. Only include it when that ID is registered.
+
+```yaml
+long_context:
+  above_input_tokens: 200000
+  per_million:
+    gemini-3.1-pro-preview: {input: 4.00, cached_input: 0.40, output: 18.00}
+```
+
 The source catalogs in `internal/gateway/pricing/` are embedded and also
 shipped in `pricing/` beside the executable. Installed files replace the
 corresponding embedded provider in full. A standalone executable uses its

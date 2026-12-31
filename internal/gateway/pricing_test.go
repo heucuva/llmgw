@@ -3,6 +3,7 @@ package gateway
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -84,6 +85,76 @@ func TestProviderPricing(t *testing.T) {
 	config.Costs.PerMillion = map[string]TokenRates{"first": {Input: new(0.0)}, "gpt-6-luna": {Input: new(3.0)}}
 	check("first", 300000, 0)
 	check("second", 300000, 3)
+}
+
+func TestBedrockPricing(t *testing.T) {
+	catalog, err := loadPricing(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prices, ok := catalog.lookup("bedrock", "")
+	if !ok || prices.LongContext == nil || prices.LongContext.AboveInputTokens != 272000 {
+		t.Fatal("missing embedded Bedrock pricing or unexpected long-context threshold")
+	}
+	for _, model := range []struct {
+		upstream string
+		bedrock  string
+		long     bool
+	}{
+		{"glm-5.3-bedrock", "global.zai.glm-5.3", false},
+		{"glm-5.4-bedrock", "global.zai.glm-5.4", false},
+		{"gpt-5.6-luna", "global.openai.gpt-5.6-luna", true},
+		{"gpt-5.6-sol", "global.openai.gpt-5.6-sol", true},
+		{"gpt-6-luna", "global.openai.gpt-6-luna", true},
+		{"gpt-6.1-sol", "global.openai.gpt-6.1-sol", true},
+		{"gpt-6.1-terra", "global.openai.gpt-6.1-terra", true},
+		{"gpt-6.2-astra", "global.openai.gpt-6.2-astra", true},
+		{"gpt-6.2-sol", "global.openai.gpt-6.2-sol", true},
+		{"gpt-6.3-astra", "global.openai.gpt-6.3-astra", true},
+		{"gpt-oss-20b", "openai.gpt-oss-20b-1:0", false},
+		{"grok-4.7", "global.xai.grok-4.7", false},
+		{"kimi-k3-bedrock", "global.moonshotai.kimi-k3", false},
+	} {
+		standard := prices.PerMillion[model.bedrock]
+		if standard.Input == nil || standard.Output == nil || !reflect.DeepEqual(standard, prices.PerMillion[model.upstream]) {
+			t.Errorf("standard rates for %q must match %q", model.upstream, model.bedrock)
+		}
+		long, nativeOK := prices.LongContext.PerMillion[model.bedrock]
+		alias, aliasOK := prices.LongContext.PerMillion[model.upstream]
+		if nativeOK != model.long || aliasOK != model.long || !reflect.DeepEqual(long, alias) {
+			t.Errorf("long-context rates for %q must match %q", model.upstream, model.bedrock)
+		}
+	}
+
+	for _, id := range []string{
+		"openai.gpt-5.6-luna", "openai.gpt-5.6-sol", "openai.gpt-5.6-terra",
+		"openai.gpt-6-astra", "openai.gpt-6-luna", "openai.gpt-6-sol",
+		"openai.gpt-6.1-sol", "openai.gpt-6.1-terra", "openai.gpt-6.2-astra",
+		"openai.gpt-6.2-sol", "openai.gpt-6.3-astra",
+	} {
+		for _, cards := range []map[string]TokenRates{prices.PerMillion, prices.LongContext.PerMillion} {
+			regional, global := cards[id], cards["global."+id]
+			if regional.Input == nil || regional.Output == nil || global.Input == nil || global.Output == nil || reflect.DeepEqual(regional, global) {
+				t.Errorf("expected separate regional and global rates for %q", id)
+			}
+		}
+	}
+	if llama := prices.PerMillion["meta.llama3-3-70b-instruct-v1:0"]; llama.Input == nil || llama.Output == nil {
+		t.Error("missing regional Llama 3.3 70B rates")
+	}
+
+	for _, id := range []string{
+		"kimi-k3.1-pro", "kimi-k3.1-pro-together", "kimi-k3", "kimi-k3-together",
+		"gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash", "gemini-3.1-pro-preview",
+		"deepseek-v4-1-flash-1214", "deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1017-together",
+		"deepseek-v4.1-flash", "deepseek-v4.1-flash-together", "deepseek-v4-pro-ga-260813",
+		"glm-5.3", "glm-5.3-together", "glm-5.3-flash", "glm-5.3-flash-together", "glm-5-2-260617", "minimax-m4",
+	} {
+		rates := prices.PerMillion[id]
+		if rates.Input == nil || rates.CachedInput == nil || rates.Output == nil || *rates.Input <= 0 || *rates.CachedInput <= 0 || *rates.Output <= 0 {
+			t.Errorf("missing gateway input, cached input or output price for %q", id)
+		}
+	}
 }
 
 func TestInstalledPricingOverrides(t *testing.T) {

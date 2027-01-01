@@ -343,6 +343,7 @@ listener_access:
 | `sessions:write` | With `sessions:read`, manage private sessions. Sending a text turn also requires `chat`. |
 | `sessions:share` | With read and write access, propose and apply independently approved [read-only snapshots](sessions.md#read-only-snapshots). |
 | `sessions:detach` | With session read, write and chat, explicitly request a [bounded send after disconnect](sessions.md#detached-turns). |
+| `sessions:queue` | With read, write, chat and detach, submit or confirm a [queued detached turn](sessions.md#queued-detached-turns). Owner read access permits private review; cancellation also needs write access. |
 | `sessions:transfer` | With read, export an [encrypted conversation](sessions.md#encrypted-transfers); import also needs write and the original vault and owner link. |
 | `sessions:delegate` | With read, write, chat and detach, explicitly start an [isolated child task](sessions.md#delegated-tasks) on an allowed agent. |
 | `memory:read` | List, search and read the owner's [private notes](sessions.md#private-notes) when enabled. Does not grant conversation access. |

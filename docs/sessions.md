@@ -198,13 +198,15 @@ permits continued inference and potential provider charges after disconnect.
 HTTP 202 includes a `Location` such as `/v1/sessions/ID/turns/client-2`.
 
 - `GET` that location using a current owner key with read access. HTTP 202
-  means running, 200 returns a committed turn and current ETag, and 404
-  means no accessible running or saved turn. This includes failed and
+  includes `running`, `queued` or `held` as the `state`. HTTP 200 returns
+  a committed turn and current ETag. HTTP 404 means no accessible pending,
+  running or saved turn. This includes failed and
   canceled sends. A missing turn does not prove a provider did not bill it.
 - `DELETE` that location with owner read and write access to cancel. HTTP 204
   signals cancellation. A committed turn returns 409 and is not deleted.
 - HTTP 429 on admission indicates the request allowance or detached capacity
-  is exhausted. Each session still admits at most one running turn.
+  is exhausted, or earlier turns are waiting. A session admits only one
+  waiting, held or running turn at a time.
 
 The earliest of `runtime.request_timeout`, session expiry and submitting-key
 expiry bounds generation. Profile reload drains admitted work; shutdown
@@ -215,8 +217,9 @@ revision before committing an answer.
 
 `GET /v1/sessions/ID/task` with owner read access returns the latest detached
 turn's `id`, `started_at`, `updated_at` and `state`. It returns 404 if there
-is no accessible receipt. States are `running`, `completed`, `failed`,
-`timed_out`, `canceled` and `interrupted`. Use the turn URL for the answer.
+is no accessible receipt. States are `queued`, `held`, `running`, `completed`,
+`failed`, `timed_out`, `canceled` and `interrupted`. `started_at` records
+admission, not necessarily provider dispatch. Use the turn URL for the answer.
 The receipt holds no prompt, partial reply or provider error. Saving it
 uses encrypted storage quota but does not change the conversation ETag or
 extend the idle lifetime. Admission must save the receipt before dispatch.
@@ -227,6 +230,65 @@ clear the receipt. Forking and single-session transfers exclude it. Data
 backups include it: the next listener startup marks any stranded `running`
 receipts `interrupted`, including after restore. An interruption does not
 prove a provider did not bill the request. No work is automatically replayed.
+
+### Queued detached turns
+
+To let a detached send wait for a slot, merge these settings into the
+[session configuration](#enable-sessions) and restart:
+
+```yaml
+sessions:
+  max_detached: 2
+  detached_queue:
+    max_waiting: 8
+    max_per_owner: 2
+listener_access:
+  users:
+    alice: [chat, sessions:read, sessions:write, sessions:detach, sessions:queue]
+```
+
+Send this body to `POST /v1/sessions/ID/turns` with the conversation's
+current `If-Match`:
+
+```json
+{"id":"outline","user":"Expand the outline","detach":true,"queue":true}
+```
+
+HTTP 202 returns `running` if a slot is free and nobody is waiting, or
+`queued` otherwise. **A queued turn can incur charges after disconnect.**
+The normal listener allowance applies at submission and confirmation. The
+gateway checks the submitting key, owner, agent and agent allowance before
+dispatch. A rate-limited agent at the front waits for its allowance. New
+detached sends and child tasks cannot jump the line. Without `queue: true`
+they return 429 instead of waiting. Child tasks cannot opt into this queue.
+
+Both `queued` and `held` prompts count toward the global and per-owner
+waiting limits (429 when full) and encrypted storage quota (507 when full).
+Neither extends the session lifetime. Other turns and metadata edits return
+409 while a prompt is pending. Editing a draft does not change the submitted
+text. A successful send clears only the exact submitted draft revision.
+
+**Review before sending again.** On restart, restore or a routing reload,
+unstarted turns become `held`. If the original key has expired or been
+revoked when checked for dispatch, the turn is also held. Held turns skip
+the dispatch line until confirmed. Using the `Location` from the 202 response:
+
+1. `GET LOCATION/pending` with owner read access to review `id`, `state`
+   and `user`. The response has a separate quoted review `ETag`. The turn
+   status URL and task receipt never expose the waiting prompt.
+2. To authorize a **held** turn, `POST LOCATION/confirm` with an empty body
+   and the review `ETag` in `If-Match`. Use a current key for the same owner
+   with all five scopes above. A stale or missing review tag returns 412.
+   HTTP 202 puts the turn at the back of the queue under the confirming key.
+3. To discard the prompt instead, `DELETE LOCATION` with owner read and
+   write access. The receipt becomes `canceled`. Disabling `detached_queue`
+   preserves review and cancellation but prevents submission and confirmation.
+
+Waiting text is encrypted separately from the transcript in the assistant
+snapshot. It is included in backups but not searches, forks, shares or
+single-session transfers. Reset, deletion, expiry and ownership relinking
+remove it. Before dispatch, the gateway replaces the waiting prompt with
+a `running` receipt in one transaction. An interrupted send is never retried.
 
 ## Delegated tasks
 

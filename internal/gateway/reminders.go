@@ -179,22 +179,37 @@ func (index sessionIndex) scheduleReminders(policy ReminderPolicy, now time.Time
 	return next, changed
 }
 
-type reminderWorker struct {
+type assistantWorker struct {
 	wake   chan struct{}
 	cancel context.CancelFunc
 	done   chan struct{}
 }
 
-func (worker *reminderWorker) reschedule() {
+func newAssistantWorker() (*assistantWorker, context.Context) {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &assistantWorker{wake: make(chan struct{}, 1), cancel: cancel, done: make(chan struct{})}, ctx
+}
+
+func (worker *assistantWorker) stop() {
+	if worker != nil {
+		worker.cancel()
+		<-worker.done
+	}
+}
+
+func (worker *assistantWorker) reschedule() {
+	if worker == nil {
+		return
+	}
+
 	select {
 	case worker.wake <- struct{}{}:
 	default:
 	}
 }
 
-func startReminderWorker(policy SessionPolicy, store *apikey.AssistantStore, logger *log.Logger, next time.Time) *reminderWorker {
-	ctx, cancel := context.WithCancel(context.Background())
-	worker := &reminderWorker{wake: make(chan struct{}, 1), cancel: cancel, done: make(chan struct{})}
+func startReminderWorker(policy SessionPolicy, store *apikey.AssistantStore, logger *log.Logger, next time.Time) *assistantWorker {
+	worker, ctx := newAssistantWorker()
 	go func() {
 		defer close(worker.done)
 		for {

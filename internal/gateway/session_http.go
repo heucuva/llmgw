@@ -208,6 +208,10 @@ func (handler *Handler) serveSession(out http.ResponseWriter, req *http.Request)
 				return false, errChildReadOnly
 			}
 
+			if session.Pending != nil && req.Method == http.MethodPatch && !patch.Reset {
+				return false, errTurnConflict
+			}
+
 			if req.Method == http.MethodDelete || patch.Reset {
 				removed := append(index.removeChildren(id), id)
 				handler.mu.Lock()
@@ -277,6 +281,7 @@ func (handler *Handler) serveSession(out http.ResponseWriter, req *http.Request)
 			if patch.Reset {
 				index.Sessions[id].Draft = nil
 				index.Sessions[id].Receipt = nil
+				index.Sessions[id].Pending = nil
 			}
 		}
 
@@ -290,6 +295,10 @@ func (handler *Handler) serveSession(out http.ResponseWriter, req *http.Request)
 
 	for _, flight := range canceled {
 		flight.cancel()
+	}
+
+	if req.Method == http.MethodDelete || patch.Reset {
+		handler.queue.reschedule()
 	}
 
 	if revision != "" {

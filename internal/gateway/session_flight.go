@@ -25,7 +25,7 @@ type sessionFlight struct {
 	done        chan struct{}
 }
 
-func (handler *Handler) claimSessionTurn(ctx context.Context, entry apikey.Entry, chat conversation, turn, draft string, detached bool) (*sessionFlight, error) {
+func (handler *Handler) claimSessionTurn(ctx context.Context, entry apikey.Entry, chat conversation, turn, draft string, detached, waitingAhead bool) (*sessionFlight, error) {
 	if err := handler.router.checkAgent(chat, entry.Username); err != nil {
 		return nil, err
 	}
@@ -36,7 +36,7 @@ func (handler *Handler) claimSessionTurn(ctx context.Context, entry apikey.Entry
 		return nil, errTurnConflict
 	}
 
-	if detached && handler.detached >= handler.config.Sessions.MaxDetached {
+	if detached && (waitingAhead || handler.detached >= handler.config.Sessions.MaxDetached) {
 		return nil, errDetachedLimit
 	}
 
@@ -76,6 +76,7 @@ func (handler *Handler) releaseSessionTurn(id string, flight *sessionFlight) {
 	handler.mu.Unlock()
 	if flight.detached {
 		handler.finishRequest()
+		handler.queue.reschedule()
 	}
 
 	close(flight.done)
@@ -163,10 +164,10 @@ func (handler *Handler) commitSessionTurn(flight *sessionFlight, entry apikey.En
 	})
 }
 
-func writeRunningTurn(out http.ResponseWriter, id string) {
+func writeAcceptedTurn(out http.ResponseWriter, id string, state taskState) {
 	out.Header().Set("Content-Type", "application/json")
 	out.WriteHeader(http.StatusAccepted)
-	json.NewEncoder(out).Encode(map[string]string{"id": id, "state": "running"})
+	json.NewEncoder(out).Encode(map[string]string{"id": id, "state": taskNames[state]})
 }
 
 func (handler *Handler) sessionTurnStatus(out http.ResponseWriter, req *http.Request) {
@@ -179,6 +180,7 @@ func (handler *Handler) sessionTurnStatus(out http.ResponseWriter, req *http.Req
 	id, turn := req.PathValue("id"), req.PathValue("turn")
 	var saved sessionTurn
 	var revision string
+	state := taskRunning
 	err := handler.withSessions(entry, func(index sessionIndex, owner string, now time.Time, policy SessionPolicy) (bool, error) {
 		session := index.Sessions[id]
 		if session == nil || session.Owner != owner || session.Username != entry.Username {
@@ -194,6 +196,17 @@ func (handler *Handler) sessionTurnStatus(out http.ResponseWriter, req *http.Req
 				saved, revision = item, session.Conversation.Revision
 				return false, nil
 			}
+		}
+
+		if session.Pending != nil && session.Receipt.ID == turn {
+			state = session.Receipt.State
+			if req.Method == http.MethodDelete {
+				session.Pending = nil
+				session.Receipt.finish(taskCanceled, now)
+				return true, nil
+			}
+
+			return false, nil
 		}
 
 		handler.mu.Lock()
@@ -215,10 +228,14 @@ func (handler *Handler) sessionTurnStatus(out http.ResponseWriter, req *http.Req
 	case err != nil:
 		sessionError(out, err)
 	case req.Method == http.MethodDelete:
+		if state == taskQueued {
+			handler.queue.reschedule()
+		}
+
 		out.WriteHeader(http.StatusNoContent)
 	case saved.ID != "":
 		writeSessionTurn(out, revision, saved)
 	default:
-		writeRunningTurn(out, turn)
+		writeAcceptedTurn(out, turn, state)
 	}
 }

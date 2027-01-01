@@ -170,7 +170,7 @@ func (handler *Handler) sessionOpenAI(out http.ResponseWriter, req *http.Request
 			return false, errSessionChanged
 		}
 
-		if chat.Archived {
+		if chat.Archived || session.Pending != nil {
 			return false, errTurnConflict
 		}
 
@@ -179,7 +179,7 @@ func (handler *Handler) sessionOpenAI(out http.ResponseWriter, req *http.Request
 		}
 
 		var claimErr error
-		flight, claimErr = handler.claimSessionTurn(req.Context(), entry, chat, turn.ID, "", false)
+		flight, claimErr = handler.claimSessionTurn(req.Context(), entry, chat, turn.ID, "", false, false)
 		return false, claimErr
 	})
 	if flight != nil {

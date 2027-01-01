@@ -26,6 +26,7 @@ const (
 	scopeSessionWrite    = "sessions:write"
 	scopeSessionShare    = "sessions:share"
 	scopeSessionDetach   = "sessions:detach"
+	scopeSessionQueue    = "sessions:queue"
 	scopeSessionTransfer = "sessions:transfer"
 	scopeSessionDelegate = "sessions:delegate"
 	scopeMemoryRead      = "memory:read"
@@ -88,7 +89,7 @@ func (config Config) listenerPermissions() (listenerPermissions, error) {
 		for _, scope := range scopes {
 			switch scope {
 			case scopeChat, scopeEmbeddings, scopeModels, scopeStatus, scopeProgress, scopeCache, scopeKeys, scopeRun, scopeWrite, scopeApprove,
-				scopeSessionRead, scopeSessionWrite, scopeSessionShare, scopeSessionDetach, scopeSessionTransfer, scopeSessionDelegate,
+				scopeSessionRead, scopeSessionWrite, scopeSessionShare, scopeSessionDetach, scopeSessionQueue, scopeSessionTransfer, scopeSessionDelegate,
 				scopeMemoryRead, scopeMemoryWrite, scopeReminderRead, scopeReminderWrite, scopeAttachmentRead, scopeAttachmentWrite,
 				scopeControlRead, scopeWebChatLogin, scopeToolsRead, scopeToolsInvoke, scopeMCPRead, scopeAgentCardsRead, scopeResearchRead,
 				scopeNotifyPair, scopeNotifySend, scopeHealth:

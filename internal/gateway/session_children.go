@@ -138,6 +138,10 @@ func (handler *Handler) delegateSession(out http.ResponseWriter, req *http.Reque
 			return false, errChildLimit
 		}
 
+		if index.nextQueued() != nil {
+			return false, errDetachedLimit
+		}
+
 		child.Created = now
 		child.touch(now, policy)
 		child.Expires = chat.Expires
@@ -146,7 +150,7 @@ func (handler *Handler) delegateSession(out http.ResponseWriter, req *http.Reque
 		}
 
 		var claimErr error
-		flight, claimErr = handler.claimSessionTurn(req.Context(), entry, child, input.ID, "", true)
+		flight, claimErr = handler.claimSessionTurn(req.Context(), entry, child, input.ID, "", true, false)
 		if claimErr != nil {
 			return false, claimErr
 		}

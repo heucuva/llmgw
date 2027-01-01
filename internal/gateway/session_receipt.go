@@ -18,10 +18,12 @@ const (
 	taskCanceled    taskState = 4
 	taskInterrupted taskState = 5
 	taskTimedOut    taskState = 6
+	taskQueued      taskState = 7
+	taskHeld        taskState = 8
 )
 
 var taskNames = [...]string{taskRunning: "running", taskCompleted: "completed", taskFailed: "failed",
-	taskCanceled: "canceled", taskInterrupted: "interrupted", taskTimedOut: "timed_out"}
+	taskCanceled: "canceled", taskInterrupted: "interrupted", taskTimedOut: "timed_out", taskQueued: "queued", taskHeld: "held"}
 
 type sessionReceipt struct {
 	ID      string    `json:"id"`
@@ -36,7 +38,7 @@ func newSessionReceipt(id string, now time.Time) *sessionReceipt {
 }
 
 func (receipt *sessionReceipt) valid(turns map[string]bool) bool {
-	return apikey.ValidName(receipt.ID) && receipt.State >= taskRunning && receipt.State <= taskTimedOut &&
+	return apikey.ValidName(receipt.ID) && receipt.State >= taskRunning && receipt.State <= taskHeld &&
 		!receipt.Started.IsZero() && !receipt.Updated.Before(receipt.Started) &&
 		(receipt.State != taskCompleted || turns[receipt.ID]) && (receipt.State != taskRunning || !turns[receipt.ID])
 }
@@ -56,9 +58,11 @@ func (session *storedSession) runningTask(flight *sessionFlight) bool {
 func (policy SessionPolicy) recoverTasks(store *apikey.AssistantStore) (time.Time, error) {
 	var next time.Time
 	err := policy.access(store, func(index sessionIndex, now time.Time) (bool, error) {
-		changed := false
+		changed := index.holdPending(now)
 		if reminders := policy.Reminders; reminders != nil && reminders.MinInterval > 0 {
-			next, changed = index.scheduleReminders(*reminders, now)
+			var due bool
+			next, due = index.scheduleReminders(*reminders, now)
+			changed = changed || due
 		}
 
 		for _, session := range index.Sessions {

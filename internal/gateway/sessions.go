@@ -15,16 +15,17 @@ import (
 const sessionFormat = 1
 
 type SessionPolicy struct {
-	WebChat               *WebChatPolicy    `json:"webchat,omitempty"`
-	MaxControlConnections int               `json:"max_control_connections,omitempty"`
-	Memory                *MemoryPolicy     `json:"memory,omitempty"`
-	Reminders             *ReminderPolicy   `json:"reminders,omitempty"`
-	Attachments           *AttachmentPolicy `json:"attachments,omitempty"`
-	MaxChildren           int               `json:"max_children,omitempty"`
-	MaxDetached           int               `json:"max_detached,omitempty"`
-	IdleTTL               units.Duration    `json:"idle_ttl"`
-	QuotaBytes            units.ByteSize    `json:"quota_bytes"`
-	Sharing               *SnapshotPolicy   `json:"sharing,omitempty"`
+	WebChat               *WebChatPolicy       `json:"webchat,omitempty"`
+	MaxControlConnections int                  `json:"max_control_connections,omitempty"`
+	Memory                *MemoryPolicy        `json:"memory,omitempty"`
+	Reminders             *ReminderPolicy      `json:"reminders,omitempty"`
+	Attachments           *AttachmentPolicy    `json:"attachments,omitempty"`
+	MaxChildren           int                  `json:"max_children,omitempty"`
+	MaxDetached           int                  `json:"max_detached,omitempty"`
+	DetachedQueue         *DetachedQueuePolicy `json:"detached_queue,omitempty"`
+	IdleTTL               units.Duration       `json:"idle_ttl"`
+	QuotaBytes            units.ByteSize       `json:"quota_bytes"`
+	Sharing               *SnapshotPolicy      `json:"sharing,omitempty"`
 }
 
 type sessionIndex struct {
@@ -37,6 +38,7 @@ type sessionIndex struct {
 
 type storedSession struct {
 	Receipt      *sessionReceipt `json:"receipt,omitempty"`
+	Pending      *pendingTurn    `json:"pending,omitempty"`
 	ResponseID   string          `json:"response_id,omitempty"`
 	Draft        *sessionDraft   `json:"draft,omitempty"`
 	Owner        string          `json:"owner"`
@@ -95,6 +97,11 @@ func (policy SessionPolicy) validate() error {
 	const minimumSnapshot = 128
 	if policy.MaxDetached < 0 {
 		return errors.New("sessions.max_detached must be nonnegative")
+	}
+
+	if queue := policy.DetachedQueue; queue != nil && (policy.MaxDetached == 0 ||
+		queue.MaxWaiting < 1 || queue.MaxPerOwner < 1 || queue.MaxPerOwner > queue.MaxWaiting) {
+		return errors.New("sessions.detached_queue requires positive max_detached and positive max_per_owner <= max_waiting")
 	}
 
 	if policy.IdleTTL <= 0 || policy.QuotaBytes < minimumSnapshot || policy.QuotaBytes >= math.MaxInt {
@@ -194,6 +201,10 @@ func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bo
 
 		if receipt := session.Receipt; receipt != nil && !receipt.valid(seen) {
 			return sessionIndex{}, false, errors.New("invalid detached session receipt")
+		}
+
+		if !session.validPending(seen) {
+			return sessionIndex{}, false, errors.New("invalid pending session turn")
 		}
 
 		if expires := chat.Updated.Add(time.Duration(policy.IdleTTL)); expires.Before(chat.Expires) {

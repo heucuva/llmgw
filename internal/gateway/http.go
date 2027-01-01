@@ -245,7 +245,8 @@ type router struct {
 type Handler struct {
 	http.Handler
 	sessionLock   io.Closer
-	reminders     *reminderWorker
+	reminders     *assistantWorker
+	queue         *assistantWorker
 	webchat       *webChatAccess
 	tools         *managedRuntime
 	research      *researchFetcher
@@ -266,10 +267,8 @@ type Handler struct {
 
 func (handler *Handler) Close() error {
 	handler.stopSessionTurns()
-	if handler.reminders != nil {
-		handler.reminders.cancel()
-		<-handler.reminders.done
-	}
+	handler.queue.stop()
+	handler.reminders.stop()
 
 	err := handler.documents.Close()
 	if handler.tools != nil {
@@ -548,6 +547,14 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 			register("POST /v1/sessions/{id}/turns", scopeSessionRead, api.permissions.require(scopeSessionWrite, turn))
 			register("GET /v1/sessions/{id}/turns/{turn}", scopeSessionRead, handler.sessionTurnStatus)
 			register("DELETE /v1/sessions/{id}/turns/{turn}", scopeSessionRead, api.permissions.require(scopeSessionWrite, handler.sessionTurnStatus))
+			register("GET /v1/sessions/{id}/turns/{turn}/pending", scopeSessionRead, handler.pendingSessionTurn)
+			if config.Sessions.DetachedQueue != nil {
+				confirm := api.permissions.require(scopeChat, handler.pendingSessionTurn)
+				confirm = api.permissions.require(scopeSessionDetach, confirm)
+				confirm = api.permissions.require(scopeSessionQueue, confirm)
+				register("POST /v1/sessions/{id}/turns/{turn}/confirm", scopeSessionRead, api.permissions.require(scopeSessionWrite, confirm))
+			}
+
 			if config.Sessions.Sharing != nil {
 				share := api.permissions.require(scopeSessionShare, handler.shareSession)
 				register("POST /v1/sessions/{id}/shares/{recipient}", scopeSessionRead, api.permissions.require(scopeSessionWrite, share))
@@ -617,6 +624,12 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 
 		if reminders := config.Sessions.Reminders; reminders != nil && reminders.MinInterval > 0 {
 			handler.reminders = startReminderWorker(*config.Sessions, options.Assistant, options.Logger, nextReminder)
+		}
+
+		if config.Sessions.DetachedQueue != nil {
+			worker, ctx := newAssistantWorker()
+			handler.queue = worker
+			go handler.runTurnQueue(ctx)
 		}
 	}
 

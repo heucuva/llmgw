@@ -140,6 +140,7 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 		ID            string `json:"id"`
 		User          string `json:"user"`
 		Detach        bool   `json:"detach"`
+		Queue         bool   `json:"queue"`
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(out, req.Body, int64(handler.router.workers.runtime.RequestBytes)))
 	if err != nil {
@@ -150,6 +151,16 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 	defer clear(data)
 	if codec.Decode(data, &input) != nil || !apikey.ValidName(input.ID) || strings.TrimSpace(input.User) == "" {
 		writeError(out, http.StatusBadRequest, "expected a turn id and user text")
+		return
+	}
+
+	if input.Queue && !input.Detach {
+		writeError(out, http.StatusBadRequest, "queue requires an explicit detached turn")
+		return
+	}
+
+	if input.Queue && (handler.queue == nil || !handler.router.permissions.allows(entry.Username, scopeSessionQueue)) {
+		writeError(out, http.StatusForbidden, "queued session turns are not enabled for this user")
 		return
 	}
 
@@ -194,12 +205,19 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 			return false, errDraftChanged
 		}
 
-		if chat.Archived {
+		if chat.Archived || session.Pending != nil {
 			return false, errTurnConflict
 		}
 
 		var claimErr error
-		flight, claimErr = handler.claimSessionTurn(req.Context(), entry, chat, turn.ID, input.DraftRevision, input.Detach)
+		waitingAhead := input.Detach && handler.queue != nil && index.nextQueued() != nil
+		flight, claimErr = handler.claimSessionTurn(req.Context(), entry, chat, turn.ID, input.DraftRevision, input.Detach, waitingAhead)
+		if input.Queue && errors.Is(claimErr, errDetachedLimit) {
+			session.Receipt = newSessionReceipt(turn.ID, now)
+			pending := pendingTurn{User: turn.User, DraftRevision: input.DraftRevision}
+			return true, index.enqueue(session, pending, entry, *policy.DetachedQueue, now)
+		}
+
 		if claimErr != nil || !input.Detach {
 			return false, claimErr
 		}
@@ -228,9 +246,15 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 	}
 
 	if input.Detach {
-		go handler.runDetached(flight, entry, chat, turn)
 		out.Header().Set("Location", "/v1/sessions/"+id+"/turns/"+input.ID)
-		writeRunningTurn(out, input.ID)
+		if flight == nil {
+			handler.queue.reschedule()
+			writeAcceptedTurn(out, input.ID, taskQueued)
+			return
+		}
+
+		go handler.runDetached(flight, entry, chat, turn)
+		writeAcceptedTurn(out, input.ID, taskRunning)
 		return
 	}
 

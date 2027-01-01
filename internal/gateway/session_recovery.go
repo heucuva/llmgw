@@ -83,6 +83,7 @@ func (config Config) RelinkSession(store *apikey.AssistantStore, keys *apikey.St
 					session.Owner = owner
 					session.ResponseID = ""
 					session.Receipt = nil
+					session.Pending = nil
 					session.Draft = nil
 					chat.Revision = rand.Text()
 					return json.Marshal(index)

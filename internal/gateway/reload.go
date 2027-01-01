@@ -197,6 +197,8 @@ func (handler *Handler) endDrain(success bool) {
 	} else {
 		handler.change.State = "failed"
 	}
+
+	handler.queue.reschedule()
 }
 
 type membership struct{ pool, model string }
@@ -290,6 +292,22 @@ func (handler *Handler) replace(next Config, services map[string]*npu.Service) e
 	workers, err := configuredPool(next, services)
 	if err != nil {
 		return err
+	}
+
+	if handler.queue != nil {
+		handler.mu.Lock()
+		drained := handler.drained != nil && handler.active == 0
+		policy, store := *handler.config.Sessions, handler.router.options.Assistant
+		handler.mu.Unlock()
+		if !drained {
+			return fmt.Errorf("gateway is not drained")
+		}
+
+		if err := policy.access(store, func(index sessionIndex, now time.Time) (bool, error) {
+			return index.holdPending(now), nil
+		}); err != nil {
+			return fmt.Errorf("hold queued sessions for reload: %w", err)
+		}
 	}
 
 	handler.mu.Lock()

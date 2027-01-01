@@ -615,8 +615,10 @@ a reload. Invalid or missing files leave the working configuration active.
   relaunch `serve`. The console's own HTTP listener keeps the settings it had
   at process startup. Changing environment variables also requires a new process.
 
-During a drain, accepted inference requests, including streams and queued
-work, finish under their existing limits. New inference receives HTTP 503
+During a drain, accepted inference requests, including streams and work
+waiting in model pools, finish under their existing limits. The gateway
+holds unstarted [detached session turns](sessions.md#queued-detached-turns)
+for owner review before switching pools. New inference receives HTTP 503
 with `Retry-After`. Status, the console and the current login stay available.
 The gateway rechecks the approved revision and prepares replacement workers
 before switching. If the file changes or preparation fails, the previous

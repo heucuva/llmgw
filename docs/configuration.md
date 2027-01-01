@@ -714,6 +714,13 @@ an independent `assistant_vault`, authenticated `api_keys`, `listener_access`,
 a positive `sessions.idle_ttl` and an encrypted `sessions.quota_bytes` limit.
 Configuring a vault does not enroll ordinary inference requests in storage.
 
+Optional [queued detached turns](sessions.md#queued-detached-turns) require
+positive `sessions.max_detached` and `sessions.detached_queue` with positive
+`max_waiting` and `max_per_owner` no larger than `max_waiting`. Both waiting
+and held prompts count. Omit the block to disable queueing. Changes require
+a restart. Only explicitly queued detached sends with `sessions:queue` can
+wait for a slot; this is separate from worker pool queueing.
+
 Optional [private notes](sessions.md#private-notes) require `sessions.memory`
 with positive per-owner `max_notes` and `max_bytes` plus separate listener
 scopes. Session expiry does not apply to notes. Omitting `memory` disables

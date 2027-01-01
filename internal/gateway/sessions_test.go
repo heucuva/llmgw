@@ -850,6 +850,276 @@ func TestSessionDetach(t *testing.T) {
 	}
 }
 
+func TestSessionQueuePolicy(t *testing.T) {
+	config, _ := sessionFixture(t)
+	config.ListenerAccess.Users["alice"] = append(config.ListenerAccess.Users["alice"], scopeSessionDetach, scopeSessionQueue)
+	limits := DetachedQueuePolicy{MaxWaiting: 3, MaxPerOwner: 2}
+	config.Sessions.DetachedQueue = &limits
+	if config.Validate() == nil {
+		t.Fatal("queue enabled without detached slots")
+	}
+
+	config.Sessions.MaxDetached = 1
+	for _, invalid := range []DetachedQueuePolicy{{MaxWaiting: 2}, {MaxPerOwner: 1}, {MaxWaiting: 1, MaxPerOwner: 2}} {
+		config.Sessions.DetachedQueue = &invalid
+		if config.Validate() == nil {
+			t.Fatal("accepted invalid detached queue limits")
+		}
+	}
+
+	config.Sessions.DetachedQueue = &limits
+	for _, ext := range []string{".json", ".yaml"} {
+		path := filepath.Join(t.TempDir(), "profile"+ext)
+		config.ExplicitDefaults = ext == ".yaml"
+		if err := config.Save(path); err != nil {
+			t.Fatal(err)
+		}
+
+		loaded, err := Load(path)
+		if err != nil || loaded.Sessions == nil || loaded.Sessions.DetachedQueue == nil || *loaded.Sessions.DetachedQueue != limits {
+			t.Fatal("lost detached queue policy", err)
+		}
+	}
+}
+
+func TestSessionQueue(t *testing.T) {
+	started := make(chan string, 1)
+	finish := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		if req.URL.Path == "/classify/"+ChatAPI {
+			io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
+			return
+		}
+
+		select {
+		case started <- string(body):
+		case <-req.Context().Done():
+			return
+		}
+
+		select {
+		case <-finish:
+			io.WriteString(out, `{"choices":[{"finish_reason":"stop","message":{"content":"synthetic-answer"}}]}`)
+		case <-req.Context().Done():
+		}
+	}))
+	defer server.Close()
+	fixture := newLibraryFixture(t, scopeSessionDetach, scopeSessionQueue)
+	config, options := fixture.config, fixture.options
+	config.Classification = workloadOnlyConfig().Classification
+	config.Model("classifier").BaseURL = server.URL + "/classify"
+	config.Model(DefaultName).BaseURL = server.URL
+	config.Sessions.MaxDetached = 1
+	config.Sessions.QuotaBytes = 32768
+	config.Sessions.DetachedQueue = &DetachedQueuePolicy{MaxWaiting: 2, MaxPerOwner: 1}
+	config.ListenerAccess.Users["bob"] = config.ListenerAccess.Users["alice"]
+	config.ListenerAccess.Users["other"] = config.ListenerAccess.Users["alice"]
+	config.ListenerAccess.Users["reader"] = []string{scopeSessionRead, scopeSessionWrite, scopeChat, scopeSessionDetach}
+	alice := fixture.issue("alice", "desktop", false)
+	sibling := fixture.issue("alice", "mobile", false)
+	bob := fixture.issue("bob", "desktop", false)
+	other := fixture.issue("other", "desktop", false)
+	reader := fixture.issue("reader", "desktop", false)
+	start := func() *Handler {
+		t.Helper()
+		handler, err := NewWithOptions(config, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return handler
+	}
+	handler := start()
+	defer func() { handler.Close() }()
+	call := func(key, method, path, body, tag string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		out := sessionCall(handler, key, method, path, body, tag)
+		if out.Code != status {
+			t.Fatalf("%s %s: got %d, want %d: %s",
+				method,
+				path,
+				out.Code,
+				status,
+				out.Body)
+		}
+
+		return out
+	}
+	create := func(key string) (string, string) {
+		t.Helper()
+		out := call(key, "POST", "", `{}`, "", 201)
+		var chat conversation
+		if json.Unmarshal(out.Body.Bytes(), &chat) != nil || chat.ID == "" {
+			t.Fatal("missing session ID")
+		}
+
+		return "/" + chat.ID, out.Header().Get("ETag")
+	}
+	await := func(path, prompt string) <-chan struct{} {
+		t.Helper()
+		select {
+		case body := <-started:
+			if !strings.Contains(body, prompt) {
+				t.Fatalf("unexpected dispatch, expected %q", prompt)
+			}
+
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing dispatch of %q", prompt)
+		}
+
+		handler.mu.Lock()
+		defer handler.mu.Unlock()
+		flight := handler.turns[path[1:]]
+		if flight == nil || handler.detached != 1 {
+			t.Fatal("missing detached slot")
+		}
+
+		return flight.done
+	}
+	const (
+		blocker = `{"id":"busy","user":"blocker","detach":true}`
+		first   = `{"id":"send","user":"private-first","detach":true,"queue":true}`
+		second  = `{"id":"send","user":"private-second","detach":true,"queue":true}`
+		turn    = "/turns/send"
+	)
+	a, tagA := create(alice)
+	b, tagB := create(bob)
+	c, tagC := create(other)
+	extra, tagExtra := create(alice)
+	call(reader, "POST", a+"/turns", first, tagA, 403)
+	call(alice, "POST", a+"/turns", `{"id":"send","user":"test","queue":true}`, tagA, 400)
+	call(other, "POST", c+"/turns", blocker, tagC, 202)
+	done := await(c, "blocker")
+	draft := call(alice, "PUT", a+"/draft", `{"user":"private-first"}`, "*", 200).Header().Get("ETag")
+	input := strings.TrimSuffix(first, "}") + `,"draft_revision":` + draft + `}`
+	queued := call(alice, "POST", a+"/turns", input, tagA, 202)
+	if queued.Header().Get("Location") != "/v1/sessions"+a+turn || !strings.Contains(queued.Body.String(), `"state":"queued"`) {
+		t.Fatal("missing queue acknowledgment or location")
+	}
+
+	call(alice, "PUT", a+"/draft", `{"user":"new draft"}`, draft, 200)
+	call(alice, "POST", a+"/turns", first, tagA, 409)
+	call(alice, "PATCH", a, `{"title":"changed"}`, tagA, 409)
+	call(alice, "POST", extra+"/turns", first, tagExtra, 429)
+	call(bob, "POST", b+"/turns", second, tagB, 202)
+	full, fullTag := create(other)
+	call(other, "POST", full+"/turns", first, fullTag, 429)
+	call(bob, "GET", a+turn+"/pending", "", "", 404)
+	call(bob, "DELETE", a+turn, "", "", 404)
+	for _, path := range []string{a, a + "/task", a + turn} {
+		status := 200
+		if path == a+turn {
+			status = 202
+		}
+
+		if strings.Contains(call(sibling, "GET", path, "", "", status).Body.String(), "private-first") {
+			t.Fatal("waiting text leaked outside private review")
+		}
+	}
+
+	archive := filepath.Join(t.TempDir(), "queued")
+	if err := config.Sessions.Backup(options.Assistant, archive); err != nil {
+		t.Fatal(err)
+	}
+
+	finish <- struct{}{}
+	<-done
+	done = await(a, "private-first")
+	call(sibling, "GET", a+turn+"/pending", "", "", 404)
+	finish <- struct{}{}
+	<-done
+	done = await(b, "private-second")
+	if !strings.Contains(call(alice, "GET", a+"/draft", "", "", 200).Body.String(), "new draft") {
+		t.Fatal("queued commit cleared the replacement draft")
+	}
+
+	call(alice, "GET", a+turn, "", "", 200)
+	call(alice, "POST", extra+"/turns", first, tagExtra, 202)
+	if err := options.Keys.DeleteFor("alice", "desktop"); err != nil {
+		t.Fatal(err)
+	}
+
+	call(other, "POST", full+"/turns", second, fullTag, 202)
+	finish <- struct{}{}
+	<-done
+	done = await(full, "private-second")
+	held := call(sibling, "GET", extra+turn+"/pending", "", "", 200)
+	if !strings.Contains(held.Body.String(), `"state":"held"`) {
+		t.Fatal("revoked submission was not held")
+	}
+
+	another, tagAnother := create(sibling)
+	call(sibling, "POST", another+"/turns", first, tagAnother, 429)
+	call(sibling, "POST", extra+turn+"/confirm", "", tagExtra, 412)
+	call(sibling, "POST", extra+turn+"/confirm", "", held.Header().Get("ETag"), 202)
+	call(sibling, "POST", extra+turn+"/confirm", "", held.Header().Get("ETag"), 412)
+	next := config
+	next.Models = append([]Model(nil), config.Models...)
+	next.Model(DefaultName).Capacity++
+	if change := handler.stage(next, "reload"); change.State != "pending" {
+		t.Fatal("expected a draining profile change")
+	}
+
+	drained := handler.beginDrain("reload")
+	finish <- struct{}{}
+	<-done
+	<-drained
+	if err := handler.replace(next, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	handler.endDrain(true)
+	if !strings.Contains(call(sibling, "GET", extra+"/task", "", "", 200).Body.String(), `"state":"held"`) {
+		t.Fatal("routing reload did not require fresh consent")
+	}
+
+	call(sibling, "DELETE", extra+turn, "", "", 204)
+	call(sibling, "GET", extra+turn+"/pending", "", "", 404)
+	if err := handler.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	revision, _, _, err := config.Sessions.Restore(options.Assistant, archive, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, applied, _, err := config.Sessions.Restore(options.Assistant, archive, revision, archive+".old"); err != nil || !applied {
+		t.Fatal("restore queued work", err)
+	}
+
+	limits := config.Sessions.DetachedQueue
+	config.Sessions.DetachedQueue = nil
+	handler = start()
+	held = call(sibling, "GET", a+turn+"/pending", "", "", 200)
+	if !strings.Contains(held.Body.String(), `"state":"held"`) || !strings.Contains(held.Body.String(), "private-first") ||
+		!strings.Contains(call(other, "GET", c+"/task", "", "", 200).Body.String(), `"state":"interrupted"`) {
+		t.Fatal("restored work not held or running work not interrupted")
+	}
+
+	call(other, "POST", full+"/turns", second, fullTag, 403)
+	call(sibling, "POST", a+turn+"/confirm", "", held.Header().Get("ETag"), 404)
+	if err := handler.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	config.Sessions.DetachedQueue = limits
+	handler = start()
+	call(sibling, "POST", a+turn+"/confirm", "", held.Header().Get("ETag"), 412)
+	held = call(sibling, "GET", a+turn+"/pending", "", "", 200)
+	call(bob, "POST", a+turn+"/confirm", "", held.Header().Get("ETag"), 404)
+	call(sibling, "POST", a+turn+"/confirm", "", held.Header().Get("ETag"), 202)
+	done = await(a, "private-first")
+	call(other, "POST", full+"/turns", second, fullTag, 202)
+	call(other, "DELETE", full+turn, "", "", 204)
+	call(bob, "PATCH", b, `{"reset":true}`, tagB, 200)
+	call(bob, "GET", b+turn+"/pending", "", "", 404)
+	finish <- struct{}{}
+	<-done
+	call(sibling, "GET", a+turn, "", "", 200)
+}
+
 func TestSessionTurns(t *testing.T) {
 	config, options := sessionFixture(t)
 	var calls atomic.Int32

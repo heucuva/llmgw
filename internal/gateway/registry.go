@@ -50,6 +50,7 @@ type WorkflowRouting struct {
 
 type WorkflowDefinition struct {
 	Description        string                     `json:"description,omitempty"`
+	ReadLoop           WorkflowReadLimits         `json:"read_loop,omitzero"`
 	Inputs             map[string]inference.Input `json:"inputs,omitempty"`
 	Roles              []string                   `json:"roles,omitzero"`
 	ClientDelegation   *bool                      `json:"client_delegation,omitempty"`
@@ -333,6 +334,12 @@ func (config Config) registry() (*workflowRegistry, error) {
 			registry.disabled[name] = true
 			continue
 		}
+		if definition.ReadLoop != (WorkflowReadLimits{}) {
+			if err := definition.ReadLoop.apply(config.ReadLoop).validate(); err != nil {
+				return nil, fmt.Errorf("workflows.%s: %w", name, err)
+			}
+		}
+
 		flow, err := definition.compile(name, policy)
 		if err != nil {
 			return nil, fmt.Errorf("workflows.%s: %w", name, err)
@@ -508,6 +515,7 @@ func (gateway *router) selectWorkflow(req *http.Request, api string, body map[st
 	if name == classifyRouting {
 		if !workflowTurn(task, body) {
 			needs.direct = true
+			needs.followReadFlow = true
 			return nil
 		}
 

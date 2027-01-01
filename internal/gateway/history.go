@@ -65,34 +65,58 @@ type classificationHistory struct {
 	recent   []historyKey
 	capacity int
 	next     int
-	readAt   map[historyKey]int64
+	readAt   map[historyKey]readIssue
 	readKeys []historyKey
 }
 
-func (history *classificationHistory) readSeconds(keys []historyKey, now int64) []int64 {
+type readIssue struct {
+	second   int64
+	workflow string
+}
+
+func (timeline *readTimeline) readSeconds(keys []historyKey, now int64) ([]int64, int) {
+	history := timeline.history
 	seconds := make([]int64, len(keys))
 	history.mu.Lock()
 	defer history.mu.Unlock()
+	last := keys[len(keys)-1]
+	if timeline.workflow == classifyRouting {
+		// A tool-result turn isn't classified again. Keep its issuing workflow.
+		timeline.workflow = history.readAt[last].workflow
+	}
+
+	first := 0
 	second := now
 	for index := len(keys) - 1; index >= 0; index-- {
-		if at, known := history.readAt[keys[index]]; known {
-			second = min(second, at)
+		key := keys[index]
+		if key == (historyKey{}) {
+			continue
+		}
+
+		issue, known := history.readAt[key]
+		if issue.workflow != timeline.workflow {
+			// Only the contiguous tail of this run can consume its allowance.
+			first = index + 1
+			break
+		}
+
+		if known {
+			second = min(second, issue.second)
 		}
 
 		seconds[index] = second
 	}
 
-	last := keys[len(keys)-1]
-	if _, known := history.readAt[last]; !known {
-		history.rememberReadLocked(last, now)
+	if _, known := history.readAt[last]; !known && timeline.workflow == "" {
+		history.rememberReadLocked(last, readIssue{second: now})
 	}
 
-	return seconds
+	return seconds, first
 }
 
-func (history *classificationHistory) rememberReadLocked(key historyKey, second int64) {
+func (history *classificationHistory) rememberReadLocked(key historyKey, issue readIssue) {
 	if history.readAt == nil {
-		history.readAt = make(map[historyKey]int64)
+		history.readAt = make(map[historyKey]readIssue)
 		if history.capacity == 0 {
 			history.capacity = maxClassificationPrefixes
 		}
@@ -107,7 +131,7 @@ func (history *classificationHistory) rememberReadLocked(key historyKey, second 
 		history.readKeys = append(history.readKeys, key)
 	}
 
-	history.readAt[key] = second
+	history.readAt[key] = issue
 }
 
 type classificationRecord struct {

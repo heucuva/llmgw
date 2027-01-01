@@ -121,6 +121,7 @@ type requirements struct {
 	choices           *workflowChoices
 	privateDelegation bool
 	workflow          string
+	followReadFlow    bool
 	workload          Workload
 	targetPool        string
 	categoryStep      *WorkflowStep

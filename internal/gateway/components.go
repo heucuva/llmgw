@@ -16,26 +16,26 @@ import (
 )
 
 type component struct {
-	Static     bool            `json:"static,omitempty"`
-	Source     *assignmentRef  `json:"source,omitempty"`
-	Retry      *assignmentRef  `json:"retry,omitempty"`
-	ID         string          `json:"id,omitempty"`
-	Parent     string          `json:"parent,omitempty"`
-	Role       string          `json:"role,omitempty"`
-	Depends    []string        `json:"depends_on,omitempty"`
-	Criteria   string          `json:"criteria,omitempty"`
-	Title      string          `json:"title,omitempty"`
-	CallID     string          `json:"call_id"`
-	Messages   []planTurn      `json:"messages"`
-	Replay     responseHistory `json:"replay,omitzero"`
-	TargetPool string          `json:"target_pool,omitempty"`
-	Pool       string          `json:"pool"`
-	Worker     string          `json:"worker"`
-	Work       Workload        `json:"workload"`
-	Done       bool            `json:"done"`
-	Failed     bool            `json:"failed,omitempty"`
-	Stalls     int             `json:"reasoning_stalls,omitempty"`
-	Paging     readSequence    `json:"paging,omitzero"`
+	Static      bool            `json:"static,omitempty"`
+	Source      *assignmentRef  `json:"source,omitempty"`
+	Retry       *assignmentRef  `json:"retry,omitempty"`
+	ID          string          `json:"id,omitempty"`
+	Parent      string          `json:"parent,omitempty"`
+	Role        string          `json:"role,omitempty"`
+	Depends     []string        `json:"depends_on,omitempty"`
+	Criteria    string          `json:"criteria,omitempty"`
+	Title       string          `json:"title,omitempty"`
+	CallID      string          `json:"call_id"`
+	Messages    []planTurn      `json:"messages"`
+	Replay      responseHistory `json:"replay,omitzero"`
+	TargetPool  string          `json:"target_pool,omitempty"`
+	Pool        string          `json:"pool"`
+	Worker      string          `json:"worker"`
+	Work        Workload        `json:"workload"`
+	Done        bool            `json:"done"`
+	Failed      bool            `json:"failed,omitempty"`
+	Stalls      int             `json:"reasoning_stalls,omitempty"`
+	callerReads                 // exported internals
 
 	running bool
 }

@@ -289,6 +289,7 @@ func TestMixedFileReads(t *testing.T) {
 	}
 
 	plan.Reads = readWindow{}
+	plan.resetWorkerReads()
 	plan.Pending = []pendingCall{{Call: read("old", 1, 3)}, {Call: readLoopCall("apply_patch", `{}`)}}
 	plan.screenReads(policy, activity)
 	if len(plan.Pending) != 2 || len(plan.Files.Entries) != 0 || !plan.Pending[0].ReadAt.IsZero() {
@@ -330,6 +331,104 @@ func TestReadTTLWithCache(t *testing.T) {
 			t.Fatal("uncached read did not regain its allowance")
 		}
 	})
+}
+
+func TestWorkerReadStreaks(t *testing.T) {
+	policy := ReadLoopPolicy{MaxReads: 4, ReadTTL: units.Duration(10 * time.Second)}.withDefaults()
+	plan := planState{Components: []component{{}, {}}}
+	search := readLoopCall("grep_search", `{"query":"same"}`)
+	check := func(component int, second int64, call functionCall, rule string) toolDenial {
+		t.Helper()
+		caller := &plan.Reads.callerReads
+		if component != plannerCaller {
+			caller = &plan.Components[component].callerReads
+		}
+
+		denial := plan.Reads.screen(policy, call, caller, second)
+		if denial.rule != rule {
+			t.Fatalf("caller %d at %d: got %q, want %q",
+				component,
+				second,
+				denial.rule,
+				rule)
+		}
+
+		return denial
+	}
+
+	check(0, 10, search, "")
+	check(plannerCaller, 11, search, "")
+	check(0, 12, search, "")
+	data := planJSON(plan)
+	plan = planState{}
+	if err := json.Unmarshal(data, &plan); err != nil {
+		t.Fatal(err)
+	}
+
+	denial := check(0, 13, search, "max_identical")
+	if !strings.Contains(denial.matches, "00:00:10Z, 1970-01-01T00:00:12Z") || strings.Contains(denial.matches, "00:00:11Z") {
+		t.Fatalf("worker streak included another caller: %s", denial.matches)
+	}
+
+	check(1, 14, readLoopCall("grep_search", `{"query":"other"}`), "")
+	check(plannerCaller, 15, search, "max_reads")
+	check(0, 20, search, "")
+	check(0, 21, search, "max_identical")
+}
+
+func TestWorkflowReadLimits(t *testing.T) {
+	config := DefaultConfig()
+	config.ReadLoop = ReadLoopPolicy{MaxReads: 20, MaxIdentical: 10}
+	flow := config.enrolledBuiltins()[agentWorkflow]
+	flow.ReadLoop = WorkflowReadLimits{MaxIdentical: 1, MaxCorrections: new(0), MaxSequential: new(0)}
+	config.Workflows = map[string]WorkflowDefinition{agentWorkflow: flow}
+	path := filepath.Join(t.TempDir(), "workflow.yaml")
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	registry, err := loaded.registry()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gateway := router{registry: registry, readLoop: loaded.ReadLoop.withDefaults()}
+	policy := gateway.readPolicy(agentWorkflow)
+	if policy.MaxReads != 20 || *policy.MaxSequential != 0 || gateway.readPolicy(chatWorkflow).MaxIdentical != 10 {
+		t.Fatal("workflow settings replaced inherited limits or affected another workflow")
+	}
+
+	search := readLoopCall("grep_search", `{"query":"same"}`)
+	history := []planTurn{textTurn("user", "inspect"), {Role: "assistant", ToolCalls: []functionCall{search}},
+		{Role: "tool", ToolCallID: search.ID, Content: planJSON("found")}}
+	body := map[string]json.RawMessage{"messages": planJSON(history)}
+	for range 2 {
+		plan, err := gateway.startPlan(ChatAPI, body, "owner", planControl{workflow: agentWorkflow})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		tools := planTools{gateway: &gateway, plan: plan, activity: &requestLog{}}
+		plan.Pending = []pendingCall{{Component: plannerCaller, Call: search}}
+		if !tools.Deliver(false) || len(plan.Pending) != 1 || plan.Reads.Total != 1 {
+			t.Fatal("fresh workflow imported another run's reads")
+		}
+
+		if !tools.Deliver(false) || len(plan.Pending) != 0 || !strings.Contains(turnText(plan.Messages[len(plan.Messages)-1]), "max_identical = 1") {
+			t.Fatal("workflow repeat and correction limits were not applied")
+		}
+	}
+
+	flow.ReadLoop.MaxIdentical = -1
+	config.Workflows[agentWorkflow] = flow
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "workflows.agent") {
+		t.Fatalf("invalid workflow limit not identified: %v", err)
+	}
 }
 
 func TestPlannerAndWorkerReadBudget(t *testing.T) {
@@ -753,13 +852,13 @@ func TestSequentialReads(t *testing.T) {
 	first := readLoopCall("run_in_terminal", `{"command":"Get-Content 'D:\\src\\sample.cpp' | Select -Skip 3094 -First 75"}`)
 	second, third := page(3170, 3244), page(3245, 3319)
 	turns := []planTurn{textTurn("user", "task"), {Role: "assistant", ToolCalls: []functionCall{first, second}}}
-	window := policy.history(turns, nil)
+	window := policy.history(replayReads(turns, nil))
 	if window.check(policy, third) != policy.pageNotice() || window.check(policy, page(3245, 3500)) != "" {
 		t.Fatal("small sequential pages should prompt a focused read, not prevent it")
 	}
 
 	for _, next := range []functionCall{page(4000, 4074), readLoopCall("grep_search", `{"query":"symbol"}`)} {
-		window = policy.history(turns, nil)
+		window = policy.history(replayReads(turns, nil))
 		if window.check(policy, next) != "" || window.check(policy, third) != "" {
 			t.Fatal("a targeted lookup did not interrupt paging")
 		}
@@ -787,7 +886,7 @@ func TestSequentialReads(t *testing.T) {
 	}
 
 	policy.MaxSequential = new(0)
-	window = policy.history(turns, nil)
+	window = policy.history(replayReads(turns, nil))
 	if window.check(policy, third) != "" {
 		t.Fatal("disabled paging guard denied a read")
 	}
@@ -800,7 +899,7 @@ func TestReadLoopWindow(t *testing.T) {
 	search := readLoopCall("grep_search", `{"query":"other"}`)
 	check := func(second int64, call functionCall, rule string) {
 		t.Helper()
-		if got := window.screen(policy, call, &window.Paging, second); got.rule != rule {
+		if got := window.screen(policy, call, &window.callerReads, second); got.rule != rule {
 			t.Fatalf("at %d: got %q, want %q", second, got.rule, rule)
 		}
 	}
@@ -831,13 +930,13 @@ func TestReadLoopWindow(t *testing.T) {
 		t.Fatal("inactive reads did not expire")
 	}
 
-	var worker readSequence
+	var worker callerReads
 	page := func(second int64, start int) string {
 		call := readLoopCall("read_file", string(planJSON(fileSpan{"/one", start, start + 9})))
 		return window.screen(policy, call, &worker, second).rule
 	}
 
-	if page(300, 1) != "" || page(301, 11) != "" || page(302, 21) != "max_sequential" || page(303, 21) != "" || worker.Pages != 2 {
+	if page(300, 1) != "" || page(301, 11) != "" || page(302, 21) != "max_sequential" || page(303, 21) != "" || worker.Paging.Pages != 2 {
 		t.Fatal("worker paging did not roll forward with the read window")
 	}
 }
@@ -852,7 +951,7 @@ func TestReadLoopMatchDetails(t *testing.T) {
 		second int64
 		call   functionCall
 	}{{1, read}, {15, read}, {20, other}, {20, shell}, {31, read}} {
-		if denial := window.screen(policy, step.call, &window.Paging, step.second); denial.message != "" {
+		if denial := window.screen(policy, step.call, &window.callerReads, step.second); denial.message != "" {
 			t.Fatalf("unexpected denial at second %d: %s",
 				step.second,
 				denial.message)
@@ -860,7 +959,7 @@ func TestReadLoopMatchDetails(t *testing.T) {
 	}
 
 	activity := &requestLog{}
-	activity.denyTool(policy, read, window.screen(policy, read, &window.Paging, 32))
+	activity.denyTool(policy, read, window.screen(policy, read, &window.callerReads, 32))
 	reply := activity.stopReply(policy)
 	for _, want := range []string{
 		"read_loop.max_identical = 2", "read_file (lines 11-20)", "rolling 30s window",
@@ -897,7 +996,7 @@ func TestReadLoopSearchMatches(t *testing.T) {
 		"messages": planJSON(turns),
 		"tools":    json.RawMessage(`[{"type":"function","function":{"name":"grep_search"}}]`),
 	}
-	guard := gateway.directReads(ChatAPI, "owner", body)
+	guard := gateway.directReads(ChatAPI, "owner", directFlow, body)
 	if guard == nil || strings.Contains(string(body["messages"]), defaultReadGuidance) {
 		t.Fatal("nonconsecutive searches triggered a repeat warning on replay")
 	}
@@ -946,13 +1045,13 @@ func TestReadLoop(t *testing.T) {
 
 	edit := readLoopCall("apply_patch", `{}`)
 	turns := []planTurn{textTurn("user", "task"), {Role: "assistant", ToolCalls: []functionCall{read, read, edit}}, {Role: "tool", ToolCallID: read.ID, Content: planJSON("edit complete")}}
-	window = policy.history(turns, nil)
+	window = policy.history(replayReads(turns, nil))
 	if window.check(policy, read) == "" {
 		t.Fatal("edit proposal or unrelated output reset the window")
 	}
 
 	for _, reset := range []planTurn{{Role: "tool", ToolCallID: edit.ID, Content: planJSON("edit complete")}, textTurn("user", "new task")} {
-		window = policy.history(append(turns, reset), nil)
+		window = policy.history(replayReads(append(turns, reset), nil))
 		if window.check(policy, read) != "" || window.Total != 1 {
 			t.Fatal("edit result or new user turn did not reset the window")
 		}
@@ -966,10 +1065,10 @@ func TestRepeatedEdits(t *testing.T) {
 	retry := readLoopCall("replace_string_in_file", `{"explanation":"retry","newString":"two","filePath":"/fixture.go","oldString":"one"}`)
 	retry.ID = "new-id"
 	for _, result := range []string{"", `{"changed":false}`, `{"isError":true}`, "Edited fixture.go +0 -0", "Error: patch failed", "Successfully updated"} {
-		window := policy.history([]planTurn{
+		window := policy.history(replayReads([]planTurn{
 			textTurn("user", "fix this"), {Role: "assistant", ToolCalls: []functionCall{read, edit}},
 			{Role: "tool", ToolCallID: edit.ID, Content: planJSON(result)},
-		}, nil)
+		}, nil))
 		var restored readWindow
 		if json.Unmarshal(planJSON(window), &restored) != nil || restored.check(policy, retry) != policy.EditNotice {
 			t.Fatal("an edit result or a different explanation allowed an identical edit")
@@ -1202,6 +1301,83 @@ func TestActionDispatch(t *testing.T) {
 	}
 }
 
+func TestDirectWorkflowReadIsolation(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		if strings.HasPrefix(req.URL.Path, "/classifier/") {
+			io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
+			return
+		}
+
+		var input struct{ Messages []planTurn }
+		if err := json.NewDecoder(req.Body).Decode(&input); err != nil {
+			t.Error(err)
+			return
+		}
+
+		search := readLoopCall("grep_search", `{"query":"same"}`)
+		search.ID = strconv.Itoa(len(input.Messages))
+		workflowReply(out, "", search)
+	}))
+	defer mock.Close()
+	config := workloadOnlyConfig()
+	config.Model("classifier").BaseURL = mock.URL + "/classifier"
+	config.Model(DefaultName).BaseURL = mock.URL
+	config.ReadLoop.MaxIdentical = 2
+	steps := []WorkflowStep{{Name: "answer", Type: directFlow, Workload: Simple}}
+	config.Workflows = map[string]WorkflowDefinition{
+		"short": {Steps: steps, ReadLoop: WorkflowReadLimits{MaxIdentical: 1}},
+		"long":  {Steps: steps},
+	}
+	config.Router.Selectable = []string{"short", "long"}
+	handler, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.Close()
+
+	turns := []planTurn{textTurn("user", "inspect")}
+	request := func(workflow string, limit string) {
+		t.Helper()
+		body := map[string]any{
+			"messages": turns,
+			"tools":    json.RawMessage(`[{"type":"function","function":{"name":"grep_search"}}]`),
+		}
+		headers := map[string]string{}
+		if workflow != "" {
+			headers[WorkflowHeader] = workflow
+		}
+
+		out := workflowPost(handler, "", ChatAPI, body, headers)
+		var reply struct{ Choices []struct{ Message planTurn } }
+		if out.Code != http.StatusOK || json.Unmarshal(out.Body.Bytes(), &reply) != nil || len(reply.Choices) != 1 {
+			t.Fatalf("workflow %q: %s", workflow, out.Body)
+		}
+
+		turn := reply.Choices[0].Message
+		if limit != "" {
+			if len(turn.ToolCalls) != 0 || !strings.Contains(turnText(turn), "max_identical = "+limit) {
+				t.Fatalf("workflow %q did not enforce limit %s", workflow, limit)
+			}
+
+			return
+		}
+
+		if len(turn.ToolCalls) != 1 {
+			t.Fatalf("workflow %q inherited a previous run: %s", workflow, turnText(turn))
+		}
+
+		turns = append(turns, turn, planTurn{Role: "tool", ToolCallID: turn.ToolCalls[0].ID, Content: planJSON("found")})
+	}
+
+	request("short", "")
+	request("", "1")
+	request("long", "")
+	request("long", "")
+	request("long", "2")
+	request("short", "")
+	request("short", "1")
+}
+
 func TestDirectReadTTL(t *testing.T) {
 	for _, api := range []string{ChatAPI, ResponsesAPI} {
 		t.Run(api, func(t *testing.T) {
@@ -1228,7 +1404,7 @@ func TestDirectReadTTL(t *testing.T) {
 						body["tools"] = planJSON([]map[string]string{{"type": "function", "name": read.Function.Name}})
 					}
 
-					return gateway.directReads(api, owner, body)
+					return gateway.directReads(api, owner, directFlow, body)
 				}
 
 				guard := request("alice", false)
@@ -1259,7 +1435,7 @@ func TestReadTTLToPlanner(t *testing.T) {
 	first := readLoopCall("file_search", `{"query":"first"}`)
 	second := readLoopCall("grep_search", `{"query":"second"}`)
 	timeline := gateway.readTimeline(ChatAPI, "owner")
-	gateway.readLoop.history(turns, timeline)
+	replayReads(turns, timeline)
 	now := time.Now().Unix()
 	timeline.issued([]functionCall{first}, now-5)
 	timeline.issued([]functionCall{second}, now)

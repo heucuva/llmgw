@@ -41,6 +41,12 @@ separate from the [local administrative runner](workflows.md). See the
 agent and a tool-free summary pipeline. The [Chat tier selector](planning.md#workflow-pools-and-inputs)
 is built in and uses the profile's pool memberships.
 
+The top-level `read_loop` supplies defaults. To change a limit for one
+listener workflow, add `read_loop` alongside `steps` in its existing
+definition, for example `read_loop: {max_identical: 10, read_ttl: 2m}`.
+See [workflow read limits](guardrails.md#workflow-read-limits) for supported
+overrides and how the gateway counts reads across workers and runs.
+
 > **Before editing:** `setup` validates **and rewrites** the profile. It does
 > not preserve handwritten comments. Guided replacement verifies a sibling
 > `.pre-setup-*.bak` first. Back up custom profiles before scripted changes.

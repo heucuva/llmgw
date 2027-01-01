@@ -745,7 +745,13 @@ func TestPlannerGateway(t *testing.T) {
 				for _, task := range []string{"repeat worker", "repeat planner"} {
 					input := map[string]any{field: []planTurn{textTurn("user", task)}, "tools": body["tools"]}
 					before := plannerCalls.Load()
-					for count := 0; count < 2; {
+					wantReads := 2
+					if task == "repeat worker" {
+						// One planner read, then the worker's own two attempts.
+						wantReads++
+					}
+
+					for count := 0; count < wantReads; {
 						var handoff struct {
 							Choices []struct{ Message planTurn }
 							Output  []struct {
@@ -767,8 +773,8 @@ func TestPlannerGateway(t *testing.T) {
 							results = append(results, map[string]string{"type": "function_call_output", "call_id": item.ID, "output": "evidence"})
 						}
 
-						if len(results) == 0 || count+len(results) > 2 {
-							t.Fatal("expected two admitted reads")
+						if len(results) == 0 || count+len(results) > wantReads {
+							t.Fatalf("expected %d admitted reads", wantReads)
 						}
 
 						count += len(results)

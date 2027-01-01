@@ -121,6 +121,36 @@ reads. Each worker tracks its own sequence. A search, different file, disjoint
 range or larger focused read breaks the sequence. The planner can correct the
 worker without another client round trip, subject to `max_corrections`.
 
+### Workflow read limits
+
+Each named listener workflow can override the top-level `read_loop` limits.
+For example, this direct workflow allows ten consecutive identical searches
+and inherits the fleet's total read limit:
+
+```yaml
+workflows:
+  research:
+    read_loop:
+      max_identical: 10
+      read_ttl: 5m
+    steps:
+      - {name: answer, type: direct, workload: simple}
+```
+
+Add `read_loop` beside `steps` when editing an existing definition. The
+available overrides are `max_identical`, `max_reads`, `read_ttl`,
+`max_sequential`, `page_lines` and `max_corrections`. Omitted fields inherit
+the fleet settings. Tool lists, cache settings, messages, edit and command
+limits, and the enable switch remain fleet-wide.
+
+Each new planned run starts with fresh read counts, even if the client
+includes earlier tool calls. The coordinator and each delegated worker track
+separate identical-read streaks and paging sequences. If two workers each
+search for `A` once, each has a streak of one, not two. A different search by
+one worker does not interrupt another's streak. All admitted reads still
+count toward the run's shared `max_reads`. Returning tool results resumes
+the same run. A successful edit clears the read counts for all its workers.
+
 ### Read policy settings
 
 Optional top-level settings (shown with defaults):
@@ -156,8 +186,8 @@ least as large as each identical-action limit. Set `max_identical_edits: 0`
 to disable duplicate and unchanged edit checks, or `max_identical_commands: 0`
 to disable duplicate command checks. The background limit is independent.
 
-- **Planner enabled:** the planner and delegated workers share the read total
-  and the consecutive read streak. The encrypted handoff preserves bucket timestamps,
+- **Planner enabled:** the encrypted handoff preserves each caller's streak
+  and the run's total with their original timestamps,
   so time spent waiting for tool results counts toward expiry. A blocked call gets a local tool result
   telling the requesting model why it did not run. Only allowed calls reach the
   client. A local lookup or cache hit gives the model a result to use even
@@ -167,10 +197,13 @@ to disable duplicate command checks. The background limit is independent.
   can involve multiple model calls and incur charges. Set `max_corrections: 0`
   to stop immediately on a fully blocked batch.
 - **Direct routing:** send the conversation's tool calls and results on each
-  request. The gateway matches replayed tool batches to their original issue
-  times using bounded, in-memory history per listener key and API. Unknown
-  history, including after restart or eviction, is timed from first observation
-  or the next known batch, whichever is earlier. Omitted history cannot be
+  request. The gateway matches replayed tool batches to their issuing workflow
+  and time using bounded, in-memory history per listener key and API. Only
+  the uninterrupted tail of batches from the current workflow counts. A
+  workflow switch or new user prompt starts fresh. A named direct workflow
+  cannot claim unknown batches, including after a restart or eviction. On
+  unnamed routes, unknown batches are timed from first observation or the
+  next known batch, whichever is earlier. Omitted history cannot be
   counted. The gateway includes a reminder when a limit is reached and screens
   the reply without an extra generation. A fully blocked batch returns a normal
   stop reply. Only requests declaring a monitored function are inspected.

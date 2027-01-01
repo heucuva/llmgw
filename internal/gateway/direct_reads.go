@@ -32,8 +32,9 @@ type callParts struct {
 }
 
 type readTimeline struct {
-	history *classificationHistory
-	prefix  historyKey
+	history  *classificationHistory
+	prefix   historyKey
+	workflow string
 }
 
 func (gateway *router) readTimeline(api, identity string) *readTimeline {
@@ -52,25 +53,44 @@ func (timeline *readTimeline) batch(calls []functionCall) historyKey {
 	return timeline.prefix
 }
 
-func (timeline *readTimeline) seconds(turns []planTurn, start int, now int64) []int64 {
+type readReplay struct {
+	turns   []planTurn
+	seconds []int64
+	first   int
+	now     int64
+}
+
+func replayReads(turns []planTurn, timeline *readTimeline) readReplay {
+	start := len(turns)
+	for start > 0 && turns[start-1].Role != "user" {
+		start--
+	}
+
+	replay := readReplay{turns: turns[start:], now: time.Now().Unix()}
+	if timeline == nil {
+		return replay
+	}
+
 	if start > 0 {
 		timeline.prefix = sha256.Sum256(planJSON([]any{timeline.prefix, userRequest(turnText(turns[start-1]))}))
 	}
 
-	keys := make([]historyKey, len(turns)-start)
+	keys := make([]historyKey, len(replay.turns))
 	last := -1
-	for index, turn := range turns[start:] {
+	for index, turn := range replay.turns {
 		if turn.Role == "assistant" && len(turn.ToolCalls) != 0 {
 			keys[index] = timeline.batch(turn.ToolCalls)
 			last = index
 		}
 	}
 
-	if last < 0 {
-		return nil
+	if last >= 0 {
+		replay.seconds, replay.first = timeline.readSeconds(keys[:last+1], replay.now)
+	} else if timeline.workflow == classifyRouting {
+		timeline.workflow = ""
 	}
 
-	return timeline.history.readSeconds(keys[:last+1], now)
+	return replay
 }
 
 func (timeline *readTimeline) issued(calls []functionCall, second int64) {
@@ -81,10 +101,10 @@ func (timeline *readTimeline) issued(calls []functionCall, second int64) {
 	key := timeline.batch(calls)
 	timeline.history.mu.Lock()
 	defer timeline.history.mu.Unlock()
-	timeline.history.rememberReadLocked(key, second)
+	timeline.history.rememberReadLocked(key, readIssue{second: second, workflow: timeline.workflow})
 }
 
-func (gateway *router) directReads(api, identity string, body map[string]json.RawMessage) *directReads {
+func (gateway *router) directReads(api, identity, workflow string, body map[string]json.RawMessage) *directReads {
 	policy := gateway.readLoop
 	names := policy.activeTools()
 	if len(names) == 0 || string(body["tool_choice"]) == `"none"` {
@@ -105,7 +125,13 @@ func (gateway *router) directReads(api, identity string, body map[string]json.Ra
 
 	turns, _ := plannerTurns(api, body)
 	timeline := gateway.readTimeline(api, identity)
-	window := policy.history(turns, timeline)
+	if workflow != directFlow {
+		timeline.workflow = workflow
+	}
+
+	replay := replayReads(turns, timeline)
+	policy = gateway.readPolicy(timeline.workflow)
+	window := policy.history(replay)
 	guard := &directReads{policy: policy, api: api, window: window, timeline: timeline}
 	if definitions, err := plannerTools(api, body["tools"]); err == nil && (body["n"] == nil || string(body["n"]) == "1") {
 		guard.reader = policy.reader(definitions, body["tool_choice"])
@@ -152,7 +178,7 @@ func (guard *directReads) filter(calls []functionCall, activity *requestLog) *pl
 	second := time.Now().Unix()
 	for _, item := range pending {
 		call := item.Call
-		if denial := guard.window.screen(guard.policy, call, &guard.window.Paging, second); denial.message != "" {
+		if denial := guard.window.screen(guard.policy, call, &guard.window.callerReads, second); denial.message != "" {
 			activity.denyTool(guard.policy, call, denial)
 			continue
 		}

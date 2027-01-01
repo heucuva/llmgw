@@ -117,7 +117,8 @@ func (tools *planTools) Deliver(draining bool) bool {
 	lookup := tools.lookup
 	tools.lookup = false
 	denied, cached := tools.activity.deniedCalls(), tools.activity.readsCached
-	plan.screenReads(tools.gateway.readLoop, tools.activity)
+	reads := tools.gateway.readPolicy(plan.Workflow)
+	plan.screenReads(reads, tools.activity)
 	if len(plan.Pending) > 0 {
 		return true
 	}
@@ -130,8 +131,8 @@ func (tools *planTools) Deliver(draining bool) bool {
 		return false
 	}
 
-	if plan.Reads.Corrections >= *tools.gateway.readLoop.MaxCorrections {
-		plan.Messages = append(plan.Messages, textTurn("assistant", tools.activity.stopReply(tools.gateway.readLoop)))
+	if plan.Reads.Corrections >= *reads.MaxCorrections {
+		plan.Messages = append(plan.Messages, textTurn("assistant", tools.activity.stopReply(reads)))
 		return true
 	}
 

@@ -888,6 +888,7 @@ workflow files, execute a host backend, apply patches or invoke a shell.
 | `max_queued` | `100` additional outstanding tasks beyond the concurrency allowance. Zero permits no overflow. |
 | `max_tasks` | `0` (no separate lifetime cap). Counts query steps and accepted internal assignments, including new attempts at blocked tasks. |
 | `task_timeout` | `null` inherits the request deadline. A positive duration bounds an individual worker invocation, including routing and capacity waits. |
+| `read_loop` | Inherits [read limits](guardrails.md#workflow-read-limits) field by field. Each run has a separate total; the coordinator and each worker track their own repeats. |
 | `client_contract` | `auto`, `todo`, `progress` or `none`. See [client delivery](clients.md#workflow-tasks). |
 | `todo_tool` | `manage_todo_list`. A replacement must be a configured progress tool with the same argument shape. |
 | `client_delegation` | `false`. Enable to allow the coordinator to request advertised client-hosted subagents. They are client actions, not internal pool workers. |

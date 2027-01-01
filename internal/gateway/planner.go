@@ -170,6 +170,14 @@ func (gateway *router) startPlan(api string, body map[string]json.RawMessage, ow
 	}
 
 	fresh := func() *planState {
+		var replay readReplay
+		if control.workflow != "" {
+			replay = replayReads(turns, nil)
+			replay.first = len(replay.turns)
+		} else {
+			replay = replayReads(turns, gateway.readTimeline(api, owner))
+		}
+
 		return &planState{
 			API:        api,
 			Work:       control.work,
@@ -179,7 +187,7 @@ func (gateway *router) startPlan(api string, body map[string]json.RawMessage, ow
 			Tools:      tools,
 			Options:    options,
 			Goal:       gateway.planning.preview(control.goal),
-			Reads:      gateway.readLoop.history(turns, gateway.readTimeline(api, owner)),
+			Reads:      gateway.readPolicy(control.workflow).history(replay),
 			transcript: turns,
 		}
 	}
@@ -227,9 +235,7 @@ func (gateway *router) startPlan(api string, body map[string]json.RawMessage, ow
 		if matchesTool(gateway.readLoop.EditTools, pending.Call.Function.Name) {
 			plan.Files = fileCache{}
 			if plan.Reads.editResult(gateway.readLoop, output) {
-				for index := range plan.Components {
-					plan.Components[index].Paging = readSequence{}
-				}
+				plan.resetWorkerReads()
 			}
 		}
 	}
@@ -246,6 +252,8 @@ func (gateway *router) startPlan(api string, body map[string]json.RawMessage, ow
 		plan.CheckpointReply = ""
 		plan.Files = fileCache{}
 		plan.Reads = readWindow{}
+		plan.resetWorkerReads()
+
 		plan.Messages = append(plan.Messages, last)
 		if options["max_tokens"] != nil || options["max_completion_tokens"] != nil {
 			delete(plan.Options, "max_tokens")

@@ -59,7 +59,162 @@ func remote(target gateway.Target) bool {
 		strings.HasSuffix(model, ":cloud") || strings.HasSuffix(model, "-cloud")
 }
 
-func (s *session) models() error {
+type modelRow struct {
+	Name     string `json:"name"`
+	Model    string `json:"model"`
+	Provider string `json:"provider"`
+	Enabled  bool   `json:"enabled"`
+}
+
+type modelEdit struct {
+	Model    string      `json:"model"`
+	Capacity units.Slots `json:"capacity"`
+	BaseURL  *string     `json:"base_url,omitempty"`
+	KeyEnv   *string     `json:"key_env,omitempty"`
+}
+
+func (s *session) editModel(model *gateway.Model) error {
+	current := modelEdit{Model: model.Model, Capacity: model.Capacity}
+	if model.Account == "" && model.NPU == nil {
+		current.KeyEnv = &model.KeyEnv
+		if !model.Remote {
+			current.BaseURL = &model.BaseURL
+		}
+	}
+
+	answer, err := s.askPrompt(Prompt{ID: "model-edit", Title: "Edit " + model.Name, Edit: &current})
+	if err != nil {
+		return err
+	}
+
+	var change modelEdit
+	if err := codec.Decode([]byte(answer), &change); err != nil {
+		return fmt.Errorf("invalid model settings: %w", err)
+	}
+
+	if (current.BaseURL == nil) != (change.BaseURL == nil) || (current.KeyEnv == nil) != (change.KeyEnv == nil) {
+		return errors.New("unexpected connection settings for this registration")
+	}
+
+	model.Model, model.Capacity = strings.TrimSpace(change.Model), change.Capacity
+	if model.Model == "" || model.Capacity < 1 {
+		return errors.New("enter a model ID and a positive capacity or unlimited")
+	}
+
+	if change.KeyEnv != nil {
+		keyEnv := strings.TrimSpace(*change.KeyEnv)
+		if (keyEnv != "" || model.HostedChat() || model.Remote && model.KeyEnv != "") && !envName.MatchString(keyEnv) {
+			return errors.New("expected an environment variable name")
+		}
+
+		model.KeyEnv = keyEnv
+	}
+
+	if change.BaseURL != nil {
+		model.BaseURL = strings.TrimSpace(*change.BaseURL)
+		base, err := url.Parse(model.BaseURL)
+		if err != nil || base.Hostname() == "" || base.Scheme != "http" && base.Scheme != "https" || base.User != nil ||
+			base.RawQuery != "" || base.ForceQuery || base.Fragment != "" || remote(model.Target) {
+			return errors.New("local registrations require a loopback HTTP(S) URL and local model ID")
+		}
+	}
+
+	if model.Remote {
+		s.markHosted(model.Name)
+	}
+
+	return nil
+}
+
+func (s *session) providerLabel(model gateway.Model) string {
+	if model.NPU != nil {
+		return "NPU"
+	}
+
+	base := model.BaseURL
+	if model.Account != "" {
+		base = s.Config.ProviderAccounts[model.Account].BaseURL
+	}
+
+	base = strings.TrimRight(base, "/")
+	for _, preset := range chatPresets {
+		if preset.protocol != "" && model.Protocol == preset.protocol || preset.baseURL != "" && preset.baseURL == base {
+			return preset.name
+		}
+	}
+
+	switch model.Protocol {
+	case gateway.AnthropicMessages:
+		return "Anthropic Claude"
+	case gateway.GeminiGenerateContent:
+		return "Gemini Developer API"
+	}
+
+	switch base {
+	case "https://api.openai.com/v1":
+		return "OpenAI"
+	case gateway.OllamaURL, fmt.Sprintf("http://127.0.0.1:%d/v1", s.Config.Runtime.WithDefaults().OllamaPort):
+		return "Ollama"
+	}
+
+	if endpoint, err := url.Parse(base); err == nil && endpoint.Host != "" {
+		return endpoint.Host
+	}
+
+	return "Custom"
+}
+
+func (s *session) modelTable() error {
+	for {
+		prompt := Prompt{ID: "model-list", Title: "Models", Default: "continue"}
+		for _, model := range s.Config.Models {
+			prompt.Models = append(prompt.Models, modelRow{
+				Name: model.Name, Model: model.Model, Provider: s.providerLabel(model), Enabled: !model.Disabled,
+			})
+		}
+
+		answer, err := s.askPrompt(prompt)
+		if err != nil {
+			return err
+		}
+
+		action, name, _ := strings.Cut(answer, ":")
+		switch action {
+		case "continue":
+			return nil
+		case "new":
+			if err := s.selectProvider(); err != nil {
+				return err
+			}
+		case "import":
+			if err := s.importCatalog(); err != nil {
+				return err
+			}
+		case "edit", "enable", "disable":
+			model := s.Config.Model(name)
+			if model == nil {
+				return errors.New("unknown model registration")
+			}
+
+			if action == "edit" {
+				if err := s.editModel(model); err != nil {
+					return err
+				}
+
+				continue
+			}
+
+			model.Disabled = action == "disable"
+			if model.Remote && !model.Disabled {
+				s.markHosted(name)
+			}
+		default:
+			return errors.New("unexpected model action")
+		}
+	}
+}
+
+func (s *session) selectProvider() error {
 	var names []string
 	for _, model := range s.Config.Models {
 		names = append(names, model.Name+" ("+model.Model+")")
@@ -95,29 +250,47 @@ func (s *session) models() error {
 		providers = append(providers, choice(preset.id, preset.name, preset.name+" "+location+" Chat Completions at "+preset.baseURL))
 	}
 
-	source, err := s.ask("source", "Choose a model provider", "keep", providers...)
+	fallback := "keep"
+	if s.ModelTable {
+		providers = providers[2:]
+		fallback = "ollama"
+	}
+
+	source, err := s.ask("source", "Choose a model provider", fallback, providers...)
 	if err != nil {
 		return err
 	}
 
 	switch source {
 	case "keep":
+		return nil
 	case "import":
-		data, err := s.ask("file", "Choose a trusted JSON or YAML model file (use environment references, not secrets)", "")
-		if err != nil {
-			return err
-		}
-
-		if err := s.importModels([]byte(data)); err != nil {
-			return err
-		}
+		return s.importCatalog()
 	default:
-		if err := s.provider(source); err != nil {
-			return err
-		}
+		return s.provider(source)
+	}
+}
+
+func (s *session) importCatalog() error {
+	data, err := s.ask("file", "Choose a trusted JSON or YAML model file (use environment references, not secrets)", "")
+	if err != nil {
+		return err
 	}
 
-	if s.mode == "full" {
+	return s.importModels([]byte(data))
+}
+
+func (s *session) models() error {
+	if s.ModelTable {
+		if err := s.modelTable(); err != nil {
+			return err
+		}
+	} else if err := s.selectProvider(); err != nil {
+		return err
+	}
+
+	var err error
+	if s.mode == "full" && !s.ModelTable {
 		group := s.Config.Pool("classification")
 		if len(group.Members) == 1 {
 			if model := s.Config.Model(group.Members[0].Model); model != nil && model.NPU == nil {
@@ -184,7 +357,7 @@ func (s *session) models() error {
 		}
 	}
 
-	return err
+	return nil
 }
 
 func (s *session) provider(source string) error {
@@ -220,9 +393,21 @@ func (s *session) provider(source string) error {
 		}
 	}
 
-	name, err := s.ask("name", "Registration name (same name replaces a model)", model.Name)
+	title, suggestion := "Registration name (same name replaces a model)", model.Name
+	if s.ModelTable {
+		title = "Registration name"
+		for suffix := 2; s.Config.Model(suggestion) != nil; suffix++ {
+			suggestion = fmt.Sprintf("%s-%d", model.Name, suffix)
+		}
+	}
+
+	name, err := s.ask("name", title, suggestion)
 	if err != nil {
 		return err
+	}
+
+	if s.ModelTable && s.Config.Model(name) != nil {
+		return errors.New("registration already exists; choose another name or edit the existing model")
 	}
 
 	model.Name = name
@@ -456,12 +641,24 @@ func (s *session) registerChatPreset(model gateway.Model) error {
 	}
 
 	if model.Remote {
-		s.hostedChat = map[string]bool{model.Name: true}
+		s.markHosted(model.Name)
 	} else {
-		s.localChatModel = model.Name
+		if s.localChat == nil {
+			s.localChat = make(map[string]bool)
+		}
+
+		s.localChat[model.Name] = true
 	}
 
 	return s.register([]gateway.Model{model})
+}
+
+func (s *session) markHosted(name string) {
+	if s.hostedChat == nil {
+		s.hostedChat = make(map[string]bool)
+	}
+
+	s.hostedChat[name] = true
 }
 
 func (s *session) register(models []gateway.Model) error {
@@ -469,7 +666,7 @@ func (s *session) register(models []gateway.Model) error {
 		return errors.New("no compatible models found")
 	}
 
-	if s.action == "new" {
+	if s.action == "new" && !s.ModelTable {
 		s.Config.RemoveModel(gateway.DefaultName)
 	}
 
@@ -481,6 +678,10 @@ func (s *session) register(models []gateway.Model) error {
 
 		seen[model.Name] = true
 		if current := s.Config.Model(model.Name); current != nil {
+			if s.ModelTable && current.Account != "" && current.Account != model.Account {
+				return errors.New("choose a different registration name to preserve the named provider account")
+			}
+
 			*current = model
 		} else {
 			s.Config.Models = append(s.Config.Models, model)
@@ -551,11 +752,7 @@ func (s *session) importModels(data []byte) error {
 				return errors.New("choose a different registration name to preserve the named provider account")
 			}
 
-			if s.hostedChat == nil {
-				s.hostedChat = make(map[string]bool)
-			}
-
-			s.hostedChat[model.Name] = true
+			s.markHosted(model.Name)
 		}
 
 		if price, ok := imported.Costs.PerMillion[model.Name]; ok {

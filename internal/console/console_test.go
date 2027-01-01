@@ -32,9 +32,10 @@ func TestSetupWorkflow(t *testing.T) {
 
 	console, key := New(testHost, path, nil, nil, nil, time.ParseDuration)
 	var answers []map[string]string
+	var modelTable bool
 	request := func(auth, etag string, status int) *httptest.ResponseRecorder {
 		t.Helper()
-		data, err := json.Marshal(map[string]any{"answers": answers})
+		data, err := json.Marshal(map[string]any{"answers": answers, "model_table": modelTable})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -95,6 +96,38 @@ func TestSetupWorkflow(t *testing.T) {
 		t.Fatal("repair should skip configuration stages and go straight to review")
 	}
 
+	modelTable = true
+	answers = []map[string]string{{"id": "action", "value": "edit"}, {"id": "mode", "value": "quick"}}
+	answers = append(answers, map[string]string{"id": "model-list", "value": "disable:local"},
+		map[string]string{"id": "model-list", "value": "new"}, map[string]string{"id": "source", "value": "ollama"},
+		map[string]string{"id": "name", "value": "extra"}, map[string]string{"id": "url", "value": gateway.OllamaURL},
+		map[string]string{"id": "model", "value": "other"}, map[string]string{"id": "key", "value": ""})
+	var table struct{ Prompt setup.Prompt }
+	if err := json.Unmarshal(request(key, version, http.StatusOK).Body.Bytes(), &table); err != nil {
+		t.Fatal(err)
+	}
+
+	rows := table.Prompt.Models
+	if table.Prompt.ID != "model-list" || len(rows) != 3 || rows[0].Enabled || rows[2].Name != "extra" || !rows[2].Enabled || rows[2].Provider != "Ollama" {
+		t.Fatalf("unexpected staged models: %+v", rows)
+	}
+
+	answers = append(answers, map[string]string{"id": "model-list", "value": "edit:extra"})
+	if err := json.Unmarshal(request(key, version, http.StatusOK).Body.Bytes(), &table); err != nil || table.Prompt.Edit == nil || table.Prompt.Edit.Model != "other" {
+		t.Fatalf("expected prefilled editor: %+v, %v", table.Prompt, err)
+	}
+
+	answers = append(answers, map[string]string{"id": "model-edit", "value": `{"model":"changed","capacity":2,"base_url":"http://127.0.0.1:11434/v1","key_env":""}`},
+		map[string]string{"id": "model-list", "value": "enable:local"})
+	if err := json.Unmarshal(request(key, version, http.StatusOK).Body.Bytes(), &table); err != nil || !table.Prompt.Models[0].Enabled || table.Prompt.Models[2].Model != "changed" {
+		t.Fatalf("expected staged edit and re-enable: %+v, %v", table.Prompt, err)
+	}
+
+	if saved, err := gateway.Load(path); err != nil || saved.Model("extra") != nil || saved.Model("local").Disabled {
+		t.Fatalf("table changed the profile before confirmation: %v", err)
+	}
+
+	modelTable = false
 	answers = []map[string]string{{"id": "action", "value": "edit"}, {"id": "mode", "value": "full"}}
 	models := readPrompt(request(key, version, http.StatusOK))
 	if models.Stage != "models" {

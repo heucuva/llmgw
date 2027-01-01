@@ -59,14 +59,22 @@ wizard or ending input before choosing the format leaves the profile unchanged.
 Redirected setup uses plain line prompts. Use `--non-interactive` or configuration
 flags to skip the questions entirely.
 
-Use `llmgw setup --web` to open the same questions in your default browser
+Use `llmgw setup --web` to open guided setup in your default browser
 without starting inference or the management console. The wizard follows
 your system theme by default. Switch between **System**, **Light** and **Dark**
 in the header from the first question onward. The step guide adapts to
 Quick, Full or Repair. Each numbered stage can contain several questions;
 checkmarks show completed stages. Select a button to choose an option, then
-press **Continue**. Each button explains what it does. **Back** returns to
-the previous question with your choice selected.
+press **Continue**. **Back** returns to the previous question.
+
+In the browser, **Models** lists each registration, model ID and provider.
+Use **New Model** or **Import** to add registrations, **Edit** to change a
+model without renaming its pool references, and **Enable** to turn it on or
+off without deleting it. **Undo change** reverses the last staged operation.
+You can make several changes before continuing to remote approval and
+pool mapping. Keeping existing pool assignments does not enroll new models.
+Nothing is written until **Finish**.
+
 **Review** shows the offline checks, listener access, routing and pool
 assignments. Each registered model has one row. Check any **Before serving**
 instructions, then choose **Yes** and **Continue** to select a file format.

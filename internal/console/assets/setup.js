@@ -165,6 +165,115 @@ function reviewPanel(element, { review, destinations }, standalone) {
   return panel;
 }
 
+function modelList(element, models, act) {
+  const panel = element('section', null, 'setup-choices setup-catalog');
+  const toolbar = element('div', null, 'setup-catalog-bar');
+  const heading = element('h3', 'Models');
+  const enabled = models.filter(model => model.enabled).length;
+  const total = element('small', `${enabled} of ${models.length} enabled`);
+  total.setAttribute('role', 'status');
+  heading.append(total);
+
+  function command(label, action, className, symbol) {
+    const button = element('button', null, className);
+    button.type = 'button';
+    if (symbol) {
+      const icon = element('i');
+      icon.dataset.lucide = symbol;
+      icon.setAttribute('aria-hidden', 'true');
+      button.append(icon);
+    }
+    button.append(label);
+    button.onclick = () => act(action);
+    return button;
+  }
+
+  const add = command('New Model', 'new', 'primary', 'plus');
+  toolbar.append(heading, command('Import', 'import'), add);
+  const scroller = element('div', null, 'setup-catalog-scroll');
+  const table = element('table');
+  table.setAttribute('aria-label', 'Configured models');
+  const header = table.createTHead().insertRow();
+  for (const title of ['Model', 'Provider', 'Enable', '']) {
+    const cell = element('th', title);
+    cell.scope = 'col';
+    if (!title) cell.setAttribute('aria-label', 'Actions');
+    header.append(cell);
+  }
+  const body = table.createTBody();
+  for (const model of models) {
+    const row = body.insertRow();
+    const name = row.insertCell();
+    name.className = 'setup-model';
+    name.append(element('strong', model.name));
+    if (model.model !== model.name) name.append(element('code', model.model));
+    name.append(element('small', model.provider, 'setup-compact-provider'));
+    row.insertCell().textContent = model.provider;
+
+    const toggle = command('', `${model.enabled ? 'disable' : 'enable'}:${model.name}`, 'setup-enable');
+    toggle.setAttribute('role', 'switch');
+    toggle.setAttribute('aria-checked', String(model.enabled));
+    toggle.setAttribute('aria-label', `Enable ${model.name}`);
+    toggle.title = `${model.enabled ? 'Disable' : 'Enable'} ${model.name}`;
+    toggle.dataset.name = model.name;
+    row.insertCell().append(toggle);
+    const edit = command('Edit', `edit:${model.name}`, 'setup-edit');
+    edit.setAttribute('aria-label', `Edit ${model.name}`);
+    edit.dataset.name = model.name;
+    row.insertCell().append(edit);
+  }
+  scroller.append(table);
+  if (!models.length) scroller.append(element('p', 'No models configured.', 'muted'));
+  panel.append(toolbar, scroller);
+  return panel;
+}
+
+function modelEditor(element, prompt) {
+  const panel = element('section', null, 'setup-choices setup-model-editor');
+  panel.append(element('h3', prompt.title));
+  const values = prompt.edit;
+  function field(title, value, type = 'text') {
+    const label = element('label', title);
+    const input = element('input');
+    input.type = type;
+    input.spellcheck = false;
+    input.required = true;
+    input.value = value;
+    label.append(input);
+    panel.append(label);
+    return input;
+  }
+  const model = field('Model ID', values.model);
+  const url = values.base_url != null ? field('Local base URL', values.base_url, 'url') : null;
+  const key = values.key_env != null ? field('Credential environment variable', values.key_env) : null;
+  if (key) {
+    key.required = false;
+    key.pattern = '[A-Za-z_][A-Za-z0-9_]*';
+    key.placeholder = 'Variable name only';
+  }
+  const capacity = field('Capacity', values.capacity === 'unlimited' ? 1 : values.capacity, 'number');
+  capacity.min = 1;
+  const limits = element('div', null, 'setup-model-capacity');
+  panel.append(limits);
+  limits.append(capacity.parentElement);
+  const unlimited = element('input');
+  unlimited.type = 'checkbox';
+  unlimited.checked = capacity.disabled = values.capacity === 'unlimited';
+  unlimited.onchange = () => { capacity.disabled = unlimited.checked; };
+  const limit = element('label', null, 'setup-unlimited');
+  limit.append(unlimited, 'Unlimited');
+  limits.append(limit);
+  return {
+    panel, model,
+    get value() {
+      return JSON.stringify({
+        model: model.value.trim(), capacity: unlimited.checked ? 'unlimited' : capacity.valueAsNumber,
+        base_url: url?.value.trim(), key_env: key?.value.trim(),
+      });
+    },
+  };
+}
+
 export function setupWizard({ api, element, dirty, saved, copyKey, standalone = false }) {
   const dialog = element('dialog');
   dialog.id = 'setup-dialog';
@@ -252,8 +361,40 @@ export function setupWizard({ api, element, dirty, saved, copyKey, standalone = 
   }
 
   function render(prompt, previous) {
+    const returning = question?.id;
     question = prompt;
     title.textContent = flowTitles[prompt.flow];
+    if (prompt.id === 'model-list') {
+      const scrollTop = fields.querySelector('.setup-catalog-scroll')?.scrollTop || 0;
+      const focused = document.activeElement?.dataset.name;
+      control = { value: 'continue' };
+      const panel = modelList(element, prompt.models || [], value => {
+        if (!next.disabled) advance([...answers, { id: 'model-list', value }]);
+      });
+      updateGuide();
+      fields.replaceChildren(panel);
+      icons();
+      panel.querySelector('.setup-catalog-scroll').scrollTop = scrollTop;
+      const change = answers[lastModelChange()]?.value;
+      let target;
+      if (returning === 'model-list' && focused) {
+        target = [...panel.querySelectorAll('[role=switch]')].find(button => button.dataset.name === focused);
+      } else if (returning === 'model-edit' && change?.startsWith('edit:')) {
+        target = [...panel.querySelectorAll('.setup-edit')].find(button => button.dataset.name === change.slice(5));
+      } else if (change === 'new' && !previous) {
+        target = panel.querySelector('tr:last-child .setup-edit');
+      }
+      (target || panel.querySelector('.primary')).focus({ preventScroll: true });
+      target?.closest('tr').scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    if (prompt.id === 'model-edit') {
+      control = modelEditor(element, prompt);
+      updateGuide();
+      fields.replaceChildren(control.panel);
+      control.model.focus();
+      return;
+    }
     if (prompt.choice_buttons) {
       const group = choiceButtons(prompt, previous);
       updateGuide();
@@ -281,7 +422,7 @@ export function setupWizard({ api, element, dirty, saved, copyKey, standalone = 
       control.spellcheck = false;
     }
     control.id = label.htmlFor;
-    control.value = prompt.default || '';
+    if (control.type !== 'file') control.value = previous?.id === prompt.id ? previous.value : prompt.default || '';
     updateGuide();
     fields.replaceChildren(label, control);
     control.focus();
@@ -314,7 +455,7 @@ export function setupWizard({ api, element, dirty, saved, copyKey, standalone = 
       if (dirty?.()) throw new Error('Save or discard your profile edits first.');
       const headers = { 'Content-Type': 'application/json' };
       if (version) headers['If-Match'] = version;
-      const body = JSON.stringify(cancelRun ? { cancel: true } : { answers: updated });
+      const body = JSON.stringify(cancelRun ? { cancel: true } : { answers: updated, model_table: true });
       const response = await api('setup', { method: 'POST', headers, body });
       version = response.headers.get('etag');
       const result = await response.json();
@@ -353,7 +494,8 @@ export function setupWizard({ api, element, dirty, saved, copyKey, standalone = 
     } finally {
       next.hidden = !question;
       back.hidden = !question || !answers.length;
-      next.textContent = question?.id === 'format' ? 'Finish' : 'Continue';
+      back.textContent = question?.id === 'model-list' && lastModelChange() >= 0 ? 'Undo change' : 'Back';
+      next.textContent = question?.id === 'format' ? 'Finish' : question?.id === 'model-edit' ? 'Apply changes' : 'Continue';
       cancel.textContent = question || standalone ? 'Cancel' : 'Close';
       next.disabled = back.disabled = cancel.disabled = false;
     }
@@ -369,7 +511,10 @@ export function setupWizard({ api, element, dirty, saved, copyKey, standalone = 
       error.textContent = failure.message;
     }
   };
-  back.onclick = () => advance(answers.slice(0, -1));
+  function lastModelChange() {
+    return answers.findLastIndex(answer => answer.id === 'model-list');
+  }
+  back.onclick = () => advance(answers.slice(0, question.id === 'model-list' ? lastModelChange() : -1));
   cancel.onclick = () => standalone ? advance([], true) : dialog.close();
   dialog.oncancel = event => {
     if (cancel.disabled || standalone) event.preventDefault();

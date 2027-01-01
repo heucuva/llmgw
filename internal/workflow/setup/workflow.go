@@ -30,6 +30,8 @@ type Prompt struct {
 	Default       string        `json:"default,omitempty"`
 	ChoiceButtons []Choice      `json:"choice_buttons,omitempty"`
 	Multiline     bool          `json:"multiline,omitempty"`
+	Models        []modelRow    `json:"models,omitempty"`
+	Edit          *modelEdit    `json:"edit,omitempty"`
 	Destinations  []Destination `json:"destinations,omitempty"`
 	Review        *Review       `json:"review,omitempty"`
 }
@@ -79,6 +81,7 @@ type ReviewModel struct {
 
 type Options struct {
 	Path, Output string
+	ModelTable   bool
 	Authorize    func(gateway.Config, []byte) error
 	Ask          func(Prompt) (string, error)
 	// ReadPassphrase uses a hidden terminal prompt, never a replayable answer.
@@ -101,15 +104,15 @@ type Result struct {
 type session struct {
 	Options
 	Result
-	original       []byte
-	previous       gateway.Config
-	action         string
-	mode           string
-	stage          string
-	notes          []string
-	mapped         map[string]poolUse
-	localChatModel string
-	hostedChat     map[string]bool
+	original   []byte
+	previous   gateway.Config
+	action     string
+	mode       string
+	stage      string
+	notes      []string
+	mapped     map[string]poolUse
+	localChat  map[string]bool
+	hostedChat map[string]bool
 }
 
 type stage struct {
@@ -326,8 +329,8 @@ func (s *session) askPrompt(prompt Prompt) (string, error) {
 }
 
 func (s *session) review() error {
-	if s.localChatModel != "" {
-		model := s.Config.Model(s.localChatModel)
+	for name := range s.localChat {
+		model := s.Config.Model(name)
 		if model != nil && model.BaseURL == fmt.Sprintf("http://127.0.0.1:%d/v1", s.Config.Runtime.WithDefaults().OllamaPort) {
 			return errors.New("local Chat server must use a different address from the managed Ollama server")
 		}

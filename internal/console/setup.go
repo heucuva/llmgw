@@ -68,8 +68,9 @@ func (console *Console) serveWizard(out http.ResponseWriter, req *http.Request) 
 // leaves no server-side session, uploaded catalog or partially saved profile.
 func (console *Console) setup(out http.ResponseWriter, req *http.Request) {
 	var input struct {
-		Cancel  bool `json:"cancel"`
-		Answers []struct {
+		Cancel     bool `json:"cancel"`
+		ModelTable bool `json:"model_table"`
+		Answers    []struct {
 			ID    string `json:"id"`
 			Value string `json:"value"`
 		} `json:"answers"`
@@ -127,6 +128,7 @@ func (console *Console) setup(out http.ResponseWriter, req *http.Request) {
 
 	result, err := setup.Run(req.Context(), setup.Options{
 		Path:           console.profile,
+		ModelTable:     input.ModelTable,
 		ReadPassphrase: readPassphrase,
 		Authorize: func(_ gateway.Config, original []byte) error {
 			if console.SetupOnly {

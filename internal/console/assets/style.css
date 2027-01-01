@@ -379,6 +379,51 @@ dialog::backdrop { background: #11282155 }
   border: solid var(--on-accent); border-width: 0 2px 2px 0; transform: rotate(45deg);
 }
 .setup-options strong { font-weight: 780 }
+#setup-dialog:has(.setup-catalog) { width: min(880px, 94%) }
+.setup-fields:has(.setup-catalog) { display: flex; flex-direction: column; overflow: visible; min-height: 0 }
+.setup-catalog { display: flex; flex-direction: column; min-height: 0; gap: 14px }
+.setup-catalog-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px }
+.setup-catalog h3, .setup-model-editor h3 { font-size: 16px; font-weight: 780; margin: 0 auto 0 0 }
+.setup-catalog h3 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px }
+#setup-dialog .setup-catalog button { width: auto; height: 35px; min-height: 0; padding: 0 12px; margin: 0; font-size: 13px; gap: 6px }
+.setup-catalog-bar svg { width: 16px; height: 16px; stroke-width: 2.4 }
+.setup-catalog-scroll { overflow: auto; scrollbar-width: thin; min-height: 0 }
+.setup-catalog table { table-layout: fixed; text-align: left; white-space: normal; overflow-wrap: anywhere }
+.setup-catalog th { position: sticky; top: 0; z-index: 1; box-shadow: inset 0 -1px var(--rule) }
+.setup-catalog tbody tr { scroll-margin-top: 40px }
+.setup-catalog :is(td, th) { padding: 7px 12px }
+.setup-catalog :is(td, th):nth-child(2) { width: 30% }
+.setup-catalog :is(td, th):nth-child(3) { width: 86px; text-align: center }
+.setup-catalog :is(td, th):last-child { width: 80px }
+.setup-catalog .setup-model strong { font-size: 14px; font-weight: 760 }
+.setup-catalog .setup-compact-provider { display: none }
+#setup-dialog .setup-catalog .setup-edit { margin-left: auto; background: var(--subtle); border: 0; height: 32px }
+#setup-dialog .setup-catalog .setup-edit:hover { color: var(--accent); background: var(--tint) }
+#setup-dialog .setup-catalog .setup-enable {
+  margin: 0 auto; padding: 0; width: 44px; border: 0; background: transparent; position: relative;
+}
+.setup-enable::before, .setup-enable::after { content: ''; position: absolute; border-radius: 20px }
+.setup-enable::before { width: 40px; height: 23px; background: var(--border) }
+.setup-enable::after { width: 17px; height: 17px; background: var(--surface); transform: translateX(-8px) }
+.setup-enable[aria-checked=true]::before { background: var(--accent) }
+.setup-enable[aria-checked=true]::after { transform: translateX(8px); background: var(--on-accent) }
+.setup-enable:hover::before { outline: 2px solid var(--muted); outline-offset: 1px }
+.setup-model-editor { padding: 0 5px }
+.setup-model-editor input { display: block }
+.setup-model-capacity { display: grid; grid-template-columns: minmax(0, 12rem) auto; align-items: end; justify-content: start; gap: 16px }
+#setup-dialog .setup-model-editor .setup-unlimited { display: flex; gap: 7px; min-height: 44px; align-items: center; font-weight: 600 }
+.setup-unlimited input { width: 16px; height: 16px; min-height: 0; margin: 0; accent-color: var(--accent) }
+@media (max-width: 620px) {
+  .setup-catalog h3 { flex: 1 0 100% }
+  .setup-catalog-bar button { flex: 1 }
+  .setup-catalog :is(td, th) { padding: 9px 5px }
+  .setup-catalog :is(td, th):nth-child(2) { display: none }
+  .setup-catalog :is(td, th):nth-child(3) { width: 60px }
+  .setup-catalog :is(td, th):last-child { width: 58px }
+  .setup-catalog .setup-compact-provider { display: block; font-size: 12px; margin-top: 2px }
+  #setup-dialog .setup-catalog .setup-edit { padding-inline: 9px }
+  #setup-dialog:has(.setup-catalog, .setup-model-editor) .actions button { white-space: normal; font-size: 13px; line-height: 1.25 }
+}
 .setup-review + .setup-choices legend small { margin-top: 2px }
 .setup-review + .setup-choices legend { margin-bottom: 6px }
 .setup-review {

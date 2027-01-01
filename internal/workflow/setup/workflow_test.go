@@ -96,6 +96,35 @@ func TestGuidedBranches(t *testing.T) {
 	}
 }
 
+func TestModelTableEdits(t *testing.T) {
+	model := gateway.Model{Name: "remote", Remote: true, Capacity: 1, Target: gateway.Target{
+		Model: "first", BaseURL: "https://api.groq.com/openai/v1", KeyEnv: "GROQ_API_KEY",
+	}}
+	for _, answer := range []string{
+		`{"model":"next","capacity":1,"key_env":""}`,
+		`{"model":"next","capacity":1,"key_env":"GROQ_API_KEY","base_url":"https://other.example"}`,
+		`{"model":"next","capacity":0,"key_env":"GROQ_API_KEY"}`,
+	} {
+		edit := session{Options: Options{Ask: func(Prompt) (string, error) { return answer, nil }}}
+		candidate := model
+		if err := edit.editModel(&candidate); err == nil {
+			t.Errorf("accepted invalid remote edit: %s", answer)
+		}
+	}
+
+	model.Account, model.BaseURL, model.KeyEnv = "managed", "", ""
+	edit := session{Options: Options{Ask: func(prompt Prompt) (string, error) {
+		if prompt.Edit.BaseURL != nil || prompt.Edit.KeyEnv != nil {
+			t.Fatal("account settings should not be offered for editing")
+		}
+
+		return `{"model":"next","capacity":"unlimited"}`, nil
+	}}}
+	if err := edit.editModel(&model); err != nil || model.Account != "managed" || model.Model != "next" || model.Capacity != units.UnlimitedSlots || !edit.hostedChat[model.Name] {
+		t.Fatalf("unexpected account-backed model edit: %+v, %v", model, err)
+	}
+}
+
 func TestProviderSetupEdit(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "gateway.yaml")

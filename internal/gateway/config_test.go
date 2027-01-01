@@ -562,6 +562,31 @@ func TestRuntimeOverrides(t *testing.T) {
 	}
 }
 
+func TestUnlimitedCapacityProfile(t *testing.T) {
+	for _, extension := range []string{".yaml", ".json"} {
+		for _, expanded := range []bool{false, true} {
+			config := DefaultConfig()
+			config.ExplicitDefaults = expanded
+			config.Model(DefaultName).Capacity = units.UnlimitedSlots
+			config.Pool("standard").Capacity = units.UnlimitedSlots
+			config.Pool("simple").Members[0].Capacity = units.UnlimitedSlots
+			path := filepath.Join(t.TempDir(), "slots"+extension)
+			if err := config.Save(path); err != nil {
+				t.Fatal(err)
+			}
+
+			loaded, err := Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if loaded.Model(DefaultName).Capacity != units.UnlimitedSlots || loaded.Pool("standard").Capacity != units.UnlimitedSlots || loaded.Pool("simple").Members[0].Capacity != units.UnlimitedSlots {
+				t.Fatalf("%s expanded=%t lost unlimited capacity", extension, expanded)
+			}
+		}
+	}
+}
+
 func TestSaveYAML(t *testing.T) {
 	config := DefaultConfig()
 	config.ExplicitDefaults = true

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/heucuva/llmgw/internal/documents"
+	"github.com/heucuva/llmgw/internal/units"
 )
 
 const (
@@ -81,8 +82,8 @@ type PoolStatus struct {
 	QueueStats
 	Name      string        `json:"name"`
 	Strategy  string        `json:"strategy"`
-	Capacity  int           `json:"capacity"`
-	Available int           `json:"available"`
+	Capacity  units.Slots   `json:"capacity"`
+	Available units.Slots   `json:"available"`
 	Active    int           `json:"active"`
 	Queued    int           `json:"queued"`
 	Members   []ModelStatus `json:"members"`
@@ -98,8 +99,8 @@ type WarmupStatus struct {
 type ModelStatus struct {
 	Name              string        `json:"name"`
 	Active            int           `json:"active"`
-	Capacity          int           `json:"capacity"`
-	Available         int           `json:"available"`
+	Capacity          units.Slots   `json:"capacity"`
+	Available         units.Slots   `json:"available"`
 	Disabled          bool          `json:"disabled,omitempty"`
 	Pools             []string      `json:"pools,omitempty"`
 	Warmup            *WarmupStatus `json:"warmup,omitempty"`
@@ -114,6 +115,7 @@ type ModelStatus struct {
 	Output            int64         `json:"output_tokens"`
 	OutputRate        float64       `json:"output_rate"`
 	outputTime        time.Duration
+	lastUsed          time.Time
 }
 
 type modelTotals struct {
@@ -264,7 +266,9 @@ func (stats *statistics) counters(name, pool string) [2]*ModelStatus {
 func (stats *statistics) reserved(worker Endpoint, mode reservationMode) {
 	stats.mu.Lock()
 	defer stats.mu.Unlock()
+	now := time.Now()
 	for _, counter := range stats.counters(worker.Name, worker.Pool) {
+		counter.lastUsed = now
 		switch {
 		case mode.retry:
 			counter.Retries++
@@ -322,6 +326,10 @@ func (stats *statistics) generation(name, pool string, start time.Time, usage *t
 	}
 
 	for _, counter := range stats.counters(name, pool) {
+		if start.After(counter.lastUsed) {
+			counter.lastUsed = start
+		}
+
 		counter.Calls++
 		counter.MeanMS += (float64(elapsed)/float64(time.Millisecond) - counter.MeanMS) / float64(counter.Calls)
 		counter.Input += input
@@ -342,10 +350,12 @@ func (stats *statistics) snapshot(pools ...PoolStatus) Status {
 	result := stats.totals
 	result.Costs = stats.costs.snapshot(now)
 	result.Pools = pools
+	memberships := make(map[string][]string)
 	for index := range result.Pools {
 		pool := &result.Pools[index]
 		pool.QueueStats = stats.queues[pool.Name]
 		for index, member := range pool.Members {
+			memberships[member.Name] = append(memberships[member.Name], pool.Name)
 			model := stats.models[member.Name]
 			if model != nil && model.byPool[pool.Name] != nil {
 				counts := *model.byPool[pool.Name]
@@ -384,8 +394,32 @@ func (stats *statistics) snapshot(pools ...PoolStatus) Status {
 		result.History = append(result.History, bin)
 	}
 
-	for _, model := range stats.models {
-		result.Models = append(result.Models, model.ModelStatus)
+	for name, model := range stats.models {
+		counts := model.ModelStatus
+		counts.Pools = memberships[name]
+		result.Models = append(result.Models, counts)
+		delete(memberships, name)
+	}
+
+	for name, names := range memberships {
+		result.Models = append(result.Models, ModelStatus{Name: name, Pools: names})
+	}
+
+	for _, model := range result.Models {
+		lastUsed := func(pool string) time.Time {
+			if totals := stats.models[model.Name]; totals != nil && totals.byPool[pool] != nil {
+				return totals.byPool[pool].lastUsed
+			}
+
+			return time.Time{}
+		}
+		slices.SortFunc(model.Pools, func(left, right string) int {
+			if order := lastUsed(right).Compare(lastUsed(left)); order != 0 {
+				return order
+			}
+
+			return cmp.Compare(left, right)
+		})
 	}
 
 	return result
@@ -413,15 +447,14 @@ func (handler *Handler) Status() Status {
 	defer workers.mu.Unlock()
 	now := workers.now()
 	var pools []PoolStatus
-	memberships := make(map[string][]string)
-	available := make(map[string]int)
-	counted := make(map[*cooldown]int)
+	available := make(map[string]units.Slots)
+	counted := make(map[*cooldown]units.Slots)
 	for _, group := range append(workers.groups(), workers.inactive...) {
 		pool := PoolStatus{Name: group.Name, Strategy: cmp.Or(group.Strategy, priorityStrategy), Active: group.active, Queued: len(group.waiters)}
 		pool.Members = make([]ModelStatus, 0, len(group.slots)+len(group.disabled))
 		for _, slot := range group.slots {
 			capacity := min(slot.worker.Capacity, slot.model.capacity)
-			pool.Capacity += capacity
+			pool.Capacity = pool.Capacity.Add(capacity)
 			name := slot.worker.Name
 			member := ModelStatus{Name: name, Active: slot.active, Capacity: capacity}
 			if times := slot.worker.latency; times != nil {
@@ -434,7 +467,7 @@ func (handler *Handler) Status() Status {
 				}
 			}
 
-			if budget := slot.allowance(now); budget > 0 {
+			if budget := units.Slots(slot.allowance(now)); budget > 0 {
 				member.Available = min(slot.remaining(group), budget)
 				shared := member.Available
 				if timer := slot.cooldown; timer != nil {
@@ -443,28 +476,26 @@ func (handler *Handler) Status() Status {
 				}
 
 				if slot.worker.modelCooldown != nil {
-					available[name] += shared
-					pool.Available += member.Available
+					available[name] = available[name].Add(shared)
+					pool.Available = pool.Available.Add(member.Available)
 				} else {
-					available[name] += member.Available
-					pool.Available += shared
+					available[name] = available[name].Add(member.Available)
+					pool.Available = pool.Available.Add(shared)
 				}
 			}
 
 			pool.Members = append(pool.Members, member)
-			memberships[name] = append(memberships[name], group.Name)
 		}
 
 		for _, member := range group.disabled {
 			name := member.Model
-			capacity := cmp.Or(member.Capacity, workers.models[name].capacity)
+			capacity := min(cmp.Or(member.Capacity, units.UnlimitedSlots), workers.models[name].capacity)
 			pool.Members = append(pool.Members, ModelStatus{Name: name, Capacity: capacity, Disabled: true})
-			memberships[name] = append(memberships[name], group.Name)
 		}
 
 		if group.Capacity > 0 {
 			pool.Capacity = min(pool.Capacity, group.Capacity)
-			pool.Available = min(pool.Available, max(0, group.Capacity-group.active))
+			pool.Available = min(pool.Available, group.Capacity.Remaining(group.active))
 		}
 
 		pools = append(pools, pool)
@@ -472,19 +503,13 @@ func (handler *Handler) Status() Status {
 
 	result := workers.stats.snapshot(pools...)
 	result.Change = handler.change
-	result.Models = slices.DeleteFunc(result.Models, func(model ModelStatus) bool { return memberships[model.Name] == nil })
-	for name, pools := range memberships {
-		state := workers.models[name]
-		index := slices.IndexFunc(result.Models, func(model ModelStatus) bool { return model.Name == name })
-		if index < 0 {
-			index = len(result.Models)
-			result.Models = append(result.Models, ModelStatus{Name: name})
-		}
-
+	result.Models = slices.DeleteFunc(result.Models, func(model ModelStatus) bool { return len(model.Pools) == 0 })
+	for index := range result.Models {
 		model := &result.Models[index]
-		model.Active, model.Capacity, model.Pools = state.active, state.capacity, pools
+		state := workers.models[model.Name]
+		model.Active, model.Capacity = state.active, state.capacity
 		model.Disabled = len(state.groups) == 0
-		model.Available = min(available[name], max(0, state.capacity-state.active))
+		model.Available = min(available[model.Name], state.capacity.Remaining(state.active))
 	}
 
 	slices.SortFunc(result.Models, func(left, right ModelStatus) int { return cmp.Compare(left.Name, right.Name) })

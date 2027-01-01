@@ -293,7 +293,7 @@ func TestGatewayStatus(t *testing.T) {
 
 		var memberCalls int64
 		for _, group := range status.Pools {
-			if group.Strategy == "" || group.Capacity < group.Active || group.Name == "simple" && group.Capacity == 0 {
+			if group.Strategy == "" || group.Capacity < units.Slots(group.Active) || group.Name == "simple" && group.Capacity == 0 {
 				t.Errorf("unexpected pool metrics: %+v", group)
 			}
 
@@ -307,6 +307,69 @@ func TestGatewayStatus(t *testing.T) {
 
 		if memberCalls != 2 {
 			t.Fatalf("expected one classification and one direct call across all pools, got %d", memberCalls)
+		}
+	}
+}
+
+func TestMembershipOrder(t *testing.T) {
+	var stats statistics
+	var pools []PoolStatus
+	for _, name := range []string{"zulu", "standard", "complex", "simple", "planner", "alpha", "beta"} {
+		pools = append(pools, PoolStatus{Name: name, Members: []ModelStatus{{Name: "local"}}})
+	}
+
+	check := func(want string) {
+		t.Helper()
+		if got := strings.Join(stats.snapshot(pools...).Models[0].Pools, ","); got != want {
+			t.Fatalf("memberships: got %s, want %s", got, want)
+		}
+	}
+	check("alpha,beta,complex,planner,simple,standard,zulu")
+	now := time.Now()
+	stats.generation("local", "standard", now.Add(-time.Second), nil)
+	stats.generation("local", "simple", now.Add(-time.Minute), nil)
+	stats.reserved(Endpoint{Name: "local", Pool: "zulu"}, reservationMode{})
+	check("zulu,standard,simple,alpha,beta,complex,planner")
+}
+
+func TestUnlimitedSlots(t *testing.T) {
+	config := DefaultConfig()
+	config.Model(DefaultName).Capacity = units.UnlimitedSlots
+	config.Pool("simple").Members[0].Capacity = 1
+	config.Pool("standard").Capacity = 2
+	config.Pool("complex").Capacity = units.UnlimitedSlots
+	config.Pool("complex").Members[0].Capacity = units.UnlimitedSlots
+	if err := config.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	workers := newPool(config)
+	handler := &Handler{router: &router{workers: workers}}
+	for _, work := range []Workload{Simple, Standard, Standard, Complex, Complex, Complex} {
+		_, release, err := workers.acquire(work, ChatAPI, requirements{})
+		if err != nil {
+			t.Fatalf("reserve %s: %v", work, err)
+		}
+
+		defer release()
+	}
+
+	for _, work := range []Workload{Simple, Standard} {
+		if _, _, err := workers.acquire(work, ChatAPI, requirements{targetPool: string(work)}); err != ErrBusy {
+			t.Fatalf("finite %s ceiling not enforced: %v", work, err)
+		}
+	}
+
+	status := handler.Status()
+	for _, model := range status.Models {
+		if model.Name == DefaultName && (model.Active != 6 || model.Available != units.UnlimitedSlots || model.Capacity != units.UnlimitedSlots) {
+			t.Fatalf("unexpected unlimited model status: %+v", model)
+		}
+	}
+
+	for _, pool := range status.Pools {
+		if pool.Name == "complex" && (pool.Available != units.UnlimitedSlots || pool.Capacity != units.UnlimitedSlots) {
+			t.Fatalf("unexpected unlimited pool status: %+v", pool)
 		}
 	}
 }
@@ -326,7 +389,7 @@ func TestSlotAvailability(t *testing.T) {
 	handler := &Handler{router: &router{workers: workers}}
 	now := time.Date(2026, time.December, 28, 9, 0, 0, 0, time.UTC)
 	workers.now = func() time.Time { return now }
-	check := func(active, available int) {
+	check := func(active int, available units.Slots) {
 		t.Helper()
 		status := handler.Status()
 		checkRows := func(rows []ModelStatus, active int) {
@@ -406,7 +469,7 @@ func TestCooldownSlotCounts(t *testing.T) {
 	simple.Members = append(simple.Members, Member{Model: other.Name}, Member{Model: third.Name})
 	workers := newPool(config)
 	handler := &Handler{router: &router{workers: workers}}
-	check := func(modelFree, poolFree int) {
+	check := func(modelFree, poolFree units.Slots) {
 		t.Helper()
 		status := handler.Status()
 		for _, row := range status.Models {
@@ -451,7 +514,7 @@ func TestCooldownSlotCounts(t *testing.T) {
 	}
 
 	check(0, 3)
-	for remaining := 2; remaining >= 0; remaining-- {
+	for remaining := units.Slots(2); remaining >= 0; remaining-- {
 		_, release, err := workers.acquire(Simple, ChatAPI, requirements{})
 		if err != nil {
 			t.Fatal(err)
@@ -1955,7 +2018,7 @@ func TestContextRetryLimits(t *testing.T) {
 			workers := handler.router.workers
 			switch test.name {
 			case "busy":
-				workers.models[large.Name].active = large.Capacity
+				workers.models[large.Name].active = int(large.Capacity)
 			case "cooling alternative":
 				workers.models[large.Name].cooldown.record(workers.now())
 			}

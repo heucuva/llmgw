@@ -7,6 +7,7 @@ import { Chart, LineController, LineElement, PointElement, LinearScale, Category
 
 Chart.register(LineController, LineElement, PointElement, LinearScale, CategoryScale, Filler, Tooltip, Legend);
 export { Chart };
+export { createElement as icon, ChevronDown, ChevronUp, ChevronsUpDown } from 'lucide';
 export { createParser } from 'eventsource-parser';
 
 export function icons() {

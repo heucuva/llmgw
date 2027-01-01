@@ -18,6 +18,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/gateway"
+	"github.com/heucuva/llmgw/internal/units"
 	"github.com/heucuva/llmgw/internal/workflow/setup"
 	"github.com/spf13/cobra"
 )
@@ -307,7 +308,10 @@ func TestStatusCapacity(t *testing.T) {
 	status := gateway.Status{CapacityStats: gateway.CapacityStats{
 		GatewayBusy: 7, CapacityRecoveries: 2,
 		QueueStats: gateway.QueueStats{QueueFull: 3, QueueTimeout: 4, QueueDisabled: 5, PoolInactive: 6},
-	}, Models: []gateway.ModelStatus{{Name: "cooling", Capacity: 1}, {Name: "ready", Capacity: 2, Available: 2}},
+	}, Models: []gateway.ModelStatus{
+		{Name: "cooling", Capacity: 1}, {Name: "ready", Capacity: 2, Available: 2},
+		{Name: "open", Active: 4, Capacity: units.UnlimitedSlots, Available: units.UnlimitedSlots},
+	},
 		Pools: []gateway.PoolStatus{{Name: "standard", Active: 2, Available: 3, Queued: 1,
 			QueueStats: gateway.QueueStats{QueueFull: 1, QueueTimeout: 0, QueueDisabled: 3, PoolInactive: 4},
 		}}}
@@ -322,6 +326,7 @@ func TestStatusCapacity(t *testing.T) {
 		"Reservations blocked: 3 full | 4 timed out | 5 queue disabled | 6 inactive",
 		"cooling 0/0 0",
 		"ready 0/2 2",
+		"open 4/unlimited unlimited",
 		"POOL ACTIVE AVAILABLE QUEUED FULL TIMEOUT DISABLED INACTIVE standard 2 3 1 1 0 3 4",
 	} {
 		if !strings.Contains(text, want) {

@@ -102,7 +102,7 @@ nav a:focus-visible { outline-offset: -3px }
 nav a:hover { color: var(--accent); background: var(--hover) }
 nav a[aria-current] { color: var(--accent); background: var(--tint); border-bottom-color: currentColor }
 .load { font-size: 13px; color: var(--muted); margin-right: 14px; white-space: nowrap }
-.load b { color: var(--ink); width: 4ch; text-align: right }
+.load b { color: var(--ink); min-width: 4ch; text-align: right }
 .load progress { margin: 0; width: 100px }
 #live-tools { gap: 5px }
 #live-tools .icon { width: 35px; height: 35px; border: none; color: var(--muted) }
@@ -215,11 +215,22 @@ dd { margin: 0; text-align: right; font-weight: 720; overflow-wrap: anywhere; pa
 #model-means div { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 1px solid var(--rule) }
 #model-means dt { border: 0; overflow-wrap: anywhere }
 #model-means dd { border: 0; white-space: nowrap }
-.memberships { display: flex; gap: 5px; flex-wrap: wrap }
+.memberships { display: flex; align-items: center; gap: 5px; flex-wrap: wrap }
 .memberships .pill:hover { background: var(--accent); color: var(--on-accent); text-decoration: none }
+.memberships .pill { max-width: 100% }
+.membership-toggle { gap: 2px; height: 24px; padding: 0 5px; background: transparent; color: var(--muted); border-radius: 4px; font-size: 12px }
+.membership-toggle:hover { color: var(--accent); border-color: currentColor }
+.membership-toggle svg, #model-columns svg { width: 13px; height: 13px; stroke-width: 2.5; flex: none }
+#models .inventory :is(th, td) { padding-inline: 6px }
+#models .inventory th { padding-block: 0 }
+#model-columns button { width: 100%; height: 36px; padding: 0; gap: 2px; justify-content: flex-end; background: transparent; border: 0; border-radius: 0 }
+#model-columns th:nth-child(-n+2) button { justify-content: flex-start }
+#model-columns th[aria-sort=none] svg { opacity: .55 }
+#model-columns th:not([aria-sort=none]), #model-columns button:hover { color: var(--accent) }
+#model-columns button:focus-visible { outline-offset: -2px }
 #pool-select { min-width: min(170px, 100%); font-weight: 720 }
 #pool-members td:nth-child(2) { white-space: nowrap; min-width: 0 }
-:is(#models, #pools) .inventory :is(th, td) { padding-inline: 9px }
+#pools .inventory :is(th, td) { padding-inline: 9px }
 :is(#models, #pools) .inventory :is(th, td):first-child:not(.empty) {
   position: sticky; left: 0; min-width: 112px; max-width: 160px; white-space: normal; overflow-wrap: anywhere; box-shadow: 1px 0 var(--rule);
 }
@@ -626,10 +637,11 @@ article strong { display: block; margin-bottom: 6px; color: var(--accent); font-
   #cache .pager { gap: 6px }
   #file-dialog { padding: 12px }
   .bar { display: grid; grid-template-columns: minmax(0,1fr) auto auto; gap: 7px; padding-block: 9px }
+  .brand { max-width: 100% }
   #theme { grid-area: 1 / 2 }
   #logout { grid-area: 1 / 3 }
   #connection { grid-area: 2 / 1; margin-left: 5px; font-size: 12px }
-  #live-tools { grid-area: 2 / 2 / 3 / 4; margin-left: auto }
+  #live-tools { grid-area: 2 / 1 / 3 / -1; margin-left: auto }
   .load { margin-right: 0; gap: 3px; font-size: 12px }
   .bar:has(#logout[hidden]) { grid-template-columns: 1fr auto; column-gap: 4px }
   .bar:has(#logout[hidden]) #theme { grid-row: 1 / 3 }

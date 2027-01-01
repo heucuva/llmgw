@@ -645,7 +645,7 @@ func TestCompactionEscalation(t *testing.T) {
 			}
 
 			if test.name == "busy" {
-				workers.models[special.Name].active = special.Capacity
+				workers.models[special.Name].active = int(special.Capacity)
 			}
 
 			initialActive := workers.models[special.Name].active

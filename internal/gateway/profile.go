@@ -42,7 +42,7 @@ type Model struct {
 	TaskCapabilities        map[string]int `json:"task_capabilities,omitempty"`
 	Remote                  bool           `json:"remote,omitempty"`
 	Disabled                bool           `json:"disabled,omitempty"`
-	Capacity                int            `json:"capacity"`
+	Capacity                units.Slots    `json:"capacity"`
 	APIs                    []string       `json:"apis"`
 	PlanningAPI             string         `json:"planning_api,omitempty"`
 	DisableChatTools        bool           `json:"disable_chat_tools,omitempty"`
@@ -57,9 +57,9 @@ type Model struct {
 }
 
 type Member struct {
-	Model    string `json:"model"`
-	Capacity int    `json:"capacity,omitempty"`
-	Disabled bool   `json:"disabled,omitempty"`
+	Model    string      `json:"model"`
+	Capacity units.Slots `json:"capacity,omitempty"`
+	Disabled bool        `json:"disabled,omitempty"`
 	Settings
 }
 
@@ -68,7 +68,7 @@ type PoolConfig struct {
 	Classifications    []Workload        `json:"classifications"`
 	Priority           int               `json:"priority,omitempty"`
 	Strategy           string            `json:"strategy,omitempty"`
-	Capacity           int               `json:"capacity,omitempty"`
+	Capacity           units.Slots       `json:"capacity,omitempty"`
 	Disabled           bool              `json:"disabled,omitempty"`
 	ReasoningEffortMap map[string]string `json:"reasoning_effort_map,omitempty"`
 	Defaults           Settings          `json:"defaults,omitzero"`
@@ -380,7 +380,7 @@ func (group PoolConfig) endpoint(model Model, member Member) Endpoint {
 		worker.Priority = *settings.Priority
 	}
 
-	if member.Capacity != 0 {
+	if member.Capacity != 0 && member.Capacity != units.UnlimitedSlots {
 		worker.Capacity = member.Capacity
 	}
 

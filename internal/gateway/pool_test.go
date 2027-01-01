@@ -1701,7 +1701,7 @@ func TestConcurrentCapacity(t *testing.T) {
 
 	group.Wait()
 	close(slots)
-	if len(slots) != 2*worker.Capacity {
+	if len(slots) != 2*int(worker.Capacity) {
 		t.Fatalf("reserved %d slots", len(slots))
 	}
 

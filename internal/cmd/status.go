@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/heucuva/llmgw/internal/gateway"
+	"github.com/heucuva/llmgw/internal/units"
 	"github.com/spf13/cobra"
 )
 
@@ -247,10 +248,10 @@ func writeStatus(out io.Writer, status gateway.Status) error {
 	table := tabwriter.NewWriter(out, 0, 0, 3, ' ', 0)
 	fmt.Fprintln(table, "MODEL\tSLOTS USED\tAVAILABLE\tCALLS\tMEAN\tOUT\tREASONING WARN/STOP\tPOOLS")
 	for _, model := range status.Models {
-		fmt.Fprintf(table, "%s\t%d/%d\t%d\t%d\t%.1fms\t%d\t%d/%d\t%s\n",
+		fmt.Fprintf(table, "%s\t%d/%s\t%s\t%d\t%.1fms\t%d\t%d/%d\t%s\n",
 			cleanText(model.Name),
 			model.Active,
-			model.Active+model.Available,
+			model.Available.Add(units.Slots(model.Active)),
 			model.Available,
 			model.Calls,
 			model.MeanMS,
@@ -262,7 +263,7 @@ func writeStatus(out io.Writer, status gateway.Status) error {
 
 	fmt.Fprintln(table, "\nPOOL\tACTIVE\tAVAILABLE\tQUEUED\tFULL\tTIMEOUT\tDISABLED\tINACTIVE")
 	for _, pool := range status.Pools {
-		fmt.Fprintf(table, "%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
+		fmt.Fprintf(table, "%s\t%d\t%s\t%d\t%d\t%d\t%d\t%d\n",
 			cleanText(pool.Name),
 			pool.Active,
 			pool.Available,

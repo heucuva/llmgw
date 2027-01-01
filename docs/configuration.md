@@ -707,8 +707,12 @@ is always a reference, never a replacement upstream ID.
   belong to the model.
 - Model `capacity` is the shared ceiling across **all** memberships and APIs.
   A pool's optional `capacity` caps its total reservations; a member's optional
-  `capacity` caps only that model in the pool. A slot stays occupied until the
-  stream ends. Other clients of the upstream server are not measured.
+  `capacity` caps only that model in the pool. Use a positive integer or
+  `capacity: unlimited` (`"capacity": "unlimited"` in JSON). `unlimited`
+  removes only that level's ceiling. For example, an unlimited model in a
+  pool with `capacity: 4` can still take at most four slots in that pool.
+  Schedules and cooldowns still apply. A slot stays occupied until the stream
+  ends. Other clients of the upstream server are not measured.
 - `disabled: true` on a pool, model or member excludes that association. With
   `allow_remote: false`, no remote model is used. For overflow-only routing,
   put remote workers in separate pools with higher numeric pool priorities.

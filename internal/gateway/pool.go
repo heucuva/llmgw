@@ -76,7 +76,7 @@ type Endpoint struct {
 	Remote                  bool             `json:"remote"`
 	Disabled                bool             `json:"disabled,omitempty"`
 	Priority                int              `json:"priority"`
-	Capacity                int              `json:"capacity"`
+	Capacity                units.Slots      `json:"capacity"`
 	Workloads               []Workload       `json:"workloads"`
 	APIs                    []string         `json:"apis"`
 	Vision                  bool             `json:"vision,omitempty"`
@@ -297,7 +297,7 @@ type slot struct {
 
 type modelState struct {
 	active     int
-	capacity   int
+	capacity   units.Slots
 	groups     []*workerGroup
 	cooldown   *cooldown
 	quotaUntil time.Time
@@ -1022,13 +1022,13 @@ func (entry *slot) allowance(now time.Time) int {
 	return entry.cooldown.remaining(now)
 }
 
-func (entry *slot) remaining(group *workerGroup) int {
-	free := min(entry.worker.Capacity-entry.active, entry.model.capacity-entry.model.active)
+func (entry *slot) remaining(group *workerGroup) units.Slots {
+	free := min(entry.worker.Capacity.Remaining(entry.active), entry.model.capacity.Remaining(entry.model.active))
 	if group.Capacity > 0 {
-		free = min(free, group.Capacity-group.active)
+		free = min(free, group.Capacity.Remaining(group.active))
 	}
 
-	return max(0, free)
+	return free
 }
 
 func (entry *slot) available(group *workerGroup) bool {
@@ -1174,5 +1174,9 @@ func (group *workerGroup) prefer(index, best int, strategy, specialty string) bo
 	}
 
 	left, right := group.slots[index].model, group.slots[best].model
-	return left.active*right.capacity < right.active*left.capacity
+	if left.capacity == right.capacity {
+		return left.active < right.active
+	}
+
+	return float64(left.active)/float64(left.capacity) < float64(right.active)/float64(right.capacity)
 }

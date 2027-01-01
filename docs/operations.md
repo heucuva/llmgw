@@ -49,9 +49,18 @@ zero available slots while its schedule or cooldown blocks new work.
   cooling-down or off-schedule member has zero available slots. In-flight
   reservations stay visible. The status API keeps `capacity` separate from
   `available`, which accounts for shared model usage, remaining cooldown
-  allowances and pool limits. Pool counts are not additive: overall slot
-  load counts each model once. A free
-  slot still needs to match the request's routing rules.
+  allowances and pool limits. Both fields are numbers when finite and the
+  string `"unlimited"` when unbounded. Pool counts are not additive: overall
+  slot load counts each model once. When availability is unlimited, the
+  console shows `Unlimited` instead of a percentage. A free slot still needs
+  to match the request's routing rules.
+- The **Models** table shows the five most recently used pools per model,
+  including in-flight reservations. Unused pools follow in alphabetical
+  order. Expand `+N` for the remaining memberships. Search includes hidden
+  pools. Select a column heading to sort, and select it again to reverse the
+  order. Memberships sorts by pool count, Slots by active then available slots.
+  Large counts use decimal SI prefixes (`k`, `M`, `G`); hover for exact counts.
+  Sorting uses the original values, not rounded labels.
 - Each entry in `pools[].members` counts only reservations and model calls
   through that pool. The same registration in `models` combines all pools.
   Its `mean_ms` weights each call equally, not each pool. These are cumulative

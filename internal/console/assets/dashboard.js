@@ -1,10 +1,23 @@
-import { Chart } from './vendor.js';
+import { Chart, ChevronDown, ChevronUp, ChevronsUpDown, icon } from './vendor.js';
 
 const byID = id => document.getElementById(id);
 const text = (id, value) => { byID(id).textContent = value; };
 const number = value => value.toLocaleString();
+const prefixes = ['', 'k', 'M', 'G', 'T', 'P', 'E', 'Z', 'Y', 'R', 'Q'];
+const significant = new Intl.NumberFormat([], {maximumSignificantDigits: 3});
+
+function quantity(value, digits, unit = '') {
+  if (Math.abs(value) < 1000) return (digits == null ? number(value) : value.toFixed(digits)) + (unit ? ` ${unit}` : '');
+  let index = 0;
+  while (Math.abs(+value.toPrecision(3)) >= 1000 && index < prefixes.length - 1) {
+    value /= 1000;
+    index++;
+  }
+  return `${significant.format(value)} ${prefixes[index]}${unit}`;
+}
+
 const sum = (rows, field) => rows.reduce((total, row) => total + (row[field] || 0), 0);
-const duration = ms => ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`;
+const duration = ms => ms >= 1000 ? quantity(ms / 1000, 2, 's') : `${Math.round(ms)} ms`;
 const rate = value => value ? `${value.toFixed(1)} tok/s` : 'N/A';
 const percent = (value, limit) => limit ? `${(value / limit * 100).toFixed(1)}%` : 'N/A';
 const matches = (field, values) => values.join(' ').toLowerCase().includes(byID(field).value.trim().toLowerCase());
@@ -40,34 +53,39 @@ function bytes(value) {
 }
 
 function usedSlots({active, available}) {
-  return `${number(active)} / ${number(active + available)}`;
+  return `${quantity(active)} / ${available === 'unlimited' ? available : quantity(active + available)}`;
 }
 
 function meter(row) {
   const {name, active, available, capacity, disabled} = row;
-  const progress = node('progress');
-  progress.max = active + available || 1;
-  progress.value = active;
-  progress.setAttribute('aria-label', `${name} slots used`);
-  progress.setAttribute('aria-valuetext', `${number(active)} used, ${number(available)} available`);
-  const slots = node('span', progress);
+  const slots = node('span');
   slots.className = 'slot-count';
-  slots.title = `${number(capacity)} configured`;
-  slots.append(usedSlots(row), node('small', `${number(available)} available${disabled ? ' (disabled)' : ''}`));
+  slots.title = `${number(active)} used, ${number(available)} available, ${number(capacity)} configured`;
+  if (available !== 'unlimited') {
+    const progress = node('progress');
+    progress.max = active + available || 1;
+    progress.value = active;
+    progress.setAttribute('aria-label', `${name} slots used`);
+    progress.setAttribute('aria-valuetext', slots.title);
+    slots.append(progress);
+  }
+  slots.append(usedSlots(row));
+  if (available !== 'unlimited') slots.append(node('small', `${quantity(available)} available${disabled ? ' (disabled)' : ''}`));
   return slots;
 }
 
 function table(id, rows, empty) {
   const body = byID(id);
   const focused = document.activeElement;
-  const focusRow = body.contains(focused) && focused.matches('a') ? focused.closest('tr').cells[0].textContent : null;
+  const focusRow = body.contains(focused) && focused.matches('a, .membership-toggle') ? focused.closest('tr').cells[0].textContent : null;
   body.replaceChildren();
   for (const values of rows) {
     const row = node('tr');
     for (const value of values) row.append(node('td', value));
     body.append(row);
     if (focusRow !== null && row.cells[0].textContent === focusRow) {
-      Array.from(row.querySelectorAll('a')).find(link => link.href === focused.href)?.focus({preventScroll: true});
+      const target = focused.matches('a') ? Array.from(row.querySelectorAll('a')).find(link => link.href === focused.href) : null;
+      (target?.hidden === false ? target : row.querySelector('.membership-toggle'))?.focus({preventScroll: true});
     }
   }
   if (!rows.length) {
@@ -173,7 +191,8 @@ function renderPoolSummary(pools) {
 function warmupMeter({name, warmup}) {
   if (!warmup) return 'N/A';
   const {samples, target, failed, stale} = warmup;
-  const meter = node('span', `${number(samples)} / ${number(target)}`);
+  const meter = node('span', `${quantity(samples)} / ${quantity(target)}`);
+  meter.title = `${number(samples)} / ${number(target)}`;
   meter.className = 'warmup';
   const bar = node('progress');
   bar.max = target;
@@ -188,42 +207,111 @@ function warmupMeter({name, warmup}) {
   return meter;
 }
 
+const visibleMemberships = 5;
+const expandedModels = new Set();
+const modelSort = {column: 'Registration', direction: 1};
+const names = new Intl.Collator([], {numeric: true});
+
 function memberships(model) {
   const tags = node('div');
   tags.className = 'memberships';
-  for (const name of model.pools) {
+  const links = model.pools.map(name => {
     const link = poolLink(name);
     link.className = 'pill';
-    tags.append(link);
+    return link;
+  });
+  tags.append(...links);
+  const overflow = links.slice(visibleMemberships);
+  if (overflow.length) {
+    const toggle = node('button');
+    toggle.type = 'button';
+    toggle.className = 'membership-toggle';
+    function update() {
+      const open = expandedModels.has(model.name);
+      for (const link of overflow) link.hidden = !open;
+      toggle.title = open ? `Collapse pools for ${model.name}` : `Show ${number(overflow.length)} more pools for ${model.name}`;
+      toggle.setAttribute('aria-label', toggle.title);
+      toggle.setAttribute('aria-expanded', String(open));
+      toggle.replaceChildren(open ? 'Less' : `+${quantity(overflow.length)}`, icon(open ? ChevronUp : ChevronDown, {'aria-hidden': true}));
+    }
+    toggle.onclick = () => {
+      if (expandedModels.has(model.name)) expandedModels.delete(model.name);
+      else expandedModels.add(model.name);
+      update();
+    };
+    update();
+    tags.append(toggle);
   }
   return tags;
 }
 
-function modelTable(models, empty, pool) {
-  const columns = [['Registration', model => model.name]];
-  if (!pool) columns.push(['Memberships', memberships]);
-  columns.push(['Slots', meter]);
-  if (pool?.strategy === 'fastest') {
-    columns.push(['Warm-up', warmupMeter, 'Current successful latency samples / configured target for this pool']);
+function metric(value, digits) {
+  const label = quantity(value, digits);
+  if (Math.abs(value) < 1000) return label;
+  const result = node('span', label);
+  result.title = number(value);
+  return result;
+}
+
+function sortModels(header, models, columns, empty) {
+  const {column, direction} = modelSort;
+  for (const [index, [label, , , hint]] of columns.entries()) {
+    const cell = header.cells[index];
+    const button = cell.firstElementChild;
+    const active = column === label;
+    const next = active ? -direction : 1;
+    cell.setAttribute('aria-sort', active ? (direction === 1 ? 'ascending' : 'descending') : 'none');
+    button.title = `${hint ? hint + '. ' : ''}Sort ${next === 1 ? 'ascending' : 'descending'}`;
+    button.onclick = () => {
+      modelSort.column = label;
+      modelSort.direction = next;
+      modelTable(models, empty);
+    };
+    const arrow = active ? (direction === 1 ? ChevronUp : ChevronDown) : ChevronsUpDown;
+    button.replaceChildren(label, icon(arrow, {'aria-hidden': true}));
   }
+  const [, , value] = columns.find(([label]) => label === column);
+  return models.toSorted((left, right) => {
+    const first = value(left), second = value(right);
+    if ((first == null) !== (second == null)) return first == null ? 1 : -1;
+    let order = typeof first === 'string' ? names.compare(first, second) : first - second;
+    if (!order && column === 'Slots') {
+      const free = model => model.available === 'unlimited' ? Infinity : model.available;
+      order = free(left) - free(right);
+    }
+    return direction * order || names.compare(left.name, right.name);
+  });
+}
+
+function modelTable(models, empty, pool) {
+  const columns = [['Registration', model => model.name, model => model.name]];
+  if (!pool) columns.push(['Memberships', memberships, model => model.pools.length, 'Number of pools']);
+  columns.push(['Slots', meter, model => model.active, 'Slots in use, then available slots']);
+  if (pool?.strategy === 'fastest') {
+    columns.push(['Warm-up', warmupMeter, null, 'Current successful latency samples / configured target for this pool']);
+  }
+  const count = (label, field, hint) => [label, model => metric(model[field] ?? 0), model => model[field] ?? 0, hint];
   columns.push(
-    ['Assignments', model => number(model.assignments ?? 0), 'New worker reservations, including work still in progress'],
-    ['Continuations', model => number(model.continuations ?? 0), 'Resumed work pinned to the same worker, excluding retries'],
-    ['Retries', model => number(model.retries ?? 0), 'Worker reservations for another attempt, including pinned retries'],
-    ['Calls', model => number(model.calls), 'Finished generations, including failed attempts'],
-    ['Mean time', meanTime], ['Input', model => number(model.input_tokens)], ['Output', model => number(model.output_tokens)],
-    ['Tok/s', model => model.output_rate ? model.output_rate.toFixed(1) : 'N/A'],
-    ['Warnings', model => number(model.reasoning_warnings)], ['Stops', model => number(model.reasoning_stops)],
+    count('Assignments', 'assignments', 'New worker reservations, including work still in progress'),
+    count('Continuations', 'continuations', 'Resumed work pinned to the same worker, excluding retries'),
+    count('Retries', 'retries', 'Worker reservations for another attempt, including pinned retries'),
+    count('Calls', 'calls', 'Finished generations, including failed attempts'),
+    ['Mean time', meanTime, model => model.calls ? model.mean_ms : null],
+    count('Input', 'input_tokens'), count('Output', 'output_tokens'),
+    ['Tok/s', model => model.output_rate ? metric(model.output_rate, 1) : 'N/A', model => model.output_rate || null],
+    count('Warnings', 'reasoning_warnings'), count('Stops', 'reasoning_stops'),
   );
   const header = byID(pool ? 'pool-columns' : 'model-columns');
   if (header.cells.length !== columns.length) {
-    header.replaceChildren(...columns.map(([label, , hint]) => {
-      const cell = node('th', label);
-      if (hint) cell.title = hint;
+    header.replaceChildren(...columns.map(([label, , , hint]) => {
+      const cell = node('th', pool ? label : node('button'));
+      cell.scope = 'col';
+      if (pool && hint) cell.title = hint;
       return cell;
     }));
   }
-  const rows = models.map(model => columns.map(([, render]) => render(model)));
+  const ordered = pool ? models : sortModels(header, models, columns, empty);
+  const rows = ordered.map(model => columns.map(([, render]) => render(model)));
   table(pool ? 'pool-members' : 'model-rows', rows, empty);
 }
 
@@ -257,7 +345,7 @@ function renderPool(pools) {
 function renderModels(models) {
   const pool = byID('model-pool').value;
   const selected = models.filter(model => (!pool || model.pools.includes(pool)) && matches('model-filter', [model.name, ...model.pools]));
-  text('capacity', `${selected.length} of ${models.length} models`);
+  text('capacity', `${quantity(selected.length)} of ${quantity(models.length)} models`);
   modelTable(selected, models.length ? 'No matching models' : 'No active models');
   renderDistribution('distribution', selected);
 }
@@ -551,11 +639,14 @@ export function dashboard(status, page, controlling) {
   lastPage = page;
   const { completed, failed, canceled, active, server_state: state, uptime_seconds: up, cache } = status;
   const models = status.models || [], pools = status.pools || [], bins = status.history || [];
-  const used = sum(models, 'active'), available = sum(models, 'available'), queued = sum(pools, 'queued');
-  const capacity = used + available;
+  const used = sum(models, 'active'), queued = sum(pools, 'queued');
+  const unlimited = models.some(model => model.available === 'unlimited');
+  const available = unlimited ? 'unlimited' : sum(models, 'available');
+  const capacity = unlimited ? 0 : used + available;
   const uptime = `${Math.floor(up / 3600)}h ${Math.floor(up / 60) % 60}m ${up % 60}s`;
+  byID('load').hidden = unlimited;
   byID('load').value = capacity ? used / capacity * 100 : 0;
-  text('load-value', capacity ? `${Math.round(used / capacity * 100)}%` : 'N/A');
+  text('load-value', unlimited ? 'Unlimited' : capacity ? `${Math.round(used / capacity * 100)}%` : 'N/A');
   options(byID('model-pool'), [['', 'All pools'], ...pools.map(pool => [pool.name, pool.name])]);
   if (page === 'overview') {
     const total = completed + failed + canceled;

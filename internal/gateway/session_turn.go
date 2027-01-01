@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -23,7 +24,62 @@ var (
 	errTurnNotes    = errors.New("expected distinct note IDs and reviewed revisions")
 	errNoteRevision = errors.New("selected note changed; review its current revision")
 	errNoteBudget   = errors.New("selected notes exceed the recall budget")
+	errToolBudget   = errors.New("session tool history exceeds the routing budget")
 )
+
+var sessionFunction = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+func validToolMessages(messages []planTurn, calls map[string]bool) bool {
+	if len(messages) < 2 {
+		return false
+	}
+
+	last := 0
+	for _, msg := range messages {
+		switch msg.Role {
+		case "assistant":
+			if len(msg.ToolCalls) == 0 || msg.ToolError || len(msg.Content) != 0 && string(msg.Content) != "null" {
+				return false
+			}
+
+			last = len(msg.ToolCalls)
+			for _, call := range msg.ToolCalls {
+				var args map[string]json.RawMessage
+				if !apikey.ValidName(call.ID) || strings.HasPrefix(call.ID, callPrefix) || calls[call.ID] ||
+					!sessionFunction.MatchString(call.Function.Name) || jsonv2.Unmarshal([]byte(call.Function.Arguments), &args) != nil || args == nil {
+					return false
+				}
+
+				calls[call.ID] = true
+			}
+		case "tool":
+			if len(msg.Content) == 0 || msg.Content[0] != '"' {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+
+	// Apply the same group, ordering and reserved-name checks as handoff recovery.
+	plan := planState{Messages: append([]planTurn{textTurn("user", "request")}, messages...)}
+	return last > 0 && plan.completeHistory(last)
+}
+
+func (s *storedSession) validTools(turns map[string]bool) bool {
+	if len(s.ToolHistory) == 0 {
+		return true
+	}
+
+	calls := make(map[string]bool)
+	for id, group := range s.ToolHistory {
+		if !turns[id] || s.NoteDigests[id] == "" || !validToolMessages(group, calls) {
+			return false
+		}
+	}
+
+	return true
+}
 
 type turnNoteReference struct {
 	ID       string `json:"id"`
@@ -70,7 +126,10 @@ type sessionReply struct {
 	status int
 	limit  int
 	body   bytes.Buffer
+	stream *sessionStream
 }
+
+func (reply *sessionReply) Flush() {}
 
 func (reply *sessionReply) Header() http.Header {
 	return reply.header
@@ -89,25 +148,37 @@ func (reply *sessionReply) Write(data []byte) (int, error) {
 		return 0, errors.New("session reply too large")
 	}
 
-	return reply.body.Write(data)
+	n, err := reply.body.Write(data)
+	if reply.stream != nil && reply.status == http.StatusOK && strings.HasPrefix(reply.header.Get("Content-Type"), "text/event-stream") {
+		reply.stream.consume(reply.body.Bytes())
+	}
+
+	return n, err
 }
 
 func sessionMessages(chat conversation, user string) json.RawMessage {
-	type message struct {
-		Role    string `json:"role"`
-		Content string `json:"content"`
-	}
-	var messages []message
+	return conversationMessages(chat, user, nil, nil)
+}
+
+func conversationMessages(chat conversation, user string, history map[string][]planTurn, group []planTurn) json.RawMessage {
+	var messages []planTurn
 	for _, turn := range chat.Turns[chat.contextStart:] {
-		messages = append(messages, message{"user", turn.User}, message{"assistant", turn.Assistant})
+		messages = append(messages, textTurn("user", turn.User))
+		messages = append(messages, history[turn.ID]...)
+		messages = append(messages, textTurn("assistant", turn.Assistant))
 	}
 
-	messages = append(messages, message{"user", user})
+	messages = append(messages, textTurn("user", user))
+	messages = append(messages, group...)
 	return planJSON(messages)
 }
 
 func (gateway *router) sessionGeneration(ctx context.Context, api, model string, input map[string]json.RawMessage) ([]byte, int) {
-	input["model"], input["stream"], input["store"] = planJSON(model), planJSON(false), planJSON(false)
+	return gateway.generateConversation(ctx, api, model, input, nil)
+}
+
+func (gateway *router) generateConversation(ctx context.Context, api, model string, input map[string]json.RawMessage, live *liveTurn) ([]byte, int) {
+	input["model"], input["stream"], input["store"] = planJSON(model), planJSON(live != nil), planJSON(false)
 	if name, bound := strings.CutPrefix(model, agentPrefix); bound {
 		if err := gateway.agents[name].apply(ctx, api, input); err != nil {
 			return nil, http.StatusBadRequest
@@ -127,18 +198,47 @@ func (gateway *router) sessionGeneration(ctx context.Context, api, model string,
 
 	request.Header.Set(RunHeader, directFlow)
 	reply := sessionReply{header: make(http.Header), limit: int(gateway.workers.runtime.ReplyBytes)}
+	if live != nil {
+		reply.stream = &sessionStream{live: live}
+	}
+
 	gateway.workers.accounts.refresh()
-	gateway.route(&reply, request)
+	gateway.routeConversation(&reply, request)
+	if reply.stream != nil && reply.status == http.StatusOK && strings.HasPrefix(reply.header.Get("Content-Type"), "text/event-stream") {
+		defer clear(reply.body.Bytes())
+		return reply.stream.finish(reply.body.Bytes())
+	}
+
 	return reply.body.Bytes(), reply.status
 }
 
+func (gateway *router) routeConversation(reply *sessionReply, request *http.Request) {
+	// The HTTP proxy aborts a partially written response on a broken stream.
+	// A detached turn has no net/http server frame to catch that sentinel.
+	defer func() {
+		if failure := recover(); failure != nil {
+			if failure != http.ErrAbortHandler {
+				panic(failure)
+			}
+
+			reply.status = http.StatusBadGateway
+		}
+	}()
+
+	gateway.route(reply, request)
+}
+
 func (gateway *router) sessionAnswer(ctx context.Context, chat conversation, user string, parentLimit units.Count) (string, int) {
-	input := map[string]json.RawMessage{"messages": sessionMessages(chat, user)}
+	return gateway.conversationAnswer(ctx, chat, sessionMessages(chat, user), parentLimit, nil)
+}
+
+func (gateway *router) conversationAnswer(ctx context.Context, chat conversation, messages json.RawMessage, parentLimit units.Count, live *liveTurn) (string, int) {
+	input := map[string]json.RawMessage{"messages": messages}
 	if parentLimit > 0 {
 		input["max_completion_tokens"] = planJSON(int(parentLimit))
 	}
 
-	data, status := gateway.sessionGeneration(ctx, ChatAPI, chat.modelAlias(), input)
+	data, status := gateway.generateConversation(ctx, ChatAPI, chat.modelAlias(), input, live)
 	defer clear(data)
 	return sessionChatAnswer(data, status)
 }
@@ -189,6 +289,9 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 		User                  string              `json:"user"`
 		Detach                bool                `json:"detach"`
 		Queue                 bool                `json:"queue"`
+		Live                  bool                `json:"live"`
+		ToolMessages          []planTurn          `json:"tool_messages"`
+		AllowToolRouting      bool                `json:"allow_tool_routing"`
 		Notes                 json.RawMessage     `json:"notes"`
 		AllowNoteRouting      bool                `json:"allow_note_routing"`
 		Recall                *memorySelection    `json:"recall"`
@@ -211,6 +314,12 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 
 	if input.Queue && !input.Detach {
 		writeError(out, http.StatusBadRequest, "queue requires an explicit detached turn")
+		return
+	}
+
+	if input.Live && (!input.Detach || input.Queue || !handler.nativeSession(req) ||
+		handler.config.Sessions.LiveReplayBytes == 0 || !handler.router.permissions.allows(entry.Username, scopeSessionLive)) {
+		writeError(out, http.StatusForbidden, "live attachment requires a permitted immediate native detached turn")
 		return
 	}
 
@@ -278,6 +387,22 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 		noteDigest = hex.EncodeToString(digest[:])
 	}
 
+	calls := make(map[string]bool)
+	if input.ToolMessages != nil || input.AllowToolRouting {
+		if input.Queue || !input.AllowToolRouting || !handler.nativeSession(req) || handler.config.Sessions.ToolHistoryBytes == 0 ||
+			!handler.router.permissions.allows(entry.Username, scopeSessionTools) {
+			writeError(out, http.StatusForbidden, "native session tools and per-turn routing consent required")
+			return
+		}
+
+		if input.ToolMessages != nil && !validToolMessages(input.ToolMessages, calls) {
+			writeError(out, http.StatusBadRequest, "expected complete client-executed Chat tool groups")
+			return
+		}
+
+		noteDigest = workDigest([]any{"tool_messages", input.ToolMessages, noteDigest})
+	}
+
 	if input.Queue && (handler.queue == nil || !handler.router.permissions.allows(entry.Username, scopeSessionQueue)) {
 		writeError(out, http.StatusForbidden, "queued session turns are not enabled for this user")
 		return
@@ -324,7 +449,7 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 			return false, errDraftChanged
 		}
 
-		if chat.Archived || session.Pending != nil {
+		if chat.Archived || session.waiting() {
 			return false, errTurnConflict
 		}
 
@@ -408,11 +533,44 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 			chat = session.Conversation
 		}
 
+		if input.AllowToolRouting {
+			for _, group := range session.ToolHistory {
+				for _, msg := range group {
+					for _, call := range msg.ToolCalls {
+						if calls[call.ID] {
+							return false, errTurnConflict
+						}
+					}
+				}
+			}
+
+			var size int64
+			if input.ToolMessages != nil {
+				size = int64(len(planJSON(input.ToolMessages)))
+			}
+
+			for _, past := range chat.Turns[chat.contextStart:] {
+				if group := session.ToolHistory[past.ID]; group != nil {
+					size += int64(len(planJSON(group)))
+				}
+			}
+
+			if size > int64(policy.ToolHistoryBytes) {
+				return false, errToolBudget
+			}
+
+			flight.history, flight.group = session.ToolHistory, input.ToolMessages
+		}
+
 		if !input.Detach {
 			return changed, nil
 		}
 
 		flight.owner = owner
+		if input.Live {
+			flight.live = newLiveTurn(entry.ID, int(policy.LiveReplayBytes))
+		}
+
 		session.Receipt = newSessionReceipt(turn.ID, now)
 		return true, nil
 	})
@@ -421,6 +579,9 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 	}
 
 	switch {
+	case errors.Is(err, errToolBudget):
+		writeError(out, http.StatusRequestEntityTooLarge, err.Error())
+		return
 	case errors.Is(err, errTurnNotes):
 		writeError(out, http.StatusBadRequest, err.Error())
 		return
@@ -483,6 +644,11 @@ func (handler *Handler) runDetached(flight *sessionFlight, entry apikey.Entry, c
 	status, err := handler.completeSessionTurn(flight, entry, &chat, &turn)
 	if err != nil || status != http.StatusOK {
 		handler.endFailedTask(chat.ID, flight)
+		turn.Cursor = ""
+	}
+
+	if flight.live != nil {
+		flight.live.end(turn.Cursor)
 	}
 }
 

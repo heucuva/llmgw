@@ -359,11 +359,11 @@ func (handler *Handler) liveWork(flight *workFlight, config Config) bool {
 	}) == nil
 }
 
-func (workers *pool) acquireWork(ctx context.Context, lane WorkLane, user string) (Endpoint, func(), error) {
+func (workers *pool) acquireLocalChat(ctx context.Context, model, user string) (Endpoint, func(), error) {
 	needs := requirements{username: user, localOnly: true, direct: true}
-	eligible := map[string]bool{lane.Model: true}
+	eligible := map[string]bool{model: true}
 	for _, group := range workers.ordinary {
-		if group.Disabled || !slices.ContainsFunc(group.slots, func(s slot) bool { return s.worker.Name == lane.Model }) {
+		if group.Disabled || !slices.ContainsFunc(group.slots, func(s slot) bool { return s.worker.Name == model }) {
 			continue
 		}
 
@@ -394,7 +394,7 @@ func (handler *Handler) generateWork(ctx context.Context, flight *workFlight, co
 	}
 
 	workers := handler.router.workers
-	worker, release, err := workers.acquireWork(ctx, lane, item.Entry.Username)
+	worker, release, err := workers.acquireLocalChat(ctx, lane.Model, item.Entry.Username)
 	if err != nil {
 		return workOutcome{state: workFailed, alert: "model reservation unavailable", retry: true}
 	}

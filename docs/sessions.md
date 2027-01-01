@@ -53,7 +53,8 @@ support `cli --session new` and `cli --session ID` without an operator profile.
 Use the listener bearer key. Session routes require `sessions:read`. Mutations
 also require `sessions:write`, and generating a turn additionally requires
 `chat` and consumes the usual request allowance. Each user can see only their
-own sessions. The first version accepts text turns, not tools or attachments.
+own sessions. Turns are text-only by default. Additional native features
+below require explicit policy, permission and client opt-in.
 
 1. `POST /v1/sessions` with `{"title":"Release notes"}` or `{}` returns
    HTTP 201, a session `id`, a `revision` and a quoted `ETag` response header.
@@ -79,6 +80,102 @@ ID with identical text and the same [reviewed note selection](#attach-notes-to-o
 returns its saved answer without generating again.
 This only deduplicates retained turns. A crash or failed commit after a
 provider request can still incur cost. Read the session before retrying.
+
+## Incognito conversations
+
+For native connections directly to the listener's numeric loopback address,
+enable `sessions.incognito` with a **named ordinary model**, not a pool or
+agent. For example, merge this into an existing session-enabled profile:
+
+```yaml
+sessions:
+  incognito:
+    model: local-text
+    ttl: 10m
+    max_sessions: 4
+    max_turns: 12
+    max_bytes: 65536
+```
+
+Grant `sessions:incognito` and, for inference, `chat`. Use an empty
+`POST /v1/incognito` to create a conversation. Keep its `Location` and
+quoted `ETag`. Use `GET LOCATION` to read it and `POST LOCATION/turns`
+with `If-Match` and only `{"id":"first","user":"Question"}` to send.
+`DELETE LOCATION/turns/first` cancels an active send. `DELETE LOCATION`
+forgets the conversation. No listing, sharing, exports or background sends.
+
+Only the **exact active key** can use it. The lifetime is absolute (at most
+15 minutes), not extended on use. `max_sessions` is listener-wide. `max_bytes`
+limits each serialized model request and each conversation's saved turns in
+RAM. A large answer can exceed the limit after generation and is then discarded.
+Disconnect cancels generation. Restart, routing replacement, key loss or
+expiry discards access. The gateway bypasses the planner, classifier, cache,
+tools, memory, durable transcripts and remote fallback. Normal request and
+model capacity limits and aggregate usage accounting still apply. The pinned
+server must be a trusted numeric-loopback Chat endpoint; **its** logging,
+OS paging and the client's own records are outside this guarantee.
+
+## Owner-only thread links
+
+Enable `sessions.allow_thread_links` with [identity pairing](security.md#access-profiles-and-pairing).
+Use a direct native connection, `sessions:link`, `identity:pair` and session
+read permission; mutations also need write permission. The owner must have
+confirmed the registration. Use the same body for these operations:
+
+```json
+{"registration":"inbox","thread":"release"}
+```
+
+- `PUT /v1/sessions/ID/thread` with `If-Match` binds an idle private
+  conversation already pinned to the exact resolved agent and project.
+  The registration supplies the account and peer. Only one conversation
+  per owner can hold that registration/thread. The thread is nonblank and
+  at most 256 UTF-8 bytes.
+- `POST /v1/session-links/resolve` returns the owned session metadata and
+  ETag, not the transcript. Resolution rechecks the registration, exact bridge
+  key, confirmation, routing policy and current agent revision.
+- `DELETE /v1/sessions/ID/thread` with `If-Match` removes a binding even
+  after policy removal (owner read and write suffice). Unlink before rebinding.
+
+The bridge's `/ask` stays stateless. It gains no session access. Revoking
+or replacing a pairing removes its bindings. Restart or restore requires
+owner confirmation again. Ordinary private history remains available by ID.
+Forks, transfers and grants never carry a binding. Reset and owner recovery
+clear it.
+
+## Client-executed tool history
+
+Set positive `sessions.tool_history_bytes` and grant `sessions:tools` in
+addition to normal turn permissions. On a direct native synchronous or
+immediately detached turn, supply **already executed** Chat groups:
+
+```json
+{
+  "id": "lookup-1", "user": "Summarize the result",
+  "allow_tool_routing": true,
+  "tool_messages": [
+    {"role":"assistant","tool_calls":[{"id":"a1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+    {"role":"tool","tool_call_id":"a1","content":"Release ready"}
+  ]
+}
+```
+
+Each assistant group must contain function calls with unique turn-style IDs,
+non-reserved function names and JSON object arguments encoded as strings.
+Follow with one text result per call before starting another group. Call IDs
+cannot repeat across the retained conversation. No pending calls, model tool
+handoffs or automatic tool execution. Retrying a completed ID requires the
+same selection, consent and group contents.
+
+`allow_tool_routing:true` includes previous groups inside the retained context
+even if no new group is supplied. The byte limit covers those serialized
+groups plus new ones. Omitting consent sends **no** groups. Compaction drops
+whole turns from context, never half a pair. Read a private group via
+`GET /v1/sessions/ID/turns/TURN/tools` with read and tools permission.
+Groups are encrypted with the session and included in data backups, but not
+ordinary reads, searches, forks, grants or single-session transfers. Reset
+and ownership recovery clear them. Answers may quote results; review the
+visible transcript before sharing it.
 
 ## Browser sessions
 
@@ -252,8 +349,9 @@ HTTP 202 includes a `Location` such as `/v1/sessions/ID/turns/client-2`.
 - `DELETE` that location with owner read and write access to cancel. HTTP 204
   signals cancellation. A committed turn returns 409 and is not deleted.
 - HTTP 429 on admission indicates the request allowance or detached capacity
-  is exhausted, or earlier turns are waiting. A session admits only one
-  waiting, held or running turn at a time.
+  is exhausted, or earlier turns are waiting. A session runs one turn at
+  a time. Only the [follow-up controls](#steering-and-follow-ups) below
+  can add messages while it runs.
 
 The earliest of `runtime.request_timeout`, session expiry and submitting-key
 expiry bounds generation. Profile reload drains admitted work; shutdown
@@ -336,6 +434,46 @@ snapshot. It is included in backups but not searches, forks, shares or
 single-session transfers. Reset, deletion, expiry and ownership relinking
 remove it. Before dispatch, the gateway replaces the waiting prompt with
 a `running` receipt in one transaction. An interrupted send is never retried.
+
+### Steering and follow-ups
+
+Set `sessions.detached_queue.max_followups` between 1 and `max_per_owner`.
+Grant `sessions:steer` plus the five queue scopes above. Use a direct native
+loopback connection, not WebChat, a proxy or an OpenAI session header.
+During an owned **running detached turn**, send a new message to
+`POST /v1/sessions/ID/followups` with the current conversation `If-Match`:
+
+```json
+{"id":"next-1","after":"outline","mode":"steer","user":"Focus on pricing"}
+```
+
+`after` must name the active turn. Select the mode in the client:
+
+| Mode | Behavior |
+| --- | --- |
+| `steer` (default) | Finish the current response. Send this at the next turn boundary ahead of ordinary queued messages. Multiple steering messages keep their order. |
+| `queue` | Append a normal follow-up at the back. |
+| `stop_and_send` | Save the replacement before canceling the current turn. Do not commit the interrupted question or partial answer. Hold other waiting messages for review. Both requests may incur charges. |
+| `fork` | Create a separate conversation from the last committed transcript and queue the new message there. The original keeps running. |
+
+HTTP 202 gives the destination turn in `Location` (on the **new session**
+for a fork). Poll that URL or follow committed-turn events. Each follow-up
+is a separate detached text generation, with no inherited note, workspace or
+tool selection. Use `live:true` to opt into [live text](#live-answer-attachment)
+on this follow-up. Retries should use the same ID, mode, target and content.
+Waiters count against both detached queue ceilings and encrypted quota.
+Another session may consume an available slot while this one is busy.
+
+`GET /v1/sessions/ID/followups` shows ordered private messages, each with
+`held` and `revision`. Waiting messages are not transcript entries. They
+advance after successful commits. Failure, cancellation, loss of submitting
+authority, restart, restore or routing reload holds unstarted work. Review
+the first held item, then `POST /v1/sessions/ID/followups/TURN/confirm`
+with an empty body and that item's **quoted revision** in `If-Match`.
+Confirmation authorizes only that item. To discard a waiting item, use
+`DELETE /v1/sessions/ID/followups/TURN` with its quoted revision. Cancel
+running turns through the ordinary turn URL. An interrupted generation is
+not reinserted into the queue.
 
 ## Supervised work and jobs
 
@@ -709,6 +847,30 @@ Access and changes are checked at `runtime.progress_interval`. Connections
 end on loss of access, drain, shutdown or `runtime.request_timeout`.
 `runtime.event_bytes` limits each frame and `runtime.idle_timeout` bounds
 writing one batch. A disconnected viewer never cancels submitted work.
+
+## Live answer attachment
+
+For native detached sends, enable positive `sessions.live_replay_bytes`
+(up to 16 MiB), `max_detached` and `max_control_connections`, and grant
+`sessions:live` in addition to the detached scopes. Send `live:true` on
+an immediate `detach:true` turn. Do not combine it with `queue:true`.
+This does not change the read-only WebSocket or committed-turn event stream.
+
+While running, use the **same listener key** on a direct native connection
+to `GET /v1/sessions/ID/turns/TURN/live`. The SSE stream shares the WebSocket
+connection ceiling. Each `delta` contains `{"text":"..."}` and an opaque
+event ID. Resume with `Last-Event-ID` from that generation. The in-memory
+window holds at most 1,024 events and the configured number of text bytes.
+An initial `gap`, HTTP 410 or a truncated connection means to check the
+committed answer rather than assuming a complete stream. No new generation
+is started by attaching. Disconnecting a viewer does not cancel the send.
+
+An `end` event gives the committed turn `cursor` or an empty cursor if not
+committed. Partial text is provisional and never stored as a transcript.
+Only a complete stopped text answer commits. Providers returning plain JSON
+may supply only a final answer. After a turn leaves memory, use `GET` on
+the turn URL (without `/live`) or resume [session events](#session-events).
+Do not reuse a live cursor there.
 
 ## Read-only snapshots
 

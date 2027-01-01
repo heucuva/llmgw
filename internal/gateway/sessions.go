@@ -17,6 +17,10 @@ import (
 const sessionFormat = 1
 
 type SessionPolicy struct {
+	Incognito             *IncognitoPolicy     `json:"incognito,omitempty"`
+	LiveReplayBytes       units.ByteSize       `json:"live_replay_bytes,omitempty"`
+	ToolHistoryBytes      units.ByteSize       `json:"tool_history_bytes,omitempty"`
+	AllowThreadLinks      bool                 `json:"allow_thread_links,omitempty"`
 	Flows                 *HostedFlowPolicy    `json:"flows,omitempty"`
 	Work                  *WorkPolicy          `json:"work,omitempty"`
 	WebChat               *WebChatPolicy       `json:"webchat,omitempty"`
@@ -49,6 +53,10 @@ type sessionIndex struct {
 }
 
 type storedSession struct {
+	Thread       *sessionThread            `json:"thread,omitempty"`
+	ToolHistory  map[string][]planTurn     `json:"tool_history,omitempty"`
+	Followups    []sessionFollowup         `json:"followups,omitempty"`
+	ForkRequest  string                    `json:"fork_request,omitempty"`
 	ContextStart int                       `json:"context_start,omitempty"`
 	Recalls      map[string][]memoryReason `json:"recalls,omitempty"`
 	NoteDigests  map[string]string         `json:"note_digests,omitempty"`
@@ -86,6 +94,15 @@ type sessionTurn struct {
 }
 
 func (policy SessionPolicy) validate() error {
+	if policy.ToolHistoryBytes < 0 || policy.ToolHistoryBytes > policy.QuotaBytes {
+		return errors.New("sessions.tool_history_bytes must be nonnegative and within the assistant quota")
+	}
+
+	if policy.LiveReplayBytes < 0 || policy.LiveReplayBytes > maxRequestSize ||
+		policy.LiveReplayBytes > 0 && (policy.MaxDetached == 0 || policy.MaxControlConnections == 0) {
+		return errors.New("sessions.live_replay_bytes requires positive max_detached and max_control_connections and cannot exceed 16 MiB")
+	}
+
 	if policy.MaxControlConnections < 0 {
 		return errors.New("sessions.max_control_connections must be nonnegative")
 	}
@@ -132,8 +149,9 @@ func (policy SessionPolicy) validate() error {
 	}
 
 	if queue := policy.DetachedQueue; queue != nil && (policy.MaxDetached == 0 ||
-		queue.MaxWaiting < 1 || queue.MaxPerOwner < 1 || queue.MaxPerOwner > queue.MaxWaiting) {
-		return errors.New("sessions.detached_queue requires positive max_detached and positive max_per_owner <= max_waiting")
+		queue.MaxWaiting < 1 || queue.MaxPerOwner < 1 || queue.MaxPerOwner > queue.MaxWaiting ||
+		queue.MaxFollowups < 0 || queue.MaxFollowups > queue.MaxPerOwner) {
+		return errors.New("sessions.detached_queue requires positive max_detached and max_per_owner, with 0 <= max_followups <= max_per_owner <= max_waiting")
 	}
 
 	if policy.IdleTTL <= 0 || policy.QuotaBytes < minimumSnapshot || policy.QuotaBytes >= math.MaxInt {
@@ -219,6 +237,7 @@ func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bo
 		}
 	}
 
+	threads := make(map[[3]string]bool)
 	for id, session := range index.Sessions {
 		if session == nil || !apikey.ValidName(session.Owner) || !apikey.ValidName(session.Username) {
 			return sessionIndex{}, false, errors.New("invalid assistant session owner")
@@ -283,6 +302,10 @@ func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bo
 
 		if receipt := session.Receipt; receipt != nil && !receipt.valid(seen) {
 			return sessionIndex{}, false, errors.New("invalid detached session receipt")
+		}
+
+		if !session.validThread(threads) || !session.validTools(seen) || !session.validFollowups(seen) {
+			return sessionIndex{}, false, errors.New("invalid private conversation state")
 		}
 
 		if !session.validPending(seen) {

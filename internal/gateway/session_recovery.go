@@ -86,6 +86,10 @@ func (config Config) RelinkSession(store *apikey.AssistantStore, keys *apikey.St
 					session.Recalls = nil
 					session.Receipt = nil
 					session.Pending = nil
+					session.Followups = nil
+					session.ForkRequest = ""
+					session.Thread = nil
+					session.ToolHistory = nil
 					session.Draft = nil
 					chat.Revision = rand.Text()
 					return json.Marshal(index)

@@ -214,7 +214,11 @@ func (handler *Handler) serveSession(out http.ResponseWriter, req *http.Request)
 				return false, errChildReadOnly
 			}
 
-			if session.Pending != nil && req.Method == http.MethodPatch && !patch.Reset {
+			if session.waiting() && req.Method == http.MethodPatch && !patch.Reset {
+				return false, errTurnConflict
+			}
+
+			if session.Thread != nil && req.Method == http.MethodPatch && patch.Agent != nil && !patch.Reset {
 				return false, errTurnConflict
 			}
 
@@ -298,6 +302,10 @@ func (handler *Handler) serveSession(out http.ResponseWriter, req *http.Request)
 				index.Sessions[id].Draft = nil
 				index.Sessions[id].Receipt = nil
 				index.Sessions[id].Pending = nil
+				index.Sessions[id].Followups = nil
+				index.Sessions[id].ForkRequest = ""
+				index.Sessions[id].Thread = nil
+				index.Sessions[id].ToolHistory = nil
 			}
 		}
 

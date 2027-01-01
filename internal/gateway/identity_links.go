@@ -299,6 +299,7 @@ func (handler *Handler) changeLink(req *http.Request, entry apikey.Entry, data [
 				}
 
 				delete(r.codes, name)
+				index.forgetThreads(name)
 				index.Links[name] = identityLink{Owner: owner, Username: reg.User, BridgeKey: entry.ID, Binding: workDigest(reg), Linked: now, Confirmed: r.epoch}
 				result = map[string]bool{"linked": true}
 				r.record(index, owner, entry.Username, "link", name, "linked", now)
@@ -315,6 +316,7 @@ func (handler *Handler) changeLink(req *http.Request, entry apikey.Entry, data [
 			case req.Method == http.MethodDelete:
 				delete(r.codes, name)
 				if link.Owner == owner && link.Username == entry.Username {
+					index.forgetThreads(name)
 					delete(index.Links, name)
 				}
 

@@ -247,6 +247,8 @@ type Handler struct {
 	sessionLock   io.Closer
 	reminders     *assistantWorker
 	maintenance   *assistantWorker
+	ephemeral     *assistantWorker
+	incognito     map[string]incognitoChat
 	queue         *assistantWorker
 	board         *boardWorker
 	webchat       *webChatAccess
@@ -270,6 +272,7 @@ type Handler struct {
 
 func (handler *Handler) Close() error {
 	handler.stopSessionTurns()
+	handler.ephemeral.stop()
 	handler.identity.clearPending()
 	if handler.board != nil {
 		handler.board.stop()
@@ -489,6 +492,7 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 
 		if config.Sessions != nil {
 			handler.turns = make(map[string]*sessionFlight)
+			handler.registerConversationRoutes(register)
 			if config.ListenerAccess.Identity != nil {
 				handler.identity = newIdentityRuntime(config)
 				handler.registerIdentity(register)
@@ -675,6 +679,13 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 			worker, ctx := newAssistantWorker()
 			handler.queue = worker
 			go handler.runTurnQueue(ctx)
+		}
+
+		if config.Sessions.Incognito != nil {
+			handler.incognito = make(map[string]incognitoChat)
+			worker, ctx := newAssistantWorker()
+			handler.ephemeral = worker
+			go handler.expireIncognito(ctx)
 		}
 
 		if config.Sessions.Work != nil {

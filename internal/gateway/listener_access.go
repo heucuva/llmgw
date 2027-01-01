@@ -29,6 +29,11 @@ const (
 	scopeSessionShare    = "sessions:share"
 	scopeSessionDetach   = "sessions:detach"
 	scopeSessionQueue    = "sessions:queue"
+	scopeSessionSteer    = "sessions:steer"
+	scopeSessionLive     = "sessions:live"
+	scopeSessionLink     = "sessions:link"
+	scopeSessionTools    = "sessions:tools"
+	scopeIncognito       = "sessions:incognito"
 	scopeSessionTransfer = "sessions:transfer"
 	scopeSessionDelegate = "sessions:delegate"
 	scopeWorkRead        = "work:read"
@@ -95,6 +100,7 @@ func listenerScope(scope string) bool {
 	switch scope {
 	case scopeChat, scopeEmbeddings, scopeModels, scopeStatus, scopeProgress, scopeCache, scopeKeys, scopeRun, scopeWrite, scopeApprove, scopeFlowRun, scopeFlowAnswer,
 		scopeSessionRead, scopeSessionWrite, scopeSessionShare, scopeSessionDetach, scopeSessionQueue, scopeSessionTransfer, scopeSessionDelegate,
+		scopeSessionSteer, scopeSessionLive, scopeSessionLink, scopeSessionTools, scopeIncognito,
 		scopeWorkRead, scopeWorkWrite, scopeWorkSchedule, scopeWorkEvents, scopeWorkDeliver,
 		scopeMemoryRead, scopeMemoryWrite, scopeMemoryRecall, scopeMemoryAttach, scopeMemoryEvidence,
 		scopeKnowledgeRead, scopeKnowledgeWrite, scopeMemoryCapture,

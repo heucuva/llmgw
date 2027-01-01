@@ -648,7 +648,12 @@ hosted workflow definitions require restart to change.
 During a drain, accepted inference requests, including streams and work
 waiting in model pools, finish under their existing limits. The gateway
 holds unstarted [detached session turns](sessions.md#queued-detached-turns)
-for owner review before switching pools. New inference receives HTTP 503
+and [follow-ups](sessions.md#steering-and-follow-ups) for owner review
+before switching pools. Review each held message separately. A successful
+routing replacement discards incognito chats. Live viewer connections end
+on drain, not the underlying detached generation. Reconnect using the
+committed turn URL. Neither incognito text nor provisional deltas are
+recoverable from a backup. New inference receives HTTP 503
 with `Retry-After`. Status, the console and the current login stay available.
 The gateway rechecks the approved revision and prepares replacement workers
 before switching. If the file changes or preparation fails, the previous

@@ -357,6 +357,7 @@ func (handler *Handler) replace(next Config, services map[string]*npu.Service) e
 	}
 
 	handler.config = next
+	clear(handler.incognito)
 	return nil
 }
 

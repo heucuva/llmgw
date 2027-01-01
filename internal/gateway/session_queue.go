@@ -13,8 +13,9 @@ import (
 )
 
 type DetachedQueuePolicy struct {
-	MaxWaiting  int `json:"max_waiting"`
-	MaxPerOwner int `json:"max_per_owner"`
+	MaxWaiting   int `json:"max_waiting"`
+	MaxPerOwner  int `json:"max_per_owner"`
+	MaxFollowups int `json:"max_followups,omitempty"`
 }
 
 // Entry contains listener key metadata, never the bearer token. A hold
@@ -58,6 +59,11 @@ func (session *storedSession) holdTurn(now time.Time) {
 func (index sessionIndex) holdPending(now time.Time) bool {
 	changed := false
 	for _, session := range index.Sessions {
+		if len(session.Followups) > 0 {
+			session.holdFollowups()
+			changed = true
+		}
+
 		if session.Pending != nil {
 			session.holdTurn(now)
 			changed = true
@@ -70,8 +76,8 @@ func (index sessionIndex) holdPending(now time.Time) bool {
 func (index sessionIndex) nextQueued() *storedSession {
 	var first *storedSession
 	for _, session := range index.Sessions {
-		pending := session.Pending
-		if pending != nil && pending.Order != 0 && (first == nil || pending.Order < first.Pending.Order) {
+		pending := session.queueHead()
+		if pending != nil && pending.Order != 0 && (first == nil || pending.Order < first.queueHead().Order) {
 			first = session
 		}
 	}
@@ -80,9 +86,33 @@ func (index sessionIndex) nextQueued() *storedSession {
 }
 
 func (index sessionIndex) enqueue(session *storedSession, pending pendingTurn, entry apikey.Entry, limits DetachedQueuePolicy, now time.Time) error {
+	if err := index.reserveWaiting(session, &pending, entry, limits); err != nil {
+		return err
+	}
+
+	session.Pending = &pending
+	session.Receipt.finish(taskQueued, now)
+	return nil
+}
+
+func (index sessionIndex) reserveWaiting(session *storedSession, pending *pendingTurn, entry apikey.Entry, limits DetachedQueuePolicy) error {
 	var total, owned int
 	var last uint64
 	for _, other := range index.Sessions {
+		for i := range other.Followups {
+			item := &other.Followups[i].Pending
+			if item == pending {
+				continue
+			}
+
+			total++
+			if other.Owner == session.Owner {
+				owned++
+			}
+
+			last = max(last, item.Order)
+		}
+
 		if other.Pending == nil || other == session {
 			continue
 		}
@@ -100,8 +130,6 @@ func (index sessionIndex) enqueue(session *storedSession, pending pendingTurn, e
 	}
 
 	pending.Order, pending.Entry, pending.Revision = last+1, &entry, rand.Text()
-	session.Pending = &pending
-	session.Receipt.finish(taskQueued, now)
 	return nil
 }
 
@@ -220,33 +248,64 @@ func (handler *Handler) dispatchQueued(ctx context.Context) error {
 		return err
 	}
 
-	id, entry := first.Conversation.ID, *first.Pending.Entry
+	head := first.queueHead()
+	id, entry := first.Conversation.ID, *head.Entry
 	var flight *sessionFlight
 	var chat conversation
 	var turn sessionTurn
 	dispatch := func(owner string) error {
 		return policy.access(store, func(index sessionIndex, now time.Time) (bool, error) {
 			session := index.Sessions[id]
-			if session == nil || session.Pending == nil || session.Pending.Revision != first.Pending.Revision {
+			if session == nil || session.queueHead() == nil || session.queueHead().Revision != head.Revision {
 				return false, nil
+			}
+
+			handler.mu.Lock()
+			busy := handler.turns[id] != nil || handler.closing || handler.drained != nil
+			handler.mu.Unlock()
+			if busy {
+				return false, errDetachedLimit
 			}
 
 			chat = session.Conversation
 			if owner == "" || session.Owner != owner || entry.Expired(now) || handler.router.checkAgent(chat, entry.Username) != nil {
-				session.holdTurn(now)
+				if session.Pending != nil {
+					session.holdTurn(now)
+				} else {
+					session.holdFollowups()
+				}
+
 				return true, nil
 			}
 
-			turn = sessionTurn{ID: session.Receipt.ID, User: session.Pending.User}
+			turn.User = head.User
+			if session.Pending != nil {
+				turn.ID = session.Receipt.ID
+			} else {
+				turn.ID = session.Followups[0].ID
+			}
+
 			var claimErr error
-			flight, claimErr = handler.claimSessionTurn(ctx, entry, chat, turn.ID, session.Pending.DraftRevision, true, false)
+			flight, claimErr = handler.claimSessionTurn(ctx, entry, chat, turn.ID, head.DraftRevision, true, false)
 			if claimErr != nil {
 				return false, claimErr
 			}
 
 			flight.owner = owner
-			session.Pending = nil
-			session.Receipt.finish(taskRunning, now)
+			if session.Pending != nil {
+				session.Pending = nil
+				session.Receipt.finish(taskRunning, now)
+			} else {
+				item := session.Followups[0]
+				flight.noteDigest = item.digest()
+				if item.Live {
+					flight.live = newLiveTurn(entry.ID, int(policy.LiveReplayBytes))
+				}
+
+				session.Followups = session.Followups[1:]
+				session.Receipt = newSessionReceipt(turn.ID, now)
+			}
+
 			return true, nil
 		})
 	}

@@ -344,6 +344,11 @@ listener_access:
 | `sessions:share` | With read and write access, propose and apply independently approved [read-only snapshots](sessions.md#read-only-snapshots). |
 | `sessions:detach` | With session read, write and chat, explicitly request a [bounded send after disconnect](sessions.md#detached-turns). |
 | `sessions:queue` | With read, write, chat and detach, submit or confirm a [queued detached turn](sessions.md#queued-detached-turns). Owner read access permits private review; cancellation also needs write access. |
+| `sessions:steer` | With read, inspect private [follow-ups](sessions.md#steering-and-follow-ups). With all queue permissions, steer, queue, interrupt and replace, fork or confirm. |
+| `sessions:live` | With read and detach, attach to [provisional answer text](sessions.md#live-answer-attachment) with the exact submitting key. Does not extend `control:read`. |
+| `sessions:incognito` | Create, read or forget [key-private memory-only chats](sessions.md#incognito-conversations). Sending requires `chat` and a pinned loopback model. |
+| `sessions:link` | With read and `identity:pair`, resolve a [confirmed private thread](sessions.md#owner-only-thread-links); binding also requires write. Never authorizes a bridge. |
+| `sessions:tools` | With read, review [complete client tool groups](sessions.md#client-executed-tool-history); routing needs normal send permissions and per-turn consent. Grants no tool execution. |
 | `sessions:transfer` | With read, export an [encrypted conversation](sessions.md#encrypted-transfers); import also needs write and the original vault and owner link. |
 | `sessions:delegate` | With read, write, chat and detach, explicitly start an [isolated child task](sessions.md#delegated-tasks) on an allowed agent. |
 | `work:read` | Inspect the verified owner's [supervised work](sessions.md#supervised-work-and-jobs), results, history and inbox over native loopback. A session-specific inbox also requires `sessions:read`. |

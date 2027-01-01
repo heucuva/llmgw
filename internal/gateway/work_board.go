@@ -78,6 +78,28 @@ type WorkWebhook struct {
 	Users  []string `json:"users"`
 }
 
+func (config Config) localChatModel(name string) bool {
+	model := config.Model(name)
+	if model == nil || model.Disabled || model.Remote || model.NPU != nil || model.Protocol != "" || model.Account != "" ||
+		!localEmbeddingURL(model.BaseURL) || !slices.Contains(model.APIs, ChatAPI) {
+		return false
+	}
+
+	for _, pool := range config.Pools {
+		if pool.Name == classifierPool || pool.Name == plannerPool || pool.Name == exceptionalPool || pool.Disabled {
+			continue
+		}
+
+		for _, member := range pool.Members {
+			if member.Model == name && !member.Disabled {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 func (config Config) validateWork() error {
 	p := config.Sessions.Work
 	if p == nil {
@@ -92,12 +114,10 @@ func (config Config) validateWork() error {
 	}
 
 	for name, lane := range p.Lanes {
-		model := config.Model(lane.Model)
 		if !routeName.MatchString(name) || len(lane.Agents) == 0 || lane.Parallel < 1 || lane.Capacity < lane.Parallel ||
 			lane.InputTokens < 1 || lane.OutputTokens < 1 || lane.InputTokens > p.MaxTokens || lane.OutputTokens > p.MaxTokens-lane.InputTokens ||
 			lane.MicrosPerToken < 1 || lane.MicrosPerToken > p.MaxMicros/(lane.InputTokens+lane.OutputTokens) ||
-			model == nil || model.Disabled || model.Remote || model.NPU != nil || model.Protocol != "" || model.Account != "" ||
-			!localEmbeddingURL(model.BaseURL) || !slices.Contains(model.APIs, ChatAPI) {
+			!config.localChatModel(lane.Model) {
 			return errors.New("sessions.work lane requires an enabled numeric-loopback compatible chat model, agents, valid capacity and metered bounds")
 		}
 
@@ -107,22 +127,6 @@ func (config Config) validateWork() error {
 			}
 		}
 
-		found := false
-		for _, pool := range config.Pools {
-			if pool.Name == classifierPool || pool.Name == plannerPool || pool.Name == exceptionalPool || pool.Disabled {
-				continue
-			}
-
-			for _, member := range pool.Members {
-				if member.Model == lane.Model && !member.Disabled {
-					found = true
-				}
-			}
-		}
-
-		if !found {
-			return errors.New("work lane model must be a member of an ordinary pool")
-		}
 	}
 
 	for name, source := range p.Sources {

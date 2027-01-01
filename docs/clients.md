@@ -122,6 +122,12 @@ disconnect, check the session before submitting another billable request.
 | `/task`, `/cancel ID` | Inspect the latest task or request cancellation of an active turn by ID. Use `/refresh` then `/history` to see a committed answer. |
 | `/help`, `/exit` | Show session commands or leave the terminal. |
 
+Native HTTP clients can additionally choose [steer, queue, stop-and-send
+or fork](sessions.md#steering-and-follow-ups) and [attach to live text](sessions.md#live-answer-attachment).
+These are not terminal slash commands or OpenAI SDK extensions. Keep live
+cursors separate from committed conversation cursors. An HTTP timeout is
+not evidence that a detached request stopped.
+
 ### Connection and history
 
 Set `runtime.cli_responses: true` or `runtime.cli_show_route: true` for

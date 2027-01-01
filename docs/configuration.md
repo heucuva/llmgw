@@ -782,6 +782,26 @@ and held prompts count. Omit the block to disable queueing. Changes require
 a restart. Only explicitly queued detached sends with `sessions:queue` can
 wait for a slot; this is separate from worker pool queueing.
 
+Optional native controls (merge into `sessions`, restart after changes):
+
+```yaml
+sessions:
+  max_detached: 2
+  detached_queue: {max_waiting: 12, max_per_owner: 6, max_followups: 4}
+  max_control_connections: 4
+  live_replay_bytes: 65536
+  tool_history_bytes: 16384
+  allow_thread_links: true
+  incognito: {model: local-text, ttl: 10m, max_sessions: 4, max_turns: 12, max_bytes: 65536}
+```
+
+These are independent opt-ins. Omit `allow_thread_links` without configured
+identity registrations. Replace `local-text` with a pinned numeric-loopback
+ordinary Chat model or omit `incognito`. The tool budget must fit the
+assistant quota. Live output requires detached and control capacity;
+`max_followups` must not exceed `max_per_owner`. See [native session
+requests](sessions.md#client-requests) for permissions and retention.
+
 Optional [supervised work and jobs](sessions.md#supervised-work-and-jobs)
 use `sessions.work`, not the detached-turn limits. Configure named lanes
 with local text models, authorized agents, concurrency and per-attempt token

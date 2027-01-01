@@ -170,7 +170,7 @@ func (handler *Handler) sessionOpenAI(out http.ResponseWriter, req *http.Request
 			return false, errSessionChanged
 		}
 
-		if chat.Archived || session.Pending != nil {
+		if chat.Archived || session.waiting() {
 			return false, errTurnConflict
 		}
 

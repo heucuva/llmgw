@@ -98,7 +98,7 @@ func (handler *Handler) compactSession(out http.ResponseWriter, req *http.Reques
 		handler.mu.Lock()
 		busy := handler.turns[id] != nil
 		handler.mu.Unlock()
-		if busy || chat.Parent != "" || chat.Archived || session.Pending != nil {
+		if busy || chat.Parent != "" || chat.Archived || session.waiting() {
 			return false, errTurnConflict
 		}
 

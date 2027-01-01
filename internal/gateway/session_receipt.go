@@ -103,6 +103,10 @@ func (handler *Handler) endFailedTask(id string, flight *sessionFlight) {
 		}
 
 		session.Receipt.finish(state, now)
+		if !session.replacing(flight.id) || closing {
+			session.holdFollowups()
+		}
+
 		return true, nil
 	})
 	if logger := handler.router.options.Logger; err != nil && logger != nil {

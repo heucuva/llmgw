@@ -12,6 +12,9 @@ type AssistantRestore struct {
 	Revision     string `json:"revision"`
 	Replacing    bool   `json:"replacing"`
 	Sessions     int    `json:"sessions"`
+	Threads      int    `json:"linked_threads,omitempty"`
+	ToolTurns    int    `json:"tool_turns,omitempty"`
+	Followups    int    `json:"followups,omitempty"`
 	Notes        int    `json:"notes"`
 	PrivateFacts int    `json:"private_facts"`
 	SharedFacts  int    `json:"shared_facts"`
@@ -28,6 +31,15 @@ func (policy SessionPolicy) RestoreState(store *apikey.AssistantStore, source, r
 	preview, replacing, err := store.Restore(int64(policy.QuotaBytes), source, revision, rollback, func(data []byte) error {
 		index, _, err := policy.decode(data, time.Now())
 		result.Sessions = len(index.Sessions)
+		for _, session := range index.Sessions {
+			if session.Thread != nil {
+				result.Threads++
+			}
+
+			result.ToolTurns += len(session.ToolHistory)
+			result.Followups += len(session.Followups)
+		}
+
 		result.Notes = len(index.Notes)
 		result.WorkItems = len(index.Work)
 		result.Trees = len(index.Trees)

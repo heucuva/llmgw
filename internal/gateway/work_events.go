@@ -135,7 +135,7 @@ func (handler *Handler) triggerWork(index sessionIndex, job *workItem, event wor
 		handler.mu.Lock()
 		busy := handler.turns[job.Session] != nil
 		handler.mu.Unlock()
-		if session := index.Sessions[job.Session]; session == nil || session.Pending != nil || busy {
+		if session := index.Sessions[job.Session]; session == nil || session.waiting() || busy {
 			state.Skipped++
 			return
 		}

@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -249,6 +250,249 @@ func TestRecoveryInventory(t *testing.T) {
 		if err := root.ExecuteContext(t.Context()); err == nil || strings.Contains(err.Error(), "private-") || output.Len() != 0 {
 			t.Fatal("invalid or identifying inventory invocation")
 		}
+	}
+}
+
+func runRecovery(t *testing.T, success bool, args ...string) coreReport {
+	t.Helper()
+	root := newRoot()
+	var output, diagnostics strings.Builder
+	root.SetIn(strings.NewReader(""))
+	root.SetOut(&output)
+	root.SetErr(&diagnostics)
+	root.SetArgs(append([]string{"recovery"}, args...))
+	err := root.ExecuteContext(t.Context())
+	if (err == nil) != success || diagnostics.Len() != 0 || err != nil && output.Len() != 0 {
+		t.Fatalf("unexpected recovery %s result: %v", args[0], err)
+	}
+
+	if strings.Contains(output.String(), "private-") || err != nil && strings.Contains(err.Error(), "private-") {
+		t.Fatal("recovery leaked private values")
+	}
+
+	var report coreReport
+	if success && json.Unmarshal([]byte(output.String()), &report) != nil {
+		t.Fatal("missing recovery report")
+	}
+
+	return report
+}
+
+func TestRecoveryCoreRoundTrip(t *testing.T) {
+	source := t.TempDir()
+	dir := t.TempDir()
+	profile := filepath.Join(source, "private-profile.yaml")
+	archive := filepath.Join(dir, "private-backup.enc")
+	target := filepath.Join(dir, "private-restored")
+	secret := filepath.Join(dir, "private-secret")
+	if err := os.WriteFile(secret, []byte("private-archive-phrase\r\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	vault := func(name string) *apikey.Config {
+		return &apikey.Config{Vault: filepath.Join(source, name), UnlockFile: filepath.Join(source, name+".key")}
+	}
+	config := gateway.DefaultConfig()
+	config.APIKeys, config.AssistantVault, config.ProviderVault = vault("keys"), vault("data"), vault("provider")
+	config.Sessions = &gateway.SessionPolicy{IdleTTL: units.Duration(time.Hour), QuotaBytes: 4096}
+	config.ListenerAccess = &gateway.ListenerAccess{Users: map[string][]string{"private-user": {"sessions:read", "sessions:write"}}}
+	for _, err := range []error{config.APIKeys.Init(nil), config.AssistantVault.InitAssistant(nil), config.ProviderVault.InitProviders(nil), config.Save(profile)} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	listener, err := config.APIKeys.Open(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key, err := listener.IssueFor("private-user", "client", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer clear(key)
+	assistant, err := config.AssistantVault.OpenAssistant(nil)
+	if err != nil || config.Sessions.Initialize(assistant) != nil {
+		t.Fatal("cannot initialize assistant")
+	}
+
+	backup := []string{"backup", profile, archive, "--passphrase-file", secret}
+	runRecovery(t, false, backup...) // Owner records do not exist yet.
+	session := func(cfg gateway.Config, keys *apikey.Store, store *apikey.AssistantStore, method string) *gateway.Handler {
+		t.Helper()
+		providers, err := cfg.ProviderVault.OpenProviders(nil)
+		if err != nil || cfg.BindProviderStore(providers) != nil {
+			t.Fatal("cannot open the provider vault for this instance")
+		}
+
+		handler, err := gateway.NewWithOptions(cfg, gateway.Options{Keys: keys, Assistant: store})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var body io.Reader
+		if method == http.MethodPost {
+			body = strings.NewReader(`{"title":"private-conversation"}`)
+		}
+
+		request := httptest.NewRequestWithContext(t.Context(), method, "/v1/sessions", body)
+		request.Header.Set("Authorization", "Bearer "+string(key))
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, request)
+		if method == http.MethodPost && out.Code != http.StatusCreated ||
+			method == http.MethodGet && (out.Code != http.StatusOK || !strings.Contains(out.Body.String(), "private-conversation")) {
+			handler.Close()
+			t.Fatalf("session %s failed: %d", method, out.Code)
+		}
+
+		return handler
+	}
+	handler := session(config, listener, assistant, http.MethodPost)
+	runRecovery(t, false, backup...) // A live session store holds the lock.
+	handler.Close()
+	report := runRecovery(t, true, backup...)
+	if len(report.Components) != 6 || !slices.Contains(report.Components, "listener_owners") || len(report.External) != 3 {
+		t.Fatalf("unexpected coverage: %+v", report)
+	}
+
+	runRecovery(t, false, backup...)
+	sealed, err := os.ReadFile(archive)
+	if err != nil || bytes.Contains(sealed, []byte("private-")) {
+		t.Fatal("expected an encrypted archive")
+	}
+
+	restore := []string{"restore", archive, target, "--passphrase-file", secret}
+	preview := runRecovery(t, true, restore...)
+	if preview.Applied || preview.Revision == "" || !reflect.DeepEqual(preview.Components, report.Components) {
+		t.Fatal("invalid restore preview")
+	}
+
+	runRecovery(t, false, "restore", archive, target+"-other", "--passphrase-file", secret, "--apply", preview.Revision)
+	runRecovery(t, false, "restore", archive, target, "--passphrase-file", secret, "--apply", "stale")
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatal("preview or stale apply wrote files")
+	}
+
+	apply := append(restore, "--apply", preview.Revision)
+	if !runRecovery(t, true, apply...).Applied {
+		t.Fatal("restore was not applied")
+	}
+
+	runRecovery(t, false, apply...)
+	restored, err := gateway.Load(filepath.Join(target, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for old, next := range map[*apikey.Config]*apikey.Config{
+		config.APIKeys: restored.APIKeys, config.AssistantVault: restored.AssistantVault, config.ProviderVault: restored.ProviderVault,
+	} {
+		if next == nil || filepath.Dir(next.Vault) != target || filepath.Dir(next.UnlockFile) != target {
+			t.Fatal("restored vault still points outside the destination")
+		}
+
+		if _, err := os.Lstat(next.UnlockFile); !os.IsNotExist(err) {
+			t.Fatal("unlock file was included")
+		}
+
+		unlock, err := os.ReadFile(old.UnlockFile)
+		if err != nil || os.WriteFile(next.UnlockFile, unlock, 0600) != nil {
+			t.Fatal("could not supply independent unlock file")
+		}
+	}
+
+	keys, err := restored.APIKeys.Open(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := restored.AssistantVault.OpenAssistant(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	session(restored, keys, store, http.MethodGet).Close()
+	session(config, listener, assistant, http.MethodGet).Close()
+}
+
+func TestRecoveryCoreRejections(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "private-profile.json")
+	archive := filepath.Join(dir, "private-core")
+	target := filepath.Join(dir, "private-target")
+	pass := filepath.Join(dir, "private-phrase")
+	config := gateway.DefaultConfig()
+	config.Admin = &adminauth.Config{Mode: adminauth.Vault, Vault: &apikey.Config{
+		Vault: filepath.Join(dir, "private-admin"), UnlockFile: filepath.Join(dir, "private-unlock"),
+	}}
+	if config.Admin.Vault.Init(nil) != nil || config.Save(path) != nil {
+		t.Fatal("cannot initialize admin profile")
+	}
+
+	primary, err := adminauth.Open(*config.Admin, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key, err := primary.Issue(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer clear(key)
+	adminKey := filepath.Join(dir, "private-admin-key")
+	if os.WriteFile(adminKey, key, 0600) != nil || os.WriteFile(pass, []byte("private-example-phrase"), 0600) != nil {
+		t.Fatal("cannot create recovery fixtures")
+	}
+
+	runRecovery(t, false, "backup", path, archive, "--passphrase-file", pass)
+	runRecovery(t, false, "backup", path, archive, "--admin-key-file", adminKey)
+	runRecovery(t, false, "backup", path, archive, "--admin-key-file", adminKey, "--passphrase-file", config.Admin.Vault.UnlockFile)
+	runRecovery(t, true, "backup", path, archive, "--admin-key-file", adminKey, "--passphrase-file", pass)
+	preview := runRecovery(t, true, "restore", archive, target, "--passphrase-file", pass)
+	if !slices.Contains(preview.External, "admin_unlock_file") || !slices.Contains(preview.Components, "admin_vault") {
+		t.Fatal("missing admin dependencies")
+	}
+
+	runRecovery(t, false, "restore", archive, target, "--passphrase-file", adminKey)
+	sealed, err := os.ReadFile(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, index := range []int{0, len(sealed) - 1} {
+		sealed[index] ^= 1
+		if err := os.WriteFile(archive, sealed, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		runRecovery(t, false, "restore", archive, target, "--passphrase-file", pass, "--apply", preview.Revision)
+		sealed[index] ^= 1
+	}
+
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatal("failed verification created a destination")
+	}
+
+	replacement := archive + ".new"
+	runRecovery(t, true, "backup", path, replacement, "--admin-key-file", adminKey, "--passphrase-file", pass)
+	runRecovery(t, false, "restore", replacement, target, "--passphrase-file", pass, "--apply", preview.Revision)
+	next := runRecovery(t, true, "restore", replacement, target, "--passphrase-file", pass)
+	runRecovery(t, true, "restore", replacement, target, "--passphrase-file", pass, "--apply", next.Revision)
+	restored, err := gateway.Load(filepath.Join(target, "config.json"))
+	if err != nil || restored.Admin == nil || restored.Admin.Vault == nil || filepath.Dir(restored.Admin.Vault.Vault) != target {
+		t.Fatal("restored administration is not isolated")
+	}
+
+	original, err := os.ReadFile(path)
+	if err != nil || os.Truncate(config.Admin.Vault.Vault, maxCoreBytes-int64(len(original))+1) != nil {
+		t.Fatal("cannot prepare oversized dependency")
+	}
+
+	if _, err := collectCore(path, original, corePaths(config, false)); !errors.Is(err, errCoreSize) {
+		t.Fatalf("combined archive limit was not enforced: %v", err)
 	}
 }
 

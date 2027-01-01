@@ -140,10 +140,26 @@ func TestSetupWorkflow(t *testing.T) {
 	}
 
 	for source, name := range map[string]string{
-		"lmstudio": "LM Studio", "llamacpp": "llama.cpp", "vllm": "vLLM", "sglang": "SGLang",
-		"groq": "Groq", "together": "Together AI", "fireworks": "Fireworks AI", "openrouter": "OpenRouter",
-		"xai": "xAI (deprecated Chat)", "deepseek": "DeepSeek", "mistral": "Mistral AI", "azure": "Azure OpenAI",
-		"bedrock": "Amazon Bedrock", "vertex": "Google Vertex AI",
+		"lmstudio":      "LM Studio",
+		"llamacpp":      "llama.cpp",
+		"vllm":          "vLLM",
+		"sglang":        "SGLang",
+		"groq":          "Groq",
+		"together":      "Together AI",
+		"fireworks":     "Fireworks AI",
+		"openrouter":    "OpenRouter",
+		"xai":           "xAI (deprecated Chat)",
+		"deepseek":      "DeepSeek",
+		"mistral":       "Mistral AI",
+		"azure":         "Azure OpenAI",
+		"bedrock":       "Amazon Bedrock",
+		"vertex":        "Google Vertex AI",
+		"mantle":        "Amazon Bedrock Mantle",
+		"foundry":       "Microsoft Foundry",
+		"ollama-native": "Ollama (native Chat)",
+		"cerebras":      "Cerebras",
+		"nvidia":        "NVIDIA",
+		"sambanova":     "SambaNova",
 	} {
 		if choices[source] != name {
 			t.Fatalf("missing web preset %s", name)
@@ -236,6 +252,28 @@ func TestSetupWorkflow(t *testing.T) {
 		approval.Destinations[0].Endpoint != "https://bedrock-runtime.eu-west-1.amazonaws.com" ||
 		approval.Destinations[0].Name != "bedrock (model: eu.amazon.nova-pro-v1:0; APIs: responses) - EU profile: AWS may route across regions" {
 		t.Fatalf("unexpected Bedrock approval: %+v", approval)
+	}
+
+	answers = []map[string]string{
+		{"id": "action", "value": "new"}, {"id": "mode", "value": "quick"},
+		{"id": "source", "value": "mantle"}, {"id": "name", "value": "mantle"},
+		{"id": "mantle-region", "value": "us-east-1"},
+	}
+	prefix := readPrompt(request(key, version, http.StatusOK))
+	if prefix.ID != "mantle-path" || prefix.Default != "cancel" {
+		t.Fatal("expected explicit Mantle path selection")
+	}
+
+	answers = append(answers,
+		map[string]string{"id": "mantle-path", "value": "/openai/v1"},
+		map[string]string{"id": "model", "value": "example.text"},
+		map[string]string{"id": "mantle-apis", "value": "both"},
+		map[string]string{"id": "key", "value": "AWS_BEARER_TOKEN_BEDROCK"})
+	approval = readPrompt(request(key, version, http.StatusOK))
+	if approval.ID != "remote" || approval.Default != "no" || len(approval.Destinations) != 1 ||
+		approval.Destinations[0].Endpoint != "https://bedrock-mantle.us-east-1.api.aws/openai/v1" ||
+		approval.Destinations[0].Name != "mantle (model: example.text; APIs: chat/completions, responses)" {
+		t.Fatalf("unexpected Mantle approval: %+v", approval)
 	}
 
 	t.Setenv("GOOGLE_OAUTH_ACCESS_TOKEN", "fixture-not-for-display")

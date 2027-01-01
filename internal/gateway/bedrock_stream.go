@@ -7,26 +7,13 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
 	"github.com/heucuva/llmgw/internal/codec"
 )
 
 func (generation *bedrockGeneration) stream(api string, response *http.Response) {
-	source := response.Body
-	reader, writer := io.Pipe()
-	response.Body = messagesBody{reader, source}
-	response.ContentLength = -1
-	response.Header.Del("Content-Length")
-	response.Header.Set("Content-Type", "text/event-stream")
-	go func() {
-		defer writer.Close()
-		stream := messagesStream{api: api, out: writer, created: time.Now().Unix()}
-		if code := generation.readStream(source, &stream); code != "" {
-			stream.fail(code, errBedrockReply)
-		}
-	}()
+	translateTextStream(api, response, generation.readStream, errBedrockReply)
 }
 
 func (generation *bedrockGeneration) readStream(source io.Reader, stream *messagesStream) string {

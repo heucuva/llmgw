@@ -105,6 +105,132 @@ func TestStatusTimings(t *testing.T) {
 	})
 }
 
+func TestPinnedChatTargets(t *testing.T) {
+	for _, target := range []Target{
+		{Protocol: BedrockMantle, BaseURL: "https://bedrock-mantle.us-east-1.api.aws/v1", Model: "openai.gpt-oss-120b"},
+		{Protocol: FoundryChat, BaseURL: "https://example.services.ai.azure.com/openai/v1", Model: "deployment"},
+		{Protocol: CerebrasChat, BaseURL: CerebrasURL, Model: "example"},
+		{Protocol: NVIDIAChat, BaseURL: NVIDIAURL, Model: "org/example"},
+		{Protocol: SambaNovaChat, BaseURL: SambaNovaURL, Model: "example"},
+	} {
+		worker := Endpoint{Target: target, Remote: true, Capacity: 1, APIs: []string{ChatAPI}, DisableChatTools: true}
+		if err := worker.validate("8080"); err == nil {
+			t.Fatalf("%s accepted a missing key reference", target.Protocol)
+		}
+
+		worker.KeyEnv = "PROVIDER_KEY"
+		if err := worker.validate("8080"); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, base := range []string{
+			target.BaseURL + "/other", target.BaseURL + "?override", "https://example.openai.azure.com/openai/v1",
+			"https://bedrock-mantle.us-west-1.api.aws/v1", "https://bedrock-mantle.us-east-1.api.aws.example.org/v1",
+		} {
+			invalid := worker
+			invalid.BaseURL = base
+			if err := invalid.validate("8080"); err == nil {
+				t.Errorf("%s accepted %s", target.Protocol, base)
+			}
+		}
+
+		if target.Protocol != BedrockMantle {
+			worker.APIs = []string{ChatAPI, ResponsesAPI}
+			if err := worker.validate("8080"); err == nil {
+				t.Errorf("%s accepted Responses", target.Protocol)
+			}
+		}
+	}
+}
+
+func TestOllamaContract(t *testing.T) {
+	worker := Endpoint{
+		Target:   Target{Protocol: OllamaChat, BaseURL: "http://[::1]:11434", Model: "qwen:4b"},
+		Capacity: 1, APIs: []string{ChatAPI}, DisableChatTools: true,
+	}
+	if err := worker.validate("8080"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, base := range []string{"http://localhost:11434", "https://example.org:11434", "http://127.0.0.1", OllamaURL, "http://user@127.0.0.1:11434"} {
+		invalid := worker
+		invalid.BaseURL = base
+		if err := invalid.validate("8080"); err == nil {
+			t.Errorf("accepted native Ollama URL %s", base)
+		}
+	}
+
+	for _, change := range []func(*Endpoint){
+		func(w *Endpoint) { w.Model = "qwen:CLOUD" }, func(w *Endpoint) { w.Model = "qwen:4b-cloud" },
+		func(w *Endpoint) { w.KeyEnv = "PROXY_KEY" }, func(w *Endpoint) { w.Remote = true },
+		func(w *Endpoint) { w.Account = "team" }, func(w *Endpoint) { w.DisableChatTools = false },
+	} {
+		invalid := worker
+		change(&invalid)
+		if err := invalid.validate("8080"); err == nil {
+			t.Errorf("accepted unsupported native registration: %+v", invalid.Target)
+		}
+	}
+
+	generation := ollamaGeneration{worker: worker}
+	const messages = `"messages":[{"role":"user","content":"test"}]`
+	for _, field := range []string{`"tools":[]`, `"options":{}`, `"keep_alive":0`, `"store":true`, `"max_tokens":1,"max_completion_tokens":2`} {
+		if _, err := generation.payload(ChatAPI, []byte(`{`+messages+`,`+field+`}`)); err != errOllamaInput {
+			t.Errorf("accepted option %s", field)
+		}
+	}
+
+	data, err := generation.payload(ChatAPI, []byte(`{`+messages+`,"stop":"end","top_p":0.9,"temperature":0,"max_tokens":3}`))
+	var payload struct{ Options map[string]any }
+	if err != nil || json.Unmarshal(data, &payload) != nil || !reflect.DeepEqual(payload.Options, map[string]any{
+		"stop": []any{"end"}, "top_p": 0.9, "temperature": 0.0, "num_predict": 3.0,
+	}) {
+		t.Fatalf("unexpected Ollama options: %s %v", data, err)
+	}
+}
+
+func TestOllamaStream(t *testing.T) {
+	const delta = `{"message":{"role":"assistant","content":"OK"},"done":false}` + "\n"
+	const end = `{"message":{"role":"assistant","content":""},"done":true,"done_reason":"length","prompt_eval_count":4,"eval_count":1}` + "\n"
+	settings := Runtime{}.WithDefaults()
+	generation := ollamaGeneration{worker: Endpoint{runtime: &settings}, streaming: true}
+	read := func(data string) string {
+		t.Helper()
+		out, err := generation.response(&http.Response{
+			StatusCode: 200, Body: io.NopCloser(strings.NewReader(data)),
+			Header: http.Header{"Content-Type": {"application/x-ndjson; charset=utf-8"}},
+		})
+		if err != nil || out.Header.Get("Content-Type") != "text/event-stream" {
+			t.Fatal("expected a translated Chat stream")
+		}
+
+		defer out.Body.Close()
+		body, err := io.ReadAll(out.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return string(body)
+	}
+	if text := read(delta + end); !strings.Contains(text, `"finish_reason":"length"`) || !strings.Contains(text, `"total_tokens":5`) || strings.Count(text, "[DONE]") != 1 {
+		t.Fatalf("incorrect stream completion: %s", text)
+	}
+
+	for _, data := range []string{
+		delta, delta + `{"error":"private"}`, delta + end + end, delta + strings.Replace(end, `"eval_count":1`, `"eval_count":-1`, 1),
+		strings.Replace(delta, `"content":"OK"`, `"content":"private","tool_calls":[{}]`, 1) + end,
+	} {
+		if text := read(data); !strings.Contains(text, `"error"`) || strings.Contains(text, "private") || strings.Contains(text, "[DONE]") {
+			t.Fatalf("invalid stream was not rejected: %s", text)
+		}
+	}
+
+	settings.EventBytes = 64
+	if text := read(delta + end); !strings.Contains(text, `"error"`) || strings.Contains(text, "[DONE]") {
+		t.Fatalf("oversized stream event accepted: %s", text)
+	}
+}
+
 func TestAzureOpenAIChat(t *testing.T) {
 	worker := Endpoint{
 		Name: "azure", Remote: true, Capacity: 1, APIs: []string{ChatAPI}, DisableChatTools: true,

@@ -15,7 +15,8 @@ Native local clients can observe a session's committed cursors and latest
 task state using the optional [read-only WebSocket](sessions.md#local-live-control).
 Use HTTP to read the conversation, manage [private notes](sessions.md#private-notes)
 or [text attachments](sessions.md#private-text-attachments), or check the
-[one-time reminder inbox](sessions.md#private-reminders).
+[private inbox](sessions.md#private-reminders) for one-time and
+[recurring reminders](sessions.md#recurring-reminders).
 
 ## WebChat
 

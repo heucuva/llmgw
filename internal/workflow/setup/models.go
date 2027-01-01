@@ -21,6 +21,7 @@ import (
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 var chatPresets = []struct{ id, name, baseURL, keyEnv, protocol string }{
+	{"ollama-native", "Ollama (native Chat)", "http://127.0.0.1:11434", "", gateway.OllamaChat},
 	{"lmstudio", "LM Studio", "http://127.0.0.1:1234/v1", "", ""},
 	{"llamacpp", "llama.cpp", "http://127.0.0.1:9931/v1", "", ""},
 	{"vllm", "vLLM", "http://127.0.0.1:8000/v1", "", ""},
@@ -32,8 +33,13 @@ var chatPresets = []struct{ id, name, baseURL, keyEnv, protocol string }{
 	{"xai", "xAI (deprecated Chat)", "https://api.grok.com/v1", "XAI_API_KEY", ""},
 	{"deepseek", "DeepSeek", gateway.DeepSeekURL, "DEEPSEEK_API_KEY", gateway.DeepSeekChat},
 	{"mistral", "Mistral AI", gateway.MistralURL, "MISTRAL_API_KEY", gateway.MistralChat},
+	{"cerebras", "Cerebras", gateway.CerebrasURL, "CEREBRAS_API_KEY", gateway.CerebrasChat},
+	{"nvidia", "NVIDIA", gateway.NVIDIAURL, "NVIDIA_API_KEY", gateway.NVIDIAChat},
+	{"sambanova", "SambaNova", gateway.SambaNovaURL, "SAMBANOVA_API_KEY", gateway.SambaNovaChat},
 	{"azure", "Azure OpenAI", "", "AZURE_OPENAI_API_KEY", gateway.AzureOpenAIChat},
+	{"foundry", "Microsoft Foundry", "", "FOUNDRY_API_KEY", gateway.FoundryChat},
 	{"bedrock", "Amazon Bedrock", "", "AWS_BEARER_TOKEN_BEDROCK", gateway.BedrockConverse},
+	{"mantle", "Amazon Bedrock Mantle", "", "AWS_BEARER_TOKEN_BEDROCK", gateway.BedrockMantle},
 	{"vertex", "Google Vertex AI", "", "GOOGLE_OAUTH_ACCESS_TOKEN", gateway.VertexGenerateContent},
 }
 
@@ -76,7 +82,10 @@ type modelEdit struct {
 func (s *session) editModel(model *gateway.Model) error {
 	current := modelEdit{Model: model.Model, Capacity: model.Capacity}
 	if model.Account == "" && model.NPU == nil {
-		current.KeyEnv = &model.KeyEnv
+		if model.Protocol != gateway.OllamaChat {
+			current.KeyEnv = &model.KeyEnv
+		}
+
 		if !model.Remote {
 			current.BaseURL = &model.BaseURL
 		}
@@ -138,7 +147,7 @@ func (s *session) providerLabel(model gateway.Model) string {
 
 	base = strings.TrimRight(base, "/")
 	for _, preset := range chatPresets {
-		if preset.protocol != "" && model.Protocol == preset.protocol || preset.baseURL != "" && preset.baseURL == base {
+		if preset.protocol != "" && model.Protocol == preset.protocol || preset.baseURL != "" && preset.baseURL == base && preset.protocol != gateway.OllamaChat {
 			return preset.name
 		}
 	}
@@ -231,8 +240,17 @@ func (s *session) selectProvider() error {
 	}
 	for _, preset := range chatPresets {
 		switch preset.protocol {
+		case gateway.OllamaChat:
+			providers = append(providers, choice(preset.id, preset.name, "Use an installed local model via /api/chat on numeric loopback, without credentials."))
+			continue
 		case gateway.AzureOpenAIChat:
 			providers = append(providers, choice(preset.id, preset.name, "Azure OpenAI v1 Chat or Responses with an explicit resource and deployment."))
+			continue
+		case gateway.FoundryChat:
+			providers = append(providers, choice(preset.id, preset.name, "Text Chat for a non-OpenAI deployment supporting Foundry v1 Chat Completions."))
+			continue
+		case gateway.BedrockMantle:
+			providers = append(providers, choice(preset.id, preset.name, "Bedrock Mantle Chat or Responses with an explicit region and model-specific API path."))
 			continue
 		case gateway.BedrockConverse:
 			providers = append(providers, choice(preset.id, preset.name, "Amazon Bedrock Converse with an explicit source region and Claude or Nova ID."))
@@ -318,8 +336,10 @@ func (s *session) models() error {
 		switch model.Protocol {
 		case gateway.OpenRouterChat:
 			name += " (" + model.Model + " via " + model.OpenRouterProvider + ")"
-		case gateway.AzureOpenAIChat:
+		case gateway.AzureOpenAIChat, gateway.FoundryChat:
 			name += " (deployment: " + model.Model + "; APIs: " + strings.Join(model.APIs, ", ") + ")"
+		case gateway.BedrockMantle, gateway.CerebrasChat, gateway.NVIDIAChat, gateway.SambaNovaChat:
+			name += " (model: " + model.Model + "; APIs: " + strings.Join(model.APIs, ", ") + ")"
 		case gateway.BedrockConverse, gateway.VertexGenerateContent:
 			name += " (model: " + model.Model + "; APIs: " + strings.Join(model.APIs, ", ") + ")"
 			if model.Protocol == gateway.VertexGenerateContent {
@@ -418,7 +438,9 @@ func (s *session) provider(source string) error {
 	hosted := chatPreset && model.Remote
 	if !hosted {
 		urlPrompt := "Provider base URL including /v1"
-		if chatPreset {
+		if model.Protocol == gateway.OllamaChat {
+			urlPrompt = "Ollama server URL with numeric loopback address and port only (no /v1)"
+		} else if chatPreset {
 			urlPrompt = "Local server URL with numeric loopback address, port and /v1"
 		} else if model.Protocol == gateway.GeminiGenerateContent {
 			urlPrompt = "Gemini Developer API base URL including /v1beta"
@@ -432,23 +454,29 @@ func (s *session) provider(source string) error {
 
 	modelPrompt := "Provider model ID"
 	switch model.Protocol {
+	case gateway.OllamaChat:
+		modelPrompt = "Exact installed local Ollama model ID (no cloud models)"
+
 	case gateway.OpenRouterChat:
 		modelPrompt = "OpenRouter model ID (author/model, no routing suffix)"
 
-	case gateway.AzureOpenAIChat:
-		host, err := s.ask("azure-host", "Choose the Azure resource host", "cancel",
-			choice("openai.azure.com", "Azure OpenAI", "RESOURCE.openai.azure.com"),
-			choice("services.ai.azure.com", "Microsoft Foundry", "RESOURCE.services.ai.azure.com"),
-			choice("cancel", "Cancel", "Cancel setup without saving."))
-		if err != nil {
-			return err
+	case gateway.AzureOpenAIChat, gateway.FoundryChat:
+		host := "services.ai.azure.com"
+		if model.Protocol == gateway.AzureOpenAIChat {
+			host, err = s.ask("azure-host", "Choose the Azure resource host", "cancel",
+				choice("openai.azure.com", "Azure OpenAI", "RESOURCE.openai.azure.com"),
+				choice("services.ai.azure.com", "Microsoft Foundry", "RESOURCE.services.ai.azure.com"),
+				choice("cancel", "Cancel", "Cancel setup without saving."))
+			if err != nil {
+				return err
+			}
+
+			if host == "cancel" {
+				return ErrCanceled
+			}
 		}
 
-		if host == "cancel" {
-			return ErrCanceled
-		}
-
-		resource, err := s.ask("azure-resource", "Azure resource name (without the host suffix)", "")
+		resource, err := s.ask(source+"-resource", "Azure resource name (without the host suffix)", "")
 		if err != nil {
 			return err
 		}
@@ -459,6 +487,37 @@ func (s *session) provider(source string) error {
 		}
 
 		modelPrompt = "Exact Azure deployment name (not the underlying model ID)"
+
+	case gateway.BedrockMantle:
+		var regions []Choice
+		for _, region := range gateway.MantleRegions() {
+			regions = append(regions, choice(region, region, gateway.MantleURL(region, "")))
+		}
+
+		regions = append(regions, choice("cancel", "Cancel", "Cancel setup without saving."))
+		region, err := s.ask("mantle-region", "Choose the Bedrock Mantle region", "cancel", regions...)
+		if err != nil {
+			return err
+		}
+
+		if region == "cancel" {
+			return ErrCanceled
+		}
+
+		prefix, err := s.ask("mantle-path", "Choose the path shown on the AWS model card", "cancel",
+			choice("/v1", "/v1", gateway.MantleURL(region, "/v1")),
+			choice("/openai/v1", "/openai/v1", gateway.MantleURL(region, "/openai/v1")),
+			choice("cancel", "Cancel", "Cancel setup without saving."))
+		if err != nil {
+			return err
+		}
+
+		if prefix == "cancel" {
+			return ErrCanceled
+		}
+
+		model.BaseURL = gateway.MantleURL(region, prefix)
+		modelPrompt = "Exact Bedrock Mantle model ID for this region and path"
 
 	case gateway.BedrockConverse:
 		var regions []Choice
@@ -522,11 +581,15 @@ func (s *session) provider(source string) error {
 		return errors.New("enter the exact provider model ID")
 	}
 
+	if model.Protocol == gateway.OllamaChat {
+		return s.registerChatPreset(model)
+	}
+
 	if chatPreset && !hosted && (!localChatURL(model.BaseURL) || remote(model.Target)) {
 		return errors.New("local Chat presets require a numeric loopback URL with a port and /v1 and a local model")
 	}
 
-	if model.HostedDeployment() {
+	if model.HostedDeployment() && model.Protocol != gateway.FoundryChat {
 		apis, err := s.ask(source+"-apis", "Which client APIs should use this model?", "chat",
 			choice("chat", "Chat", "Text Chat Completions only."),
 			choice("responses", "Responses", "Stateless text Responses only (store: false)."),

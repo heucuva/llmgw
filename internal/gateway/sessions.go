@@ -80,6 +80,10 @@ func (policy SessionPolicy) validate() error {
 		return errors.New("sessions.reminders requires positive max_reminders and max_bytes within the assistant quota")
 	}
 
+	if reminders := policy.Reminders; reminders != nil && reminders.MinInterval != 0 && reminders.MinInterval < minReminderInterval {
+		return errors.New("sessions.reminders.min_interval must be at least one minute when enabled")
+	}
+
 	if files := policy.Attachments; files != nil && (files.MaxFiles < 1 || files.MaxFileBytes < 1 || files.MaxFileBytes > files.MaxBytes || files.MaxBytes > policy.QuotaBytes) {
 		return errors.New("sessions.attachments requires positive max_files and max_file_bytes <= max_bytes within the assistant quota")
 	}

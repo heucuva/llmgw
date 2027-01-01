@@ -249,6 +249,9 @@ func TestHostedChatSetup(t *testing.T) {
 		{"xai", "https://api.grok.com/v1", "XAI_API_KEY", ""},
 		{"deepseek", "https://api.deepseek.com", "DEEPSEEK_API_KEY", "deepseek-chat"},
 		{"mistral", "https://api.mistral.ai/v1", "MISTRAL_API_KEY", "mistral-chat"},
+		{"cerebras", "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY", "cerebras-chat"},
+		{"nvidia", "https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY", "nvidia-chat"},
+		{"sambanova", "https://api.sambanova.ai/v1", "SAMBANOVA_API_KEY", "sambanova-chat"},
 	} {
 		t.Run(preset.id, func(t *testing.T) {
 			t.Setenv(preset.keyEnv, "")
@@ -512,6 +515,26 @@ func TestHostedChatContract(t *testing.T) {
 			"azure", "Chat-Prod.2", "AZURE_OPENAI_API_KEY", "https://my-resource.services.ai.azure.com/openai/v1/chat/completions",
 			`"usage":` + detailed, `"usage":` + detailed, 0.000044,
 		},
+		{
+			"foundry", "DeepSeek-Prod", "FOUNDRY_API_KEY", "https://my-resource.services.ai.azure.com/openai/v1/chat/completions",
+			`"usage":` + usage, `"usage":` + usage, 0.000052,
+		},
+		{
+			"mantle", "openai.gpt-oss-120b", "AWS_BEARER_TOKEN_BEDROCK", "https://bedrock-mantle.us-east-1.api.aws/v1/chat/completions",
+			`"usage":` + detailed, `"usage":` + detailed, 0.000044,
+		},
+		{
+			"cerebras", "qwen-3.8-27b", "CEREBRAS_API_KEY", "https://api.cerebras.ai/v1/chat/completions",
+			`"usage":` + usage, `"usage":` + usage, 0.000052,
+		},
+		{
+			"nvidia", "deepseek-ai/deepseek-v4-flash", "NVIDIA_API_KEY", "https://integrate.api.nvidia.com/v1/chat/completions",
+			`"usage":` + usage, `"usage":` + usage, 0.000052,
+		},
+		{
+			"sambanova", "MiniMax-M3.1-Flash", "SAMBANOVA_API_KEY", "https://api.sambanova.ai/v1/chat/completions",
+			`"usage":` + usage, `"usage":` + usage, 0.000052,
+		},
 	} {
 		t.Run(preset.id, func(t *testing.T) {
 			var calls atomic.Int32
@@ -536,8 +559,8 @@ func TestHostedChatContract(t *testing.T) {
 					Modern   int             `json:"max_completion_tokens"`
 				}
 				authorization, apiKey := "Bearer fixture-"+preset.id, ""
-				if preset.id == "azure" {
-					authorization, apiKey = "", "fixture-azure"
+				if preset.id == "azure" || preset.id == "foundry" {
+					authorization, apiKey = "", "fixture-"+preset.id
 				}
 
 				if request.Method != http.MethodPost || request.URL.String() != preset.endpoint || request.Header.Get("Content-Type") != "application/json" ||
@@ -557,7 +580,7 @@ func TestHostedChatContract(t *testing.T) {
 					t.Errorf("unexpected provider routing fields: %+v", body.Provider)
 				}
 
-				if preset.id == "mistral" || preset.id == "deepseek" {
+				if slices.Contains([]string{"mistral", "deepseek", "foundry", "nvidia", "sambanova"}, preset.id) {
 					if body.Limit != 8 || body.Modern != 0 || preset.id == "mistral" && body.Options != nil {
 						t.Error("unsupported token cap or streaming fields sent to provider")
 					}
@@ -579,6 +602,7 @@ func TestHostedChatContract(t *testing.T) {
 			config := guided(t, filepath.Join(t.TempDir(), "profile.yaml"), map[string]string{
 				"source": preset.id, "model": preset.model, "remote": "yes", "openrouter-provider": provider,
 				"azure-host": "services.ai.azure.com", "azure-resource": "my-resource",
+				"foundry-resource": "my-resource", "mantle-region": "us-east-1", "mantle-path": "/v1",
 			}).Config
 			config.Model("classifier").BaseURL = classifier
 			config.Classification.Categories = map[string]gateway.Label{}
@@ -595,9 +619,9 @@ func TestHostedChatContract(t *testing.T) {
 			}
 
 			config.AllowRemote = true
-			if preset.id == "azure" {
+			if config.Model(preset.id).HostedDeployment() {
 				if _, err := config.DiscoverModels(t.Context(), preset.id); err == nil {
-					t.Fatal("Azure allowed model discovery")
+					t.Fatal("deployment allowed model discovery")
 				}
 			}
 
@@ -666,7 +690,7 @@ func TestHostedChatContract(t *testing.T) {
 				t.Fatal("expected one streaming probe")
 			}
 
-			if preset.id != "openrouter" && preset.id != "azure" {
+			if !slices.Contains([]string{"openrouter", "azure", "foundry", "mantle", "cerebras", "nvidia", "sambanova"}, preset.id) {
 				return
 			}
 
@@ -697,10 +721,19 @@ func TestHostedChatContract(t *testing.T) {
 }
 
 func TestAzureResponsesContract(t *testing.T) {
+	testHostedResponses(t, "azure", "https://my-resource.openai.azure.com/openai/v1/responses", "api-key", "fixture-azure")
+}
+
+func TestMantleResponsesContract(t *testing.T) {
+	testHostedResponses(t, "mantle", "https://bedrock-mantle.eu-west-1.api.aws/openai/v1/responses", "Authorization", "Bearer fixture-mantle")
+}
+
+func testHostedResponses(t *testing.T, source, endpoint, header, credential string) {
+	t.Helper()
 	const classifier = "http://127.0.0.1:1/v1"
-	const endpoint = "https://my-resource.openai.azure.com/openai/v1/responses"
 	const reply = `{"id":"resp_fixture","object":"response","status":"completed","store":false,"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}],"usage":{"input_tokens":7,"input_tokens_details":{"cached_tokens":4},"output_tokens":3,"total_tokens":10}}`
 	t.Setenv("AZURE_OPENAI_API_KEY", "fixture-azure")
+	t.Setenv("AWS_BEARER_TOKEN_BEDROCK", "fixture-mantle")
 	for _, mode := range []string{"responses", "both"} {
 		t.Run(mode, func(t *testing.T) {
 			var calls atomic.Int32
@@ -708,18 +741,18 @@ func TestAzureResponsesContract(t *testing.T) {
 			t.Cleanup(func() { http.DefaultTransport = previous })
 			http.DefaultTransport = chatFixture(func(out http.ResponseWriter, request *http.Request) {
 				out.Header().Set("Content-Type", "application/json")
-				if request.URL.String() == classifier+"/chat/completions" && request.Header.Get("api-key") == "" {
+				if request.URL.String() == classifier+"/chat/completions" && request.Header.Get("api-key") == "" && request.Header.Get("Authorization") == "" {
 					io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
 					return
 				}
 
 				calls.Add(1)
 				var body map[string]json.RawMessage
-				if request.Method != http.MethodPost || request.URL.String() != endpoint || request.Header.Get("api-key") != "fixture-azure" ||
-					request.Header.Get("Authorization") != "" || json.NewDecoder(request.Body).Decode(&body) != nil ||
+				if request.Method != http.MethodPost || request.URL.String() != endpoint || request.Header.Get(header) != credential ||
+					request.Header.Get("Authorization") != "" && request.Header.Get("api-key") != "" || json.NewDecoder(request.Body).Decode(&body) != nil ||
 					string(body["model"]) != `"Text-Prod"` || string(body["store"]) != "false" || string(body["max_output_tokens"]) != "32" ||
 					string(body["input"]) != `"fixture"` || body["previous_response_id"] != nil || body["tools"] != nil {
-					t.Error("unexpected Azure Responses request")
+					t.Error("unexpected hosted Responses request")
 					out.WriteHeader(http.StatusBadRequest)
 					return
 				}
@@ -735,24 +768,25 @@ func TestAzureResponsesContract(t *testing.T) {
 			})
 
 			config := guided(t, filepath.Join(t.TempDir(), "profile.yaml"), map[string]string{
-				"source": "azure", "azure-host": "openai.azure.com", "azure-resource": "my-resource", "azure-apis": mode,
+				"source": source, "azure-host": "openai.azure.com", "azure-resource": "my-resource", source + "-apis": mode,
+				"mantle-region": "eu-west-1", "mantle-path": "/openai/v1",
 				"model": "Text-Prod", "remote": "yes",
 			}).Config
-			model := config.Model("azure")
+			model := config.Model(source)
 			if model == nil || !slices.Contains(model.APIs, gateway.ResponsesAPI) || slices.Contains(model.APIs, gateway.ChatAPI) != (mode == "both") ||
 				model.DisableChatTools != (mode == "both") || model.Capacity != 1 {
-				t.Fatalf("unexpected Azure API selection: %+v", model)
+				t.Fatalf("unexpected hosted API selection: %+v", model)
 			}
 
 			config.Model("classifier").BaseURL = classifier
 			config.Classification.Categories = map[string]gateway.Label{}
 			config.Costs.Enabled = true
-			config.Costs.PerMillion = map[string]gateway.TokenRates{"azure": {Input: new(2.0), CachedInput: new(1.0), Output: new(4.0)}}
+			config.Costs.PerMillion = map[string]gateway.TokenRates{source: {Input: new(2.0), CachedInput: new(1.0), Output: new(4.0)}}
 			model.MaxOutputTokens = 32
 			for _, capability := range []string{"responses", "responses-stream", "responses-tools", "responses-structured"} {
 				probe := gateway.ModelProbe{Capability: capability, Prompt: "fixture", OutputTokens: 64}
 				allowed := capability == "responses" || capability == "responses-stream"
-				if err := config.ProbeModel(t.Context(), "azure", probe); (err == nil) != allowed {
+				if err := config.ProbeModel(t.Context(), source, probe); (err == nil) != allowed {
 					t.Fatalf("unexpected %s probe result: %v", capability, err)
 				}
 			}
@@ -773,9 +807,9 @@ func TestAzureResponsesContract(t *testing.T) {
 			}
 			for _, stream := range []string{"false", "true"} {
 				out := call(`"stream":` + stream)
-				if out.Code != http.StatusOK || out.Header().Get(gateway.EndpointHeader) != "azure" || !strings.Contains(out.Body.String(), `"text":"OK"`) ||
+				if out.Code != http.StatusOK || out.Header().Get(gateway.EndpointHeader) != source || !strings.Contains(out.Body.String(), `"text":"OK"`) ||
 					strings.Contains(out.Body.String(), "response.completed") != (stream == "true") {
-					t.Fatalf("unexpected Azure Responses reply: %d %s", out.Code, out.Body)
+					t.Fatalf("unexpected hosted Responses reply: %d %s", out.Code, out.Body)
 				}
 			}
 
@@ -786,9 +820,54 @@ func TestAzureResponsesContract(t *testing.T) {
 			}
 
 			if calls.Load() != 4 || !slices.ContainsFunc(handler.Status().Costs.Models, func(cost gateway.ModelCost) bool {
-				return cost.Name == "azure" && cost.Calls == 2 && cost.Tokens == 20 && cost.MissingUsage == 0 && math.Abs(cost.Estimated-0.000044) < 1e-12
+				return cost.Name == source && cost.Calls == 2 && cost.Tokens == 20 && cost.MissingUsage == 0 && math.Abs(cost.Estimated-0.000044) < 1e-12
 			}) {
-				t.Fatalf("unexpected Azure dispatches or billing: %d %+v", calls.Load(), handler.Status().Costs)
+				t.Fatalf("unexpected hosted dispatches or billing: %d %+v", calls.Load(), handler.Status().Costs)
+			}
+		})
+	}
+}
+
+func TestPinnedChatApproval(t *testing.T) {
+	for _, source := range []string{"mantle", "foundry", "cerebras", "nvidia", "sambanova"} {
+		t.Run(source, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "profile.yaml")
+			answers := map[string]string{
+				"source": source, "model": "exact-name", "remote": "yes", "foundry-resource": "example",
+				"mantle-region": "us-west-2", "mantle-path": "/v1", "key": "MY_PROVIDER_KEY",
+			}
+			result := guided(t, path, answers)
+			model := result.Config.Model(source)
+			if model == nil || !model.Remote || model.KeyEnv != "MY_PROVIDER_KEY" || !model.DisableChatTools || !slices.Equal(model.APIs, []string{gateway.ChatAPI}) {
+				t.Fatalf("unexpected pinned model: %+v", model)
+			}
+
+			data, err := json.Marshal([]gateway.Model{*model})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			answers["file"], answers["remote"] = string(data), ""
+			for _, action := range []string{source, "import"} {
+				answers["source"] = action
+				asked := false
+				_, err := Run(t.Context(), Options{
+					Path: path, Authorize: func(gateway.Config, []byte) error { return nil },
+					Ask: func(prompt Prompt) (string, error) {
+						if prompt.ID == "remote" {
+							asked = true
+							if prompt.Default != "no" || len(prompt.Destinations) != 1 || prompt.Destinations[0].Endpoint != model.BaseURL ||
+								!strings.Contains(prompt.Destinations[0].Name, model.Model) {
+								t.Fatalf("unexpected consent prompt: %+v", prompt)
+							}
+						}
+
+						return answers[prompt.ID], nil
+					},
+				})
+				if !asked || !errors.Is(err, ErrCanceled) {
+					t.Fatalf("expected fresh approval on %s: %v", action, err)
+				}
 			}
 		})
 	}
@@ -1071,6 +1150,101 @@ func testNativeTextContract(t *testing.T, config gateway.Config, name string, ca
 
 	if calls.Load() != 10 {
 		t.Fatalf("expected two probes and eight generation calls, got %d", calls.Load())
+	}
+}
+
+func TestNativeOllamaChat(t *testing.T) {
+	const name = "ollama-native"
+	const modelID = "local/qwen:4b"
+	const base = "http://127.0.0.1:11434"
+	var calls atomic.Int32
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	http.DefaultTransport = chatFixture(func(out http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("Authorization") != "" || request.Header.Get("api-key") != "" {
+			t.Error("unexpected credentials")
+		}
+
+		out.Header().Set("Content-Type", "application/json")
+		if request.URL.String() == base+"/v1/chat/completions" {
+			io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
+			return
+		}
+
+		calls.Add(1)
+		var body struct {
+			Model    string
+			Stream   *bool
+			Messages []struct{ Role, Content string }
+			Options  map[string]any
+		}
+		decoder := json.NewDecoder(request.Body)
+		decoder.DisallowUnknownFields()
+		if request.Method != http.MethodPost || request.URL.String() != base+"/api/chat" || decoder.Decode(&body) != nil ||
+			body.Model != modelID || body.Stream == nil || len(body.Messages) != 1 || body.Messages[0].Role != "user" ||
+			body.Messages[0].Content != "fixture" || body.Options["num_predict"] != 8.0 {
+			t.Error("unexpected native Ollama request")
+			out.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
+		const terminal = `"done":true,"done_reason":"stop","prompt_eval_count":7,"eval_count":3}`
+		if *body.Stream {
+			out.Header().Set("Content-Type", "application/x-ndjson")
+			io.WriteString(out, `{"message":{"role":"assistant","content":"OK","thinking":"hidden"},"done":false}`+"\n")
+			io.WriteString(out, `{"message":{"role":"assistant","content":""},`+terminal+"\n")
+			return
+		}
+
+		io.WriteString(out, `{"message":{"role":"assistant","content":"OK","thinking":"hidden"},`+terminal)
+	})
+
+	result := guided(t, filepath.Join(t.TempDir(), "native.yaml"), map[string]string{
+		"source": name, "model": modelID, "key": "UNUSED_API_KEY",
+	})
+	config := result.Config
+	model := config.Model(name)
+	if model == nil || model.Remote || config.AllowRemote || model.Protocol != gateway.OllamaChat || model.KeyEnv != "" || model.BaseURL != base {
+		t.Fatalf("unexpected native registration: %+v", model)
+	}
+
+	model.MaxOutputTokens = 8
+	config.Costs.Enabled = true
+	config.Classification.Categories = map[string]gateway.Label{}
+	if _, err := config.DiscoverModels(t.Context(), name); err == nil || calls.Load() != 0 {
+		t.Fatal("setup or discovery contacted Ollama")
+	}
+
+	for _, capability := range []string{"chat", "chat-stream", "chat-tools", "responses"} {
+		probe := gateway.ModelProbe{Capability: capability, Prompt: "fixture", OutputTokens: 16}
+		allowed := capability == "chat" || capability == "chat-stream"
+		if err := config.ProbeModel(t.Context(), name, probe); (err == nil) != allowed {
+			t.Fatalf("unexpected %s probe result: %v", capability, err)
+		}
+	}
+
+	handler, err := gateway.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer handler.Close()
+	for _, stream := range []string{"false", "true"} {
+		out := httptest.NewRecorder()
+		body := strings.NewReader(`{"model":"llmgw","messages":[{"role":"user","content":"fixture"}],"max_tokens":32,"stream":` + stream + `}`)
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", body)
+		request.Header.Set("Content-Type", "application/json")
+		handler.ServeHTTP(out, request)
+		if out.Code != http.StatusOK || out.Header().Get(gateway.EndpointHeader) != name || !strings.Contains(out.Body.String(), `"content":"OK"`) ||
+			strings.Contains(out.Body.String(), "hidden") || strings.Contains(out.Body.String(), "[DONE]") != (stream == "true") {
+			t.Fatalf("unexpected Ollama response: %d %s", out.Code, out.Body)
+		}
+	}
+
+	if calls.Load() != 4 || !slices.ContainsFunc(handler.Status().Costs.Models, func(cost gateway.ModelCost) bool {
+		return cost.Name == name && cost.Calls == 2 && cost.Tokens == 20 && cost.UnpricedTokens == 20 && cost.MissingUsage == 0
+	}) {
+		t.Fatalf("unexpected Ollama dispatches or billing: %d %+v", calls.Load(), handler.Status().Costs)
 	}
 }
 

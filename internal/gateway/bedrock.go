@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/heucuva/llmgw/internal/codec"
@@ -127,15 +126,8 @@ func (generation *bedrockGeneration) payload(api string, data []byte) (string, [
 	}
 
 	if raw := body["stop"]; raw != nil && string(raw) != "null" {
-		var stop string
-		var stops []string
-		if json.Unmarshal(raw, &stop) == nil {
-			stops = []string{stop}
-		} else if json.Unmarshal(raw, &stops) != nil {
-			return "", nil, errHostedChatInput
-		}
-
-		if len(stops) == 0 || slices.Contains(stops, "") {
+		stops, ok := nativeStops(raw)
+		if !ok {
 			return "", nil, errHostedChatInput
 		}
 

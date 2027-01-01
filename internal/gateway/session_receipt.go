@@ -53,9 +53,14 @@ func (session *storedSession) runningTask(flight *sessionFlight) bool {
 		session.Receipt.State == taskRunning && session.Receipt.ID == flight.id
 }
 
-func (policy SessionPolicy) recoverTasks(store *apikey.AssistantStore) error {
-	return policy.access(store, func(index sessionIndex, now time.Time) (bool, error) {
+func (policy SessionPolicy) recoverTasks(store *apikey.AssistantStore) (time.Time, error) {
+	var next time.Time
+	err := policy.access(store, func(index sessionIndex, now time.Time) (bool, error) {
 		changed := false
+		if reminders := policy.Reminders; reminders != nil && reminders.MinInterval > 0 {
+			next, changed = index.scheduleReminders(*reminders, now)
+		}
+
 		for _, session := range index.Sessions {
 			if receipt := session.Receipt; receipt != nil && receipt.State == taskRunning {
 				receipt.finish(taskInterrupted, now)
@@ -65,6 +70,7 @@ func (policy SessionPolicy) recoverTasks(store *apikey.AssistantStore) error {
 
 		return changed, nil
 	})
+	return next, err
 }
 
 func (handler *Handler) endFailedTask(id string, flight *sessionFlight) {

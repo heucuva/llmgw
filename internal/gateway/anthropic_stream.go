@@ -54,6 +54,22 @@ func (body messagesBody) Close() error {
 	return body.source.Close()
 }
 
+func translateTextStream(api string, response *http.Response, read func(io.Reader, *messagesStream) string, invalid error) {
+	source := response.Body
+	reader, writer := io.Pipe()
+	response.Body = messagesBody{reader, source}
+	response.ContentLength = -1
+	response.Header.Del("Content-Length")
+	response.Header.Set("Content-Type", "text/event-stream")
+	go func() {
+		defer writer.Close()
+		stream := messagesStream{api: api, out: writer, created: time.Now().Unix()}
+		if code := read(source, &stream); code != "" {
+			stream.fail(code, invalid)
+		}
+	}()
+}
+
 func (worker Endpoint) messagesStream(api string, response *http.Response) {
 	source := response.Body
 	reader, writer := io.Pipe()

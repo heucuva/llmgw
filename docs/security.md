@@ -348,7 +348,7 @@ listener_access:
 | `memory:read` | List, search and read the owner's [private notes](sessions.md#private-notes) when enabled. Does not grant conversation access. |
 | `memory:write` | With `memory:read`, explicitly create, replace or delete the owner's notes. |
 | `reminders:read` | Read the owner's [private reminders](sessions.md#private-reminders) and due inbox over a direct local native connection. |
-| `reminders:write` | With `reminders:read`, create, acknowledge or delete the owner's one-time reminders. |
+| `reminders:write` | With `reminders:read`, create, acknowledge or delete the owner's reminders and pause or resume allowed [recurring series](sessions.md#recurring-reminders). No inference or outbound delivery. |
 | `attachments:read` | List metadata and explicitly retrieve the owner's [private text attachments](sessions.md#private-text-attachments) over direct loopback. |
 | `attachments:write` | With `attachments:read`, upload immutable text or conditionally delete one attachment. No filesystem or session access. |
 | `control:read` | With `sessions:read`, observe [one owned session](sessions.md#local-live-control) from a direct loopback WebSocket client. No administrator operations. |

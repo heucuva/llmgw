@@ -192,6 +192,38 @@ Setup does not start these servers, download models, discover IDs or run
 inference. An optional [one-shot check](#one-shot-capability-checks) such as
 `llmgw models --probe lmstudio --capability chat` sends a real request.
 
+### Native Ollama Chat
+
+Choose **Ollama (native Chat)** (`ollama-native`) for a separately installed
+local model using [Ollama's `/api/chat`](https://docs.ollama.com/api/chat).
+The original **Ollama** choice and OpenClaw `ollama` imports keep their
+OpenAI-compatible `/v1` transport. For example, under `models`:
+
+```yaml
+- name: ollama-native
+  protocol: ollama-chat
+  base_url: http://127.0.0.1:11434
+  model: qwen2.5:3b
+  apis: [chat/completions]
+  disable_chat_tools: true
+  capacity: 1
+```
+
+Use a numeric loopback HTTP(S) origin with a port and **no path**. No
+credentials, provider account, `remote: true` or `:cloud` / `-cloud` model
+IDs are allowed. Use a trusted local server with cloud features disabled;
+llmgw cannot verify what the server does with a local alias. This preset
+does not discover, download or start a model. The separate default classifier
+still uses the compatible interface.
+
+Send system, user and assistant messages with string content. The adapter
+maps the output limit to `options.num_predict` and accepts `temperature`,
+`top_p` and stop sequences. It translates JSON and newline-delimited
+streaming replies to Chat JSON and SSE, including `prompt_eval_count` and
+`eval_count` when reported. Separate thinking fields stay out of the answer.
+No tools, media, Responses or arbitrary Ollama options are supported.
+Use a local `token_counter` if you configure a context limit.
+
 ### Hosted Chat presets
 
 In `llmgw setup` or `llmgw setup --web`, choose a provider and enter the
@@ -207,6 +239,9 @@ Setup pins the base URL below. The gateway sends `POST` requests to
 | [xAI (deprecated Chat)](https://docs.grok.com/developers/model-capabilities/legacy/chat-completions) | `xai` | `https://api.grok.com/v1` | `XAI_API_KEY` |
 | [DeepSeek](https://api-docs.deepseek.com/api/create-chat-completion/) | `deepseek` | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` |
 | [Mistral AI](https://docs.mistral.ai/api/endpoint/chat) | `mistral` | `https://api.mistral.ai/v1` | `MISTRAL_API_KEY` |
+| [Cerebras](https://inference-docs.cerebras.ai/resources/openai) | `cerebras` | `https://api.cerebras.ai/v1` | `CEREBRAS_API_KEY` |
+| [NVIDIA](https://docs.api.nvidia.com/nim/reference/llm-apis) | `nvidia` | `https://integrate.api.nvidia.com/v1` | `NVIDIA_API_KEY` |
+| [SambaNova](https://docs.sambanova.ai/docs/en/get-started/api-keys-urls) | `sambanova` | `https://api.sambanova.ai/v1` | `SAMBANOVA_API_KEY` |
 
 Keep the suggested variable name or enter a different one dedicated to that
 provider. Never paste the key. The reference is required; `-` is not allowed.
@@ -239,6 +274,14 @@ and does not use a `/v1` prefix. Mistral reports usage in its stream without
 unknown stream options. Existing custom models do not gain a protocol from
 their URL. Importing a registration with either protocol requires fresh
 remote approval.
+
+Cerebras, NVIDIA and SambaNova use `cerebras-chat`, `nvidia-chat` and
+`sambanova-chat`. These registrations pin the URL even after setup and
+require fresh remote approval on import. They accept text Chat without
+provider routing overrides. Supply just one completion limit. Cerebras
+accepts either spelling; NVIDIA and SambaNova receive `max_tokens`.
+Use a local `token_counter` for context limits. The presets do not change
+custom workers registered at the same URLs.
 
 For [cost estimates](#cost-estimates), enable tracking and supply your own
 rates, preferably by registration name in `costs.per_million`. No prices for
@@ -307,6 +350,53 @@ Ordinary requests do not create local sessions.
 JSON and streaming replies use standard token counts. Set
 `costs.per_million` by registration name for your deployment; missing prices
 leave tokens unpriced. The deployment name alone does not identify a rate.
+
+### Microsoft Foundry Chat
+
+Choose **Microsoft Foundry** (`foundry`) for a non-OpenAI deployment that
+supports [v1 Chat Completions](https://learn.microsoft.com/en-us/azure/foundry/openai/api-version-lifecycle).
+Enter the resource name and exact deployment name, not the underlying model.
+The `foundry-chat` protocol accepts only
+`https://RESOURCE.services.ai.azure.com/openai/v1`. It uses `api-key` from
+the registration's `key_env` (suggested: `FOUNDRY_API_KEY`).
+
+This choice reuses the Azure v1 transport for text Chat JSON and streaming,
+sending the completion limit as `max_tokens`. It does not use the legacy
+model inference endpoint or imply Responses support. Keep `apis: [chat/completions]`,
+`disable_chat_tools: true` and `remote: true`. Review the destination and
+deployment before approving. Use operator rates and a local counter for
+context limits. Existing Azure OpenAI choices are unchanged.
+
+### Amazon Bedrock Mantle
+
+Choose **Amazon Bedrock Mantle** (`mantle`) only for a model served by that
+endpoint. Select a [supported region](https://docs.aws.amazon.com/bedrock/latest/userguide/endpoints-region-availability.html)
+and the **exact path** from the model card: `/v1` or `/openai/v1`.
+Verify that the model supports [Chat](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html),
+[Responses](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-responses-api.html)
+or both in that region. The gateway does not try another prefix, region
+or Bedrock runtime when a request fails.
+
+```yaml
+- name: mantle
+  protocol: bedrock-mantle
+  base_url: https://bedrock-mantle.us-east-1.api.aws/v1
+  model: openai.gpt-oss-120b
+  key_env: AWS_BEARER_TOKEN_BEDROCK
+  remote: true
+  apis: [chat/completions, responses]
+  disable_chat_tools: true
+  capacity: 1
+```
+
+Confirm the model, APIs and URL in setup. Use a Bedrock API key, not an
+OpenAI key. The gateway uses bearer authentication without AWS credential
+discovery or refresh. Chat is the default. For Responses alone, set
+`apis: [responses]` and omit `disable_chat_tools`. A combined registration
+shares capacity. Responses always send `store: false`; remote continuation,
+background processing and tools are rejected. Both APIs are text only,
+with JSON or SSE replies. Use operator prices and a local counter for
+context limits. Setup does not check live availability or data residency.
 
 ### Amazon Bedrock Converse
 
@@ -629,10 +719,13 @@ with positive per-owner `max_notes` and `max_bytes` plus separate listener
 scopes. Session expiry does not apply to notes. Omitting `memory` disables
 access without deleting notes or excluding them from encrypted backups.
 
-Optional [one-time reminders](sessions.md#private-reminders) require
+Optional [private reminders](sessions.md#private-reminders) require
 `sessions.reminders` with positive per-owner `max_reminders` and `max_bytes`
-and separate listener scopes. The due inbox is evaluated on read. Neither
-session expiry nor disabling the routes removes retained reminders.
+and separate listener scopes. One-time deadlines are evaluated on read.
+Set `sessions.reminders.min_interval` to `1m` or longer to enable the
+[recurring reminder worker](sessions.md#recurring-reminders). Omit it to
+disable recurrence. Changes require a restart. Neither session expiry nor
+disabling the routes removes retained reminders.
 
 Optional [private text attachments](sessions.md#private-text-attachments)
 require `sessions.attachments` with positive per-owner `max_files`,

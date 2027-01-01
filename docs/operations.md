@@ -459,10 +459,97 @@ assistant vaults are configured. A new installation may not have created
 these records yet. Disabling sessions does not remove assistant storage.
 
 **Zero gaps does not mean you have a working backup.** Keep unlock material
-separate from the data and review [assistant backup and restore](sessions.md#backup-and-restore)
-and [owner recovery](sessions.md#recover-an-owner). This inventory excludes
+separate from the data and review [core backup and restore](#core-backup-and-restore),
+[assistant backup and restore](sessions.md#backup-and-restore) and
+[owner recovery](sessions.md#recover-an-owner). This inventory excludes
 workspace files, workflows, caches, tools and live grants. It does not
 prepare an archive, inspect recovery slots or test a restore.
+
+## Core backup and restore
+
+Use `recovery backup` to preserve one stopped instance's profile and core
+storage together. Use `assistant backup` instead for a data-only snapshot
+that can be taken while serving. Both require separate recovery material.
+
+### Create a backup
+
+Stop the gateway, console and other writers first. Use a trusted local
+filesystem with an existing private parent directory and a **new** archive
+name. The command checks the explicit profile, takes available store locks
+and rereads the files for changes. A busy store or missing required file
+stops backup. Locks do not detect every writer.
+
+```powershell
+.\llmgw.exe recovery inventory D:\LLMGW\config.yaml
+.\llmgw.exe recovery backup D:\LLMGW\config.yaml D:\Backups\core.enc
+```
+
+For persistent administration, use local admin authorization as usual
+(`--admin-key-file` and, when needed, `--admin-passphrase`). The command
+does not open a browser. It prompts twice for a **separate archive
+passphrase** of at least 12 bytes. For unattended use, add
+`--passphrase-file D:\Secrets\archive.pass` to backup, preview and apply.
+Use a restricted, single-line file (at most 4 KiB, optional LF or CRLF).
+Do not use a vault unlock file or an admin key as the archive passphrase.
+
+The archive contains the original JSON or YAML profile, configured listener,
+provider, assistant and administrator vaults, listener owner records, assistant
+state and configured admin public key, passkeys and console settings.
+The profile limit is 4 MiB; the combined core file limit is 64 MiB. Processing
+is in memory and requires more RAM than the input size. Owner records are
+required when both listener and assistant vaults are configured. An unused
+instance may not have created them yet. Do not create dummy files to pass
+inventory.
+
+The versioned archive uses Argon2id and AES-GCM. Backup verifies the sealed
+archive and checks the published bytes. The JSON report lists component
+labels and separate recovery dependencies, not paths or secret values.
+Keep the archive passphrase, **original unlock files**, vault passphrases,
+admin key or private signing key, and external identity access separately.
+Configured unlock files must exist at backup time but are not copied.
+The command checks vault envelope formats; it does not establish that every
+vault can be unlocked or that every stored record is usable.
+
+### Preview and restore
+
+Choose a **nonexistent** local directory. Preview authenticates the archive,
+checks its component set and validates the relocated profile without creating
+files. Inspect `components`, `external` and `revision`. Apply only after
+review, using the same archive and destination:
+
+```powershell
+$archive = 'D:\Backups\core.enc'
+$destination = 'D:\Recovery\isolated'
+$preview = .\llmgw.exe recovery restore $archive $destination | ConvertFrom-Json
+$preview
+# After reviewing the preview:
+.\llmgw.exe recovery restore $archive $destination --apply $preview.revision
+```
+
+Apply refuses stale revisions and existing destinations, including empty
+directories. It writes the core files under fixed names, verifies them,
+and writes `config.json` last. The original instance stays untouched.
+No gateway, workflow, job, provider or tool is started. To roll back,
+continue using the original profile, not the recovered copy.
+
+Before using the copy:
+
+1. Supply each separately retained unlock file at its new configured
+   location (`listener.unlock`, `assistant.unlock`, `provider.unlock` or
+   `admin.unlock`) or point the corresponding `unlock_file` at a protected
+   copy. For passphrase-only vaults, keep using the original passphrases.
+2. Review the restored profile. Only core paths are remapped. Model and
+   identity environment variables, workflow directories and history,
+   workspaces, tools, caches and other external files are not collected.
+   Existing references and routing policy remain in the profile. Check
+   these and listener ports before starting anything.
+3. Run `recovery inventory` on the restored `config.json`. Test actual
+   vault access, owner identity and private data in isolation. A recovered
+   listener vault may contain keys revoked **after** the backup. Review
+   access before bringing the copy into service. Live grants are not restored.
+
+If interrupted during apply, inspect the incomplete directory and choose a
+fresh destination. The command never merges with an existing installation.
 
 ## Local health probes
 

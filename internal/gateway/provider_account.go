@@ -197,7 +197,7 @@ func nativeGeneration(protocol string) bool {
 
 func (target Target) providerHeaders(header http.Header, key string) {
 	switch target.Protocol {
-	case AzureOpenAIChat:
+	case AzureOpenAIChat, FoundryChat:
 		if key != "" {
 			header.Set("Api-Key", key)
 		}

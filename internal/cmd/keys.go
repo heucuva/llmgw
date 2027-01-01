@@ -28,6 +28,10 @@ func init() {
 }
 
 func readPassphrase(cmd *cobra.Command, create bool) ([]byte, error) {
+	return promptPassphrase(cmd, create, "vault")
+}
+
+func promptPassphrase(cmd *cobra.Command, create bool, purpose string) ([]byte, error) {
 	input, ok := cmd.InOrStdin().(*os.File)
 	if !ok || !term.IsTerminal(int(input.Fd())) {
 		return nil, errors.New("passphrase entry requires an interactive terminal")
@@ -45,10 +49,14 @@ func readPassphrase(cmd *cobra.Command, create bool) ([]byte, error) {
 		return value, nil
 	}
 	if !create {
+		if purpose == "archive" {
+			return read("Archive passphrase: ")
+		}
+
 		return read("Vault passphrase: ")
 	}
 
-	first, err := read("New vault passphrase: ")
+	first, err := read("New " + purpose + " passphrase: ")
 	if err != nil {
 		return nil, err
 	}

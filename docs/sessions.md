@@ -469,7 +469,8 @@ a reissued username cannot read the old notes, even after session recovery.
 
 ## Private reminders
 
-One-time reminders are optional, private and independent of conversations.
+Reminders are optional, private and independent of conversations. They are
+one-time unless you explicitly enable and request [recurrence](#recurring-reminders).
 Merge these fields into the existing [encrypted session configuration](#enable-sessions)
 and the intended user's listener scopes:
 
@@ -485,23 +486,23 @@ listener_access:
 
 Use the listener bearer key on a direct native loopback connection. No
 conversation ID, session permissions or chat access are needed. All routes
-require `reminders:read`; creation, acknowledgment and deletion also require
-`reminders:write`. Browser, forwarded and query-string requests are refused.
+require `reminders:read`; creation, acknowledgment, pause, resume and deletion
+also require `reminders:write`. Browser, forwarded and query-string requests
+are refused.
 
 | Request | Result |
 | --- | --- |
 | `POST /v1/reminders` with `{"text":"Check release notes","due_at":"2030-06-20T09:00:00-04:00"}` | 201, reminder with text, `Location` and a quoted `ETag`. |
-| `GET /v1/reminders` | All owner metadata in `data`, earliest due time first, with `state` of `scheduled`, `due` or `acknowledged`. |
+| `GET /v1/reminders` | All owner metadata in `data`, earliest due time first. One-time states are `scheduled`, `due` and `acknowledged`. |
 | `GET /v1/reminders/inbox` | Only due, unacknowledged metadata. Reading does not dismiss reminders. |
 | `GET /v1/reminders/ID` | Full reminder including text and the current `ETag`. |
-| `POST /v1/reminders/ID/acknowledge` | Empty body and exact `If-Match`. Returns the retained reminder with `acknowledged_at` and a new `ETag`. |
+| `POST /v1/reminders/ID/acknowledge` | Empty body and exact `If-Match`. Returns a new `ETag` and either `acknowledged_at` for a one-time item or the next due time for a series. |
 | `DELETE /v1/reminders/ID` | Empty body and exact `If-Match`. Cancels or removes a record in any state; returns 204. |
 
 Choose a **future** RFC 3339 timestamp with seconds and an explicit `Z` or
-numeric offset. Times are stored in UTC. The gateway checks the clock when
-the inbox is read. A reminder is due at that instant or later, including
-after downtime. There is no timer, polling worker, recurrence, automatic
-message, external notification, inference, workflow or tool invocation.
+numeric offset. Times are stored in UTC. One-time deadlines are evaluated
+when the inbox is read, including after downtime. Neither type sends
+messages or external notifications, calls a model or runs workflows or tools.
 To change a reminder, delete it and create a new one.
 
 Blank text and invalid times return 400. Missing or foreign records return
@@ -515,6 +516,56 @@ There is no idle expiry. Disabling `sessions.reminders` removes the routes
 without deleting records. Sibling and rotated keys retain access. A reissued
 username cannot inherit reminders. No conversation operation, including
 sharing, transfer or relinking, includes them.
+
+### Recurring reminders
+
+Set `sessions.reminders.min_interval` to a duration of **at least one minute**
+and restart the gateway. For example, to allow intervals of five minutes or longer:
+
+```yaml
+sessions:
+  reminders:
+    max_reminders: 50
+    max_bytes: 32768
+    min_interval: 5m
+```
+
+Create a series with `POST /v1/reminders`:
+
+```json
+{"text":"Check the queue","due_at":"2030-06-20T09:00:00Z","interval":"30m"}
+```
+
+`due_at` is the first slot. `interval` is elapsed time, not a calendar
+schedule: `24h` does not adjust for daylight saving time. Omitting `interval`
+creates a one-time reminder. An invalid, disabled or too-short interval
+returns 400.
+
+The gateway records overdue occurrences in encrypted assistant storage
+before accepting requests at startup. One background worker then wakes at
+the next scheduled time or when a series changes. There is **one outstanding
+item per series** even after downtime. Its `due_at` stays at the first
+missed slot until acknowledgment. Each series counts as one record toward
+the owner's quota.
+
+Use the same ID for the life of the series. Get the latest quoted `ETag`
+from the individual reminder and send it as `If-Match` with an empty body
+for each operation. Successful edits return the updated series and a new
+`ETag`; a repeated edit with an old tag returns 412.
+
+| Operation | Result |
+| --- | --- |
+| `POST /v1/reminders/ID/acknowledge` | Advances a `due` item to the first original slot strictly after now. At 10:10, the example above advances to 10:30, not 10:40. |
+| `POST /v1/reminders/ID/pause` | Hides a scheduled or due series from the inbox and preserves its schedule as `paused`. |
+| `POST /v1/reminders/ID/resume` | Resumes a paused series at the next future slot, skipping missed occurrences. |
+| `DELETE /v1/reminders/ID` | Permanently cancels the series and removes its outstanding occurrence. |
+
+Removing `min_interval` stops the worker and removes the pause/resume routes.
+Removing it or raising it above a series' interval makes that series
+`suspended`: the owner can inspect and delete it, but it is not in the
+inbox. When the policy allows it again, it catches up once unless it was
+manually paused. Restoring a backup also restores the saved series state;
+review the recurrence policy before starting a restored instance.
 
 ## Private text attachments
 
@@ -580,8 +631,10 @@ The quota covers the encrypted file. A write that would exceed it returns
 ## Backup and restore
 
 Use the [offline recovery inventory](operations.md#recovery-inventory) to
-check for missing core files without opening vaults. It does not replace
-archive verification or a restore preview.
+check for missing core files without opening vaults. To preserve the profile,
+owner links, sealed vaults and assistant state together, stop the instance
+and use [core backup and restore](operations.md#core-backup-and-restore).
+The following commands cover assistant data only.
 
 Back up the **original assistant vault separately** and retain an unlock
 method in a different secure location. Data archives contain no vault, unlock

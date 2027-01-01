@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -131,6 +132,11 @@ func (policy PlannerPolicy) explicit() any {
 	specialist.AllowedDestinationPools = specialist.SpecialistEscalation.AllowedDestinationPools
 	specialist.DeniedDestinationPools = specialist.SpecialistEscalation.DeniedDestinationPools
 	return expanded
+}
+
+// ProfileJSON preserves template definitions and explicit defaults when relocating a profile.
+func (config Config) ProfileJSON() ([]byte, error) {
+	return json.MarshalIndent(config.WithPools().fileSettings(), "", "  ")
 }
 
 func (config Config) fileSettings() any {

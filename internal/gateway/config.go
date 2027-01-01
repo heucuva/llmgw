@@ -330,7 +330,11 @@ func (worker Endpoint) validate(port string) error {
 		return fmt.Errorf("model %q: openrouter_provider requires protocol %s", worker.Name, OpenRouterChat)
 	}
 
-	if worker.HostedChat() {
+	if worker.Protocol == OllamaChat {
+		if err := worker.validateOllama(); err != nil {
+			return fmt.Errorf("model %q: %w", worker.Name, err)
+		}
+	} else if worker.HostedChat() {
 		if err := worker.validateHostedChat(); err != nil {
 			return fmt.Errorf("model %q: %w", worker.Name, err)
 		}
@@ -371,9 +375,11 @@ func (worker Endpoint) validate(port string) error {
 		return fmt.Errorf("invalid token_counter %q for model %q", worker.TokenCounter, worker.Name)
 	}
 
-	if (worker.Protocol == BedrockConverse || worker.Protocol == VertexGenerateContent) &&
-		worker.ContextTokens > 0 && (worker.TokenCounter == "" || worker.TokenCounter == openai.ProviderCount) {
-		return fmt.Errorf("model %q: %s context limits require a local token_counter", worker.Name, worker.Protocol)
+	if worker.ContextTokens > 0 && (worker.TokenCounter == "" || worker.TokenCounter == openai.ProviderCount) {
+		switch worker.Protocol {
+		case BedrockConverse, BedrockMantle, CerebrasChat, FoundryChat, NVIDIAChat, OllamaChat, SambaNovaChat, VertexGenerateContent:
+			return fmt.Errorf("model %q: %s context limits require a local token_counter", worker.Name, worker.Protocol)
+		}
 	}
 
 	if worker.DisableChatTools && (worker.IsClassifier() || !slices.Contains(worker.APIs, ChatAPI) || worker.ChatToolReasoningEffort != "") {

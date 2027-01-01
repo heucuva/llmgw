@@ -5,29 +5,28 @@ editor, application or terminal at `llmgw`. A local classifier estimates the
 workload, then the gateway picks an available worker that supports the request.
 You can change models and routing rules without reconfiguring every client.
 
-[Download a release](https://github.com/heucuva/llmgw/releases) | [Quickstart](#quickstart) | [Connect a client](#connect-a-client) | [Guides](#guides)
+[Download a release](https://github.com/heucuva/llmgw/releases) | [Quickstart](#quickstart) | [Connect a client](#connect-a-client) | [Supported providers](#supported-providers) | [Guides](#guides)
 
-The default profile uses **local Ollama models only**. You can add LAN or
-paid providers, set per-model limits, or enable a planner that delegates work
-to smaller models. Your client stays in charge of tool execution and approvals.
-Guided setup includes [local Chat presets](docs/configuration.md#local-chat-presets)
-for LM Studio, llama.cpp, vLLM and SGLang, and
-[hosted Chat presets](docs/configuration.md#hosted-chat-presets) for Groq,
-Together AI, Fireworks AI, DeepSeek, Mistral AI and legacy xAI Chat.
-[OpenRouter](docs/configuration.md#pinned-openrouter-chat)
-can be restricted to a single provider per registration.
-For [Azure OpenAI v1](docs/configuration.md#azure-openai-v1), pin one deployment
-and choose Chat, stateless Responses or both.
-[Amazon Bedrock Converse](docs/configuration.md#amazon-bedrock-converse)
-supports the same text APIs for Claude and Nova with an explicit source region.
-[Google Vertex AI](docs/configuration.md#google-vertex-ai) uses an explicit
-project, location and Gemini model with an operator-supplied access token.
-Use [native Claude](docs/configuration.md#native-claude-workers) or
-[Gemini Developer API](docs/configuration.md#native-gemini-workers) workers from
-OpenAI clients, or enable the [Anthropic Messages listener](docs/clients.md#anthropic-messages-clients)
-for compatible clients to reach local or remote models.
-For vector search, configure [named embedding spaces](docs/configuration.md#embedding-spaces)
-with explicit replicas and fixed dimensions at `POST /v1/embeddings`.
+**Local by default. Flexible by design.** Start with Ollama on your own
+machine, without a cloud account or API key. Add models running on other
+computers, dedicated inference servers or commercial providers as needed.
+
+Keep everyday requests on a small local model, send demanding tasks to a
+more powerful machine on your network and reserve paid services for work
+that justifies the cost. You decide where requests can go and when the
+gateway can [fall back to another model](docs/routing.md).
+
+- **Mix and match providers.** Combine local and hosted models in the same pool.
+- **Use existing clients.** Access Claude and Gemini from OpenAI clients, or
+  connect Anthropic clients to local models through the optional
+  [Messages listener](docs/clients.md#anthropic-messages-clients).
+- **Distribute complex work.** Enable the [planner](docs/planning.md) to
+  split a task into smaller pieces and delegate them across models.
+- **Stay in control.** Set token budgets, limit concurrent requests and
+  monitor estimated costs. Your client still approves and runs its own tools.
+
+Use [guided setup](docs/configuration.md#guided-setup) to choose providers
+and configure your model pools.
 
 ## Quickstart
 
@@ -118,6 +117,26 @@ listener. [Set up listener keys](docs/security.md#listener-api-keys) before
 sharing the machine or enabling paid routes. **Never give a client the
 console key or an upstream provider key.** Remote workers can receive the
 entire conversation, including images and tool results.
+
+## Supported providers
+
+| Provider or server | What to choose in guided setup |
+| --- | --- |
+| Ollama | Use the default OpenAI-compatible interface or [native Ollama Chat](docs/configuration.md#native-ollama-chat) for local text chat. |
+| LM Studio, llama.cpp, vLLM, SGLang | Choose a [local Chat preset](docs/configuration.md#local-chat-presets) and enter the model ID your server accepts. |
+| OpenAI and other OpenAI-compatible servers | Choose **OpenAI** or **Custom provider** for another server. Enable only the APIs the model supports. |
+| [Anthropic Claude](docs/configuration.md#native-claude-workers) | Use the native Messages API for Chat and Responses requests. |
+| [Gemini Developer API](docs/configuration.md#native-gemini-workers) | Use Google's native Gemini API with an API key for Chat and Responses. |
+| Cerebras, DeepSeek, Fireworks AI, Groq, Mistral AI, NVIDIA, SambaNova, Together AI, xAI (legacy Chat) | Choose a [hosted Chat preset](docs/configuration.md#hosted-chat-presets) and enter the provider's exact model ID. |
+| [OpenRouter](docs/configuration.md#pinned-openrouter-chat) | Pin one model and one upstream provider for Chat, with OpenRouter fallback disabled. |
+| [Azure OpenAI v1](docs/configuration.md#azure-openai-v1) | Select one deployment for Chat, stateless Responses or both. |
+| [Microsoft Foundry](docs/configuration.md#microsoft-foundry-chat) | Select a non-OpenAI deployment that supports v1 Chat Completions. |
+| [Amazon Bedrock Converse](docs/configuration.md#amazon-bedrock-converse) | Choose a source region and a Claude or Nova model for text Chat or stateless Responses. |
+| [Amazon Bedrock Mantle](docs/configuration.md#amazon-bedrock-mantle) | Select the region and model-specific API path for Chat or stateless Responses. |
+| [Google Vertex AI](docs/configuration.md#google-vertex-ai) | Choose a Google Cloud project, location and Gemini model for text Chat or stateless Responses. Supply an OAuth access token. |
+
+For vector search, configure [named embedding spaces](docs/configuration.md#embedding-spaces)
+with explicit replicas and fixed dimensions at `POST /v1/embeddings`.
 
 ## Guides
 

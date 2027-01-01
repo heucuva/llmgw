@@ -72,7 +72,16 @@ func (target Endpoint) post(ctx context.Context, api string, payload any) (*http
 
 	var gemini geminiGeneration
 	var bedrock bedrockGeneration
+	var ollama ollamaGeneration
 	switch {
+	case target.Protocol == OllamaChat:
+		ollama.worker = target
+		path = "api/chat"
+		data, err = ollama.payload(api, data)
+		if err != nil {
+			return nil, err
+		}
+
 	case target.Protocol == BedrockConverse:
 		bedrock.worker = target
 		path, data, err = bedrock.payload(api, data)
@@ -130,6 +139,10 @@ func (target Endpoint) post(ctx context.Context, api string, payload any) (*http
 	if response.StatusCode >= http.StatusMultipleChoices && response.StatusCode < http.StatusBadRequest {
 		response.Body.Close()
 		return nil, errUpstreamRedirect
+	}
+
+	if target.Protocol == OllamaChat {
+		return ollama.response(response)
 	}
 
 	if target.Protocol == BedrockConverse {
@@ -232,6 +245,7 @@ type router struct {
 type Handler struct {
 	http.Handler
 	sessionLock   io.Closer
+	reminders     *reminderWorker
 	webchat       *webChatAccess
 	tools         *managedRuntime
 	research      *researchFetcher
@@ -252,6 +266,11 @@ type Handler struct {
 
 func (handler *Handler) Close() error {
 	handler.stopSessionTurns()
+	if handler.reminders != nil {
+		handler.reminders.cancel()
+		<-handler.reminders.done
+	}
+
 	err := handler.documents.Close()
 	if handler.tools != nil {
 		err = errors.Join(err, handler.tools.close())
@@ -489,6 +508,11 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 				register("GET /v1/reminders/{id}", scopeReminderRead, handler.serveReminder)
 				register("POST /v1/reminders", scopeReminderRead, writeReminder)
 				register("POST /v1/reminders/{id}/acknowledge", scopeReminderRead, writeReminder)
+				if config.Sessions.Reminders.MinInterval > 0 {
+					register("POST /v1/reminders/{id}/pause", scopeReminderRead, writeReminder)
+					register("POST /v1/reminders/{id}/resume", scopeReminderRead, writeReminder)
+				}
+
 				register("DELETE /v1/reminders/{id}", scopeReminderRead, writeReminder)
 			}
 
@@ -580,14 +604,19 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 	}
 
 	if config.Sessions != nil {
+		var nextReminder time.Time
 		handler.sessionLock, err = options.Assistant.LockSessions()
 		if err == nil {
-			err = config.Sessions.recoverTasks(options.Assistant)
+			nextReminder, err = config.Sessions.recoverTasks(options.Assistant)
 		}
 
 		if err != nil {
 			handler.Close()
 			return nil, fmt.Errorf("open assistant state: %w", err)
+		}
+
+		if reminders := config.Sessions.Reminders; reminders != nil && reminders.MinInterval > 0 {
+			handler.reminders = startReminderWorker(*config.Sessions, options.Assistant, options.Logger, nextReminder)
 		}
 	}
 
@@ -1041,7 +1070,8 @@ func (settings Runtime) quotaError() map[string]any {
 }
 
 func providerInputError(err error) bool {
-	return errors.Is(err, errMessagesInput) || errors.Is(err, errGeminiInput) || errors.Is(err, errOpenRouterInput) || errors.Is(err, errHostedChatInput)
+	return errors.Is(err, errMessagesInput) || errors.Is(err, errGeminiInput) || errors.Is(err, errOpenRouterInput) ||
+		errors.Is(err, errHostedChatInput) || errors.Is(err, errOllamaInput)
 }
 
 func (gateway *router) writeRouteError(out *requestLog, status int, err error) {

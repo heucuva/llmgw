@@ -416,7 +416,7 @@ func TestSessionRecovery(t *testing.T) {
 		t.Fatal("missing child count in relink preview")
 	}
 
-	if err := config.Sessions.recoverTasks(options.Assistant); err != nil || apply(selected) == nil {
+	if _, err := config.Sessions.recoverTasks(options.Assistant); err != nil || apply(selected) == nil {
 		t.Fatal("changed child task did not invalidate relink preview")
 	}
 

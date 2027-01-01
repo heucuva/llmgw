@@ -75,7 +75,7 @@ func (config Config) DiscoverModels(ctx context.Context, name string) ([]Provide
 		return nil, errors.New("discovery requires an enabled HTTP model registration")
 	}
 
-	if model.HostedDeployment() {
+	if model.HostedDeployment() || model.Protocol == OllamaChat {
 		return nil, errors.New("this provider requires an explicit inference target and does not support discovery")
 	}
 

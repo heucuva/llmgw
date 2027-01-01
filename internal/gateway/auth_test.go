@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -36,6 +37,429 @@ func testVault(t *testing.T, config *Config) *apikey.Store {
 	}
 
 	return store
+}
+
+func TestHealthProbes(t *testing.T) {
+	fixture := &libraryFixture{config: DefaultConfig(), t: t}
+	fixture.options.Keys = testVault(t, &fixture.config)
+	key := fixture.issue("monitor", "supervisor", false)
+	statusKey := fixture.issue("reader", "status", false)
+	request := fixture.request
+	stop := fixture.start()
+	request(key, "GET", "/livez", "", "", 404)
+	request(key, "GET", "/readyz", "", "", 404)
+	stop()
+
+	fixture.config.ListenerAccess = &ListenerAccess{Users: map[string][]string{"reader": {scopeStatus}}}
+	stop = fixture.start()
+	request(statusKey, "GET", "/livez", "", "", 404)
+	stop()
+	fixture.config.ListenerAccess.Users["monitor"] = []string{scopeHealth}
+	fixture.start()
+	handler := fixture.server.Config.Handler.(*Handler)
+	check := func(path string, status int) {
+		t.Helper()
+		body, headers := request(key, "GET", path, "", "", status)
+		if body != "" || headers.Get("Content-Type") != "" || headers.Get("Retry-After") != "" {
+			t.Fatalf("%s returned more than a health status", path)
+		}
+	}
+	for _, path := range []string{"/livez", "/readyz"} {
+		missing, _ := request("", "GET", path, "", "", 401)
+		forbidden, _ := request(statusKey, "GET", path, "", "", 403)
+		if missing != "" || forbidden != "" {
+			t.Fatal("probe authorization error included a body")
+		}
+
+		request(key, "HEAD", path, "", "", 405)
+		request(key, "POST", path, "", "", 405)
+		request(key, "GET", path, "{}", "", 403)
+		request(key, "GET", path+"?verbose=1", "", "", 403)
+		for _, header := range []string{"Origin", "Sec-Fetch-Site", "Forwarded", "X-Forwarded-For"} {
+			request(key, "GET", path, "", "", 403, header)
+		}
+
+		check(path, 200)
+	}
+
+	request(key, "GET", "/v1/status", "", "", 403)
+	handler.mu.Lock()
+	handler.change = ProfileChange{State: "pending", Revision: "health"}
+	handler.mu.Unlock()
+	drained := handler.beginDrain("health")
+	if drained == nil {
+		t.Fatal("could not start health check drain")
+	}
+
+	check("/livez", 200)
+	check("/readyz", 503)
+	select {
+	case <-drained:
+	default:
+		t.Fatal("probes blocked drain completion")
+	}
+
+	handler.endDrain(false)
+	check("/readyz", 200)
+	oldKey := key
+	key = fixture.issue("monitor", "supervisor", true)
+	request(oldKey, "GET", "/livez", "", "", 401)
+	check("/livez", 200)
+	vault := fixture.config.APIKeys.Vault
+	if err := os.Rename(vault, vault+".offline"); err != nil {
+		t.Fatal(err)
+	}
+
+	check("/readyz", 503)
+	if err := os.Rename(vault+".offline", vault); err != nil {
+		t.Fatal(err)
+	}
+
+	check("/readyz", 200)
+	handler.stopSessionTurns()
+	check("/livez", 503)
+	check("/readyz", 503)
+}
+
+func TestListenerAccess(t *testing.T) {
+	config := DefaultConfig()
+	config.AnthropicListener = true
+	config.ListenerAccess = &ListenerAccess{Users: map[string][]string{"alice": {"chat", "models:read"}}}
+	if config.Validate() == nil {
+		t.Fatal("listener permissions accepted without key authentication")
+	}
+
+	store := testVault(t, &config)
+	handler, err := NewWithOptions(config, Options{Keys: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer handler.Close()
+	issue := func(username, name string) string {
+		t.Helper()
+		value, err := store.IssueFor(username, name, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return string(value)
+	}
+	alice, bob := issue("alice", "one"), issue("bob", "alice")
+	check := func(method, resource, token string, want int) {
+		t.Helper()
+		req := httptest.NewRequest(method, "/v1/"+resource, strings.NewReader("not JSON"))
+		req.Header.Set("X-Username", "alice")
+		native := strings.HasPrefix(resource, "messages")
+		if native {
+			req.Header.Set("Anthropic-Version", anthropicVersion)
+			req.Header.Set("X-Api-Key", token)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, req)
+		if out.Code != want || want == http.StatusForbidden && (out.Header().Get("WWW-Authenticate") != "" ||
+			out.Header().Get("Cache-Control") != "no-store" || native && !strings.Contains(out.Body.String(), "permission_error")) {
+			t.Fatalf("%s %s: got %d, expected %d", method, resource, out.Code, want)
+		}
+	}
+	check("GET", "models", "invalid", http.StatusUnauthorized)
+	check("GET", "models", alice, http.StatusOK)
+	check("GET", "models/"+ModelID, issue("alice", "two"), http.StatusOK)
+	check("GET", "models", bob, http.StatusForbidden)
+	check("HEAD", "models", bob, http.StatusForbidden)
+	for _, path := range []string{ChatAPI, ResponsesAPI, "messages", "messages/count_tokens"} {
+		check("POST", path, alice, http.StatusBadRequest)
+		check("POST", path, bob, http.StatusForbidden)
+	}
+
+	check("POST", EmbeddingsAPI, alice, http.StatusForbidden)
+	check("PATCH", "workflows/test", alice, http.StatusForbidden)
+	for _, path := range []string{"status", "progress", "progress/test", "keys", "cache", "cache/test"} {
+		check("GET", path, alice, http.StatusForbidden)
+	}
+
+	next := config
+	next.ListenerAccess = &ListenerAccess{}
+	if profileDiff(config, next).State != "restart" {
+		t.Fatal("permission change did not require a new listener")
+	}
+
+	for _, scopes := range [][]string{{"admin"}, {"chat", "chat"}, {"*"}} {
+		next.ListenerAccess.Users = map[string][]string{"alice": scopes}
+		if next.Validate() == nil {
+			t.Fatal("accepted invalid scopes")
+		}
+	}
+}
+
+func TestListenerLimits(t *testing.T) {
+	config := DefaultConfig()
+	config.AnthropicListener = true
+	store := testVault(t, &config)
+	config.ListenerAccess = &ListenerAccess{
+		Users:  map[string][]string{"alice": {scopeChat, scopeModels, scopeEmbeddings, scopeStatus, scopeProgress}, "bob": {scopeChat}},
+		Limits: map[string]ListenerLimit{"alice": {Requests: 2, Window: units.Duration(time.Minute)}},
+	}
+	for _, ext := range []string{".json", ".yaml"} {
+		config.ExplicitDefaults = ext == ".yaml"
+		path := filepath.Join(t.TempDir(), "profile"+ext)
+		if err := config.Save(path); err != nil {
+			t.Fatal(err)
+		}
+
+		next, err := Load(path)
+		if err != nil || next.ListenerAccess == nil || next.ListenerAccess.Limits["alice"] != config.ListenerAccess.Limits["alice"] ||
+			!slices.Equal(next.ListenerAccess.Users["alice"], config.ListenerAccess.Users["alice"]) {
+			t.Fatalf("listener policy failed to round trip: %v", err)
+		}
+	}
+
+	handler, err := NewWithOptions(config, Options{Keys: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer handler.Close()
+	issue := func(user, name string) string {
+		t.Helper()
+		token, err := store.IssueFor(user, name, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return "Bearer " + string(token)
+	}
+	first, second, other := issue("alice", "editor"), issue("alice", "shell"), issue("bob", "editor")
+	check := func(token, method, path string, status int) {
+		t.Helper()
+		req := httptest.NewRequest(method, "/v1/"+path, strings.NewReader("invalid"))
+		req.Header.Set("Authorization", token)
+		if strings.HasPrefix(path, "messages") {
+			req.Header.Set("Anthropic-Version", anthropicVersion)
+		}
+
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, req)
+		seconds, err := strconv.Atoi(out.Header().Get("Retry-After"))
+		if out.Code != status || status == 429 && (err != nil || seconds < 1 || seconds > 60) {
+			t.Fatalf("%s: HTTP %d retry %q", path, out.Code, out.Header().Get("Retry-After"))
+		}
+	}
+	check(first, "POST", ChatAPI, 400)
+	check(first, "GET", "models", 200)
+	check(first, "GET", "status", 200)
+	check(first, "GET", "progress", 200)
+	check(second, "POST", "messages/count_tokens", 400)
+	check(other, "POST", ChatAPI, 400)
+	rotated, err := store.IssueFor("alice", "editor", 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	check(first, "GET", "models", 401)
+	first = "Bearer " + string(rotated)
+	check(first, "GET", "models", 200)
+	check(second, "POST", ResponsesAPI, 429)
+	check(first, "POST", EmbeddingsAPI, 429)
+	check(first, "POST", "messages", 429)
+	check(second, "GET", "models", 200)
+	check(second, "GET", "progress", 200)
+	for _, limit := range []ListenerLimit{{Requests: 1}, {Window: units.Duration(time.Second)}} {
+		config.ListenerAccess.Limits["alice"] = limit
+		if config.Validate() == nil {
+			t.Fatal("accepted invalid request limit")
+		}
+	}
+}
+
+func TestListenerLimitWindow(t *testing.T) {
+	grant := listenerGrant{limit: ListenerLimit{Requests: 2, Window: units.Duration(time.Second)}}
+	now := time.Unix(1, 0)
+	if grant.admit(now) != 0 || grant.admit(now.Add(time.Millisecond)) != 0 || grant.admit(now.Add(time.Second-1)) != 1 ||
+		grant.admit(now.Add(time.Second)) != 0 || grant.admit(now.Add(time.Second)) != time.Millisecond {
+		t.Fatal("request window did not expire at the exact boundary")
+	}
+
+	var group sync.WaitGroup
+	allowed := make(chan bool, 12)
+	for range cap(allowed) {
+		group.Go(func() { allowed <- grant.admit(now.Add(2*time.Second)) == 0 })
+	}
+
+	group.Wait()
+	close(allowed)
+	count := 0
+	for ok := range allowed {
+		if ok {
+			count++
+		}
+	}
+
+	if count != grant.limit.Requests {
+		t.Fatalf("allowed %d simultaneous requests", count)
+	}
+}
+
+func TestShareApproval(t *testing.T) {
+	config := DefaultConfig()
+	store := testVault(t, &config)
+	config.ListenerAccess = &ListenerAccess{
+		Users: map[string][]string{
+			"alice": {scopeWrite, scopeApprove}, "bob": {scopeChat, scopeRun}, "reviewer": {scopeApprove},
+		},
+		ShareApproval: &ShareApprovalPolicy{TTL: units.Duration(time.Minute), MaxPending: 1},
+	}
+	path := filepath.Join(t.TempDir(), "approvals.yaml")
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	config, err := Load(path)
+	if err != nil || config.ListenerAccess.ShareApproval == nil {
+		t.Fatal("sharing policy lost on reload")
+	}
+
+	handler, err := NewWithOptions(config, Options{Keys: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer handler.Close()
+	issue := func(user, name string, rotate bool) string {
+		t.Helper()
+		token, err := store.IssueFor(user, name, 0, rotate)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return string(token)
+	}
+	alice, sibling := issue("alice", "editor", false), issue("alice", "mobile", false)
+	bob, reviewer := issue("bob", "reader", false), issue("reviewer", "review", false)
+	_, flow, err := personalDefinition([]byte(testDraft), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := withPersonalCatalog(store, true, func(catalog personalCatalog) error {
+		catalog["alice/digest"], catalog["alice/other"] = flow, flow
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	call := func(token, method, resource, body, approval string, want int) shareApproval {
+		t.Helper()
+		req := httptest.NewRequest(method, "/v1/"+resource, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		if approval != "" {
+			req.Header.Set(approvalHeader, approval)
+		}
+
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, req)
+		if out.Code != want || strings.Contains(out.Body.String(), "Extract main points") || strings.Contains(out.Body.String(), token) {
+			t.Fatalf("%s %s: got %d, expected %d", method, resource, out.Code, want)
+		}
+
+		var result shareApproval
+		if want == http.StatusAccepted || want == http.StatusOK {
+			if json.Unmarshal(out.Body.Bytes(), &result) != nil || result.ID == "" || result.Requester != "alice" ||
+				result.Target != "alice/digest" || !slices.Equal(result.Change.SharedWith, []string{"bob"}) {
+				t.Fatal("invalid approval receipt")
+			}
+		}
+
+		return result
+	}
+	visible := func(want bool) {
+		t.Helper()
+		entry, err := store.Authenticate(bob)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		catalog, err := handler.router.personalWorkflows(entry)
+		if _, ok := catalog["alice/digest"]; err != nil || ok != want {
+			t.Fatal("unexpected sharing state")
+		}
+	}
+	const target = "workflows/digest"
+	const share = `{"shared_with":["bob"]}`
+	const approve = `{"decision":"approve"}`
+	propose := func() string {
+		t.Helper()
+		return call(alice, "PATCH", target, share, "", 202).ID
+	}
+	id := propose()
+	if propose() != id {
+		t.Fatal("duplicate requests should return the same pending receipt")
+	}
+
+	call(alice, "PATCH", "workflows/other", share, "", 429)
+	call(alice, "PATCH", target, share, id, 403)
+	call(bob, "GET", "approvals/"+id, "", "", 403)
+	call(sibling, "POST", "approvals/"+id, approve, "", 403)
+	call(reviewer, "GET", "approvals/"+id, "", "", 200)
+	call(reviewer, "POST", "approvals/"+id, `{"decision":"deny"}`, "", 200)
+	call(alice, "PATCH", target, share, id, 403)
+	visible(false)
+	id = propose()
+	call(reviewer, "POST", "approvals/"+id, approve, "", 200)
+	reviewer = issue("reviewer", "review", true)
+	call(alice, "PATCH", target, share, id, 403)
+	id = propose()
+	call(reviewer, "POST", "approvals/"+id, approve, "", 200)
+	call(reviewer, "POST", "approvals/"+id, approve, "", 409)
+	call(sibling, "PATCH", target, share, id, 403)
+	call(alice, "PATCH", "workflows/other", share, id, 403)
+	call(alice, "PATCH", target, `{"shared_with":["reviewer"]}`, id, 403)
+	call(alice, "PATCH", target, `{"shared_with":["bob"],"disabled":true}`, id, 403)
+	visible(false)
+	call(alice, "PATCH", target, share, id, 204)
+	visible(true)
+	call(alice, "PATCH", target, share, id, 403)
+	call(alice, "PATCH", target, `{"shared_with":[]}`, "", 204)
+	visible(false)
+	call(alice, "PATCH", target, share, id, 403)
+	id = propose()
+	call(reviewer, "POST", "approvals/"+id, approve, "", 200)
+	alice = issue("alice", "editor", true)
+	call(alice, "PATCH", target, share, id, 403)
+	id = propose()
+	call(reviewer, "POST", "approvals/"+id, approve, "", 200)
+	call(alice, "PATCH", target, `{"disabled":true}`, "", 204)
+	call(alice, "PATCH", target, share, id, 403)
+	id = propose()
+	call(reviewer, "POST", "approvals/"+id, approve, "", 200)
+	handler.shares.mu.Lock()
+	expired := handler.shares.items[id]
+	expired.Expires = time.Now().Add(-time.Second)
+	handler.shares.items[id] = expired
+	handler.shares.mu.Unlock()
+	call(alice, "PATCH", target, share, id, 403)
+	id = propose()
+	call(reviewer, "POST", "approvals/"+id, approve, "", 200)
+	profiles := WatchProfile(handler, path, nil, nil)
+	config.Models = slices.Clone(config.Models)
+	config.Model(DefaultName).Capacity = 2
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	change := profiles.Check()
+	if change.State != "pending" || profiles.Request(change.Revision) != nil {
+		t.Fatal("expected profile change")
+	}
+
+	drained := <-profiles.ready
+	<-drained
+	profiles.apply(t.Context(), nil)
+	call(alice, "PATCH", target, share, id, 403)
+	visible(false)
 }
 
 func TestListenerAuth(t *testing.T) {
@@ -912,12 +1336,16 @@ func TestUserAffinity(t *testing.T) {
 		}
 	}
 	alice := issue("alice", false)
+	bob := issue("bob", false)
+	carol := issue("carol", false)
 	check("alice", alice, first, "history", DefaultName)
-	check("bob", issue("bob", false), first, "history", second.Name)
-	check("bob", issue("bob", true), next, "delta", second.Name)
+	check("bob", bob, first, "history", second.Name)
+	check("bob", bob, next, "delta", second.Name)
 	check("alice", alice, next, "delta", DefaultName)
-	check("carol", issue("carol", false), next, "history", second.Name)
+	check("carol", carol, next, "history", second.Name)
 	check("alice", alice, next, "replay", DefaultName)
+	check("carol", carol, next, "replay", second.Name)
+	check("bob", issue("bob", true), next, "history", DefaultName)
 }
 
 func TestPrefillFallback(t *testing.T) {

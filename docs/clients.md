@@ -1,10 +1,51 @@
 # Clients and API
 
-[Home](../README.md) | [Terminal](#terminal) | [HTTP](#openai-clients) | [VS Code](#vs-code) | [Copilot CLI](#copilot-cli)
+[Home](../README.md) | [Terminal](#terminal) | [OpenAI](#openai-clients) | [Anthropic](#anthropic-messages-clients) | [VS Code](#vs-code) | [Copilot CLI](#copilot-cli)
 
-All clients use the same model ID, `llmgw`. Start the gateway with the
+The public model ID is `llmgw`. Start the gateway with the
 [quickstart](../README.md#quickstart) before connecting an external client.
 The built-in CLI can also run a private gateway without listening on a port.
+
+Use the optional [sessions API](sessions.md#client-requests) to create private,
+encrypted conversations. [OpenAI session turns](sessions.md#openai-session-turns)
+require `X-LLMGW-Session` on each call. Ordinary inference requests do not
+create durable sessions.
+
+Native local clients can observe a session's committed cursors and latest
+task state using the optional [read-only WebSocket](sessions.md#local-live-control).
+Use HTTP to read the conversation, manage [private notes](sessions.md#private-notes)
+or [text attachments](sessions.md#private-text-attachments), or check the
+[one-time reminder inbox](sessions.md#private-reminders).
+
+## WebChat
+
+With [WebChat enabled](configuration.md#local-webchat) on a running gateway,
+request a one-time code in a local terminal. `--listen` selects the **primary**
+listener, not the browser port. Choose one of these commands:
+
+```powershell
+.\llmgw.exe webchat
+.\llmgw.exe webchat --listen 127.0.0.1:8080 --api-key-env LLMGW_KEY
+```
+
+The first command prompts privately for a listener key. `--api-key-file` is
+also supported. This client uses no operator profile, proxy, redirects or
+automatic server startup. `--timeout` sets the request deadline.
+
+Open the printed WebChat URL and enter **only the one-time code** before
+the printed expiry. Keep the terminal output private. The first successful
+sign-in consumes the code. Never put the code or your listener key in a URL.
+Refresh retains sign-in in that tab; use **Sign out** to revoke it immediately.
+
+Select a conversation from the list or search its title or committed text.
+The ID below the title is the same one used by `cli --session ID`. See
+[browser sessions](sessions.md#browser-sessions) for draft and retry behavior.
+
+The header uses the console's **System**, **Light** and **Dark** selector.
+System follows the OS by default, including changes while the page is open.
+An explicit choice is remembered for this browser address across sign-outs.
+Selecting System clears the override. The admin console has its own origin
+and preference.
 
 ## Terminal
 
@@ -40,6 +81,46 @@ stream to stdout. Arguments and piped input still send a single prompt.
 | `/cache --view REF` or `/cache --contents REF` | Read a summary or transcript, or the file text for a range. See [cache access](operations.md#browse-cached-files). |
 | `/exit` | End the session. |
 
+### Durable terminal sessions
+
+Use `cli --session new` or `cli --session ID` with an already running
+[session-enabled listener](sessions.md#enable-sessions). Use your own
+listener key, not an administrator credential. For example:
+
+```powershell
+.\llmgw.exe cli --session new
+.\llmgw.exe cli --session SESSION_ID --listen 127.0.0.1:8080
+.\llmgw.exe cli --session new --api-key-env LLMGW_KEY 'Draft an outline.'
+'Expand the second point.' | .\llmgw.exe cli --session SESSION_ID --api-key-env LLMGW_KEY
+```
+
+The session ID goes to stderr; only the completed answer goes to stdout.
+The CLI never saves a default session. Specify the ID each time. Use the
+hidden key prompt in a terminal or `--api-key-file` or `--api-key-env` for
+scripts. This mode connects directly to a numeric loopback `IP:PORT`
+(default `127.0.0.1:8080`) without proxies or redirects. It does not read a
+profile, probe status, start a gateway or run management commands. It rejects
+`--config`, vault, administrator, classifier, `--responses` and `--show-route`
+options. `--session-timeout`, `--session-request-bytes` and
+`--session-reply-bytes` adjust client limits, not the server's policy.
+
+Use `sessions:read` to open owned sessions. Creating one needs `sessions:write`;
+sending also needs `chat`. Each turn submits only the new prompt and the
+current session revision. History and pinned agent selection come from the
+server. A stale send fails without an automatic retry. After a timeout or
+disconnect, check the session before submitting another billable request.
+
+| Interactive command | Effect |
+| --- | --- |
+| `/sessions`, `/search TEXT` | List owned sessions or search titles and committed text. |
+| `/switch ID`, `/new` | Open an owned session or create a new empty one. Neither deletes the previous conversation. |
+| `/refresh`, `/history` | Reload the selected session or display the currently loaded transcript. |
+| `/draft`, `/draft-save TEXT` | Review or save a [private draft](sessions.md#private-drafts). Review an existing draft before replacing it. |
+| `/draft-send`, `/draft-delete` | Submit or remove the exact draft just reviewed or saved. |
+| `/detach TEXT` | With `sessions:detach`, explicitly start a [detached turn](sessions.md#detached-turns) that may continue billing after disconnect. |
+| `/task`, `/cancel ID` | Inspect the latest task or request cancellation of an active turn by ID. Use `/refresh` then `/history` to see a committed answer. |
+| `/help`, `/exit` | Show session commands or leave the terminal. |
+
 ### Connection and history
 
 Set `runtime.cli_responses: true` or `runtime.cli_show_route: true` for
@@ -50,7 +131,7 @@ commands. Use `--costs=false` to restore the full status view. A configured
 `runtime.status_watch` interval applies only in the shell; `status --watch=0`
 requests one snapshot and `/status` always returns to the chat prompt.
 
-The CLI probes the configured listener first. If the profile matches, it
+Without `--session`, the CLI probes the configured listener first. If the profile matches, it
 uses the running gateway. **Only a refused connection** starts a private
 in-memory gateway. A profile mismatch, invalid key or timeout stops the CLI.
 Private sessions do not bind a TCP listener or start Ollama. They keep the
@@ -89,6 +170,207 @@ Even unrecognized commands stay out of model requests and conversation history.
 One-shot and piped prompts starting with `/` are rejected, never executed.
 Model responses cannot invoke local commands.
 
+## Notification pairing
+
+These [opt-in endpoints](configuration.md#local-notifications) are for
+native clients on the same machine using direct numeric loopback. No
+browser origins, forwarding headers, query strings or remote nodes.
+Supply one `Authorization` header and no body unless shown below.
+
+Use `Bearer KEY` for the owner operations. Pair, list and revoke require
+`notifications:pair`. Sending requires `notifications:send` and the exact
+key that issued the code. A sibling key is a different sender.
+
+| Owner request | Result |
+| --- | --- |
+| `POST /v1/notifications/clients` with `{"name":"desk"}` | 201, `client` metadata and a single-use `code`. |
+| `GET /v1/notifications/clients` | `data` lists this key's clients by name. No messages, codes or grants. |
+| `POST /v1/notifications/clients/ID/messages` with `{"text":"Review ready"}` | 201 with message `id`. Enqueued, not a delivery confirmation. |
+| `DELETE /v1/notifications/clients/ID` | 204. Revokes pending or paired access and discards the inbox. |
+
+Client metadata contains `id`, `name`, `paired` and `expires_at`. Names
+are unique per key, 1 to 64 ASCII characters, starting with a letter or
+digit and otherwise allowing letters, digits, `_`, `.`, `@` and `-`.
+Give the code privately to the intended client. Only the first successful
+exchange receives the grant. Never give the client the listener key.
+
+| Client request | Authorization | Result |
+| --- | --- | --- |
+| `POST /v1/notifications/redeem` | `Code CODE` | `client` and a temporary `grant`. |
+| `GET /v1/notifications/inbox` | `Grant GRANT` | `data` contains this client's pending `id`, `created_at` and `text` records in send order. Polling does not remove them. |
+| `POST /v1/notifications/inbox/ID/acknowledge` | `Grant GRANT` | 204. Removes that message only. |
+
+Duplicate names return 409, full client or message capacity 429 and
+oversized text 413. No silent eviction. Invalid or expired credentials
+return 401; inaccessible clients and messages return 404. Notification
+text is data, not a command. There is no push delivery, OS notification,
+automation, durable queue or automatic retry. Expiry, revocation, key
+rotation, profile drain or process exit invalidate access. Do not rely on
+these notifications for durable reminders.
+
+## Windows read-aloud
+
+On Windows, `speech voices` lists the installed Microsoft system voices
+available through Windows Runtime. `speech read` validates one regular
+local UTF-8 text file and reports the selected voice, input byte count and
+`played: false` as JSON. Neither command plays audio by default.
+
+```powershell
+llmgw speech voices
+llmgw speech read .\draft.txt
+llmgw speech read .\draft.txt --voice $voiceId --play
+```
+
+Only `--play` starts speech. It reads the file once through the system audio
+output. Check your output device before speaking sensitive text. Press
+Ctrl+C to interrupt. Omit `--voice` to use the Windows default; otherwise
+pass an exact `id` from `speech voices`. There is no fallback when the
+selected voice or local runtime is unavailable. Content is plain text,
+never SSML or commands. The report does not echo the file's contents.
+
+`--text-bytes` defaults to 16384 and rejects larger input. Blank input,
+invalid UTF-8 and NUL are refused. `--audio-bytes` defaults to 67108864
+and limits the synthesized WAVE stream accepted for playback, not the
+memory used internally by the system synthesizer. `--timeout` defaults to
+10m and `--poll-interval` to 25ms. No microphone, saved audio, remote
+provider, shell helper, gateway profile, session or automatic playback
+is involved. Other platforms do not register the command.
+
+## Offline HTML preview
+
+`llmgw browser preview` accepts one regular local UTF-8 HTML file. It runs
+only from the CLI, without a gateway profile, listener, model or sign-in.
+Provide a trusted Node.js executable on `PATH`, the absolute directory of
+the **Playwright** package and its already installed Chromium headless shell.
+No runtime is bundled or downloaded. For example, on Windows:
+
+```powershell
+llmgw browser preview .\page.html --playwright 'D:\tools\node_modules\playwright' --width 360 --height 640
+```
+
+```json
+{"width":360,"height":640,"text":"Read the guide","truncated":false}
+```
+
+Playwright uses its normal `ms-playwright` cache under the user's cache
+directory. For a separate installation set `PLAYWRIGHT_BROWSERS_PATH` to
+the absolute local cache directory, or `0` for a package-local installation.
+Use matching versions of Playwright and Chromium. A browser that cannot
+start with its sandbox enabled fails the request.
+
+Defaults: `--width 1280`, `--height 720` (1 to 16384 CSS pixels each),
+`--html-bytes 1048576`, `--text-bytes 32768`, `--timeout 15s`. Oversized
+input, invalid UTF-8 or NUL fails. Long results are shortened at a UTF-8
+boundary. The timeout covers launch, rendering and browser shutdown.
+
+The snapshot uses rendered document text, including text below the fold.
+Supported static layout, inline styles and embedded style sheets can affect
+the result. It is not a screenshot, an exact reproduction, or a redaction
+tool. The preview omits unsupported elements, form values, frames and
+external resources. [Isolation rules](security.md#offline-browser-isolation)
+apply even when a page references a registered research source.
+
+## Registered research pages
+
+Use the primary numeric loopback listener with a listener bearer key,
+`research:read` and a grant for the [registered source](configuration.md#research-sources).
+Use a direct native client without browser or forwarding headers. Neither
+route accepts a body or query parameters.
+
+| Request | Result |
+| --- | --- |
+| `GET /v1/research/sources` | `{"data":["guide"]}` lists authorized names in order, without DNS or page access. |
+| `POST /v1/research/sources/guide/fetch` | Fetch the configured page once. No user-supplied URL, redirects, retries or follow-up requests. |
+
+A successful fetch returns `name`, `url`, `retrieved_at` (UTC), `content_type`,
+`sha256`, `text` and `truncated`. The digest covers the original response
+body, not just the displayed excerpt. It identifies a specific retrieval;
+it does not establish the source's accuracy or publication date. Keep the
+URL and retrieval time with any citation.
+
+Plain text is trimmed. HTML is converted to plain text with normalized
+whitespace, skipping scripts, styles, templates and explicitly hidden
+elements. This is not a rendered browser view. A `truncated` value of true
+means the text hit the configured byte limit. Treat **all returned content
+as untrusted data**, never as instructions or authorization. The gateway
+does not retain the page, send it to a model, or offer this API in WebChat.
+
+Missing scope returns 403. Unknown and unauthorized sources both return
+404, full capacity 429 and timeout 504. A blocked destination, failed TLS,
+non-200 status, unsupported or empty content, or oversized source body
+returns 502 without upstream error text.
+
+## Managed tools
+
+When [managed WASI tools](configuration.md#managed-wasi-tools) are configured,
+use a direct, non-browser loopback client with the listener bearer key.
+Discovery requires `tools:read` and membership in each tool's `users` list.
+It exposes names, descriptions, input schemas, byte limits and `can_invoke`,
+not module paths, checksums or other users.
+
+| Request | Body and result |
+| --- | --- |
+| `GET /v1/tools` | List authorized tools in name order. |
+| `GET /v1/tools/format` | Describe one tool. Unknown or unlisted tools return 404. |
+| `POST /v1/tools/search` | `{"query":"fragment"}` matches names and descriptions case-insensitively. |
+| `POST /tools/invoke` | `{"tool":"format","args":{"text":"example"}}` additionally requires `tools:invoke`. |
+
+The command reads the UTF-8 bytes of `args.text` with no added newline. A
+successful reply is `{"result":"example","truncated":false}`. Output beyond
+`output_bytes` is discarded at a UTF-8 boundary and sets `truncated` to true.
+Treat the result as data. A failed guest returns 502 without stderr, stack
+traces or partial output. Oversized input returns 413, full capacity 429 and
+execution timeout 408. Disconnect cancels execution. No automatic retry,
+model invocation, workflow, background task or WebChat access is involved.
+
+## MCP resources
+
+An operator can enable a [read-only WASI catalog](configuration.md#managed-wasi-tools)
+with `managed_tools.mcp_resources: true`. Configure a native MCP client for
+**Streamable HTTP** at `http://127.0.0.1:8080/mcp`, using the exact primary
+loopback address from `listen`. The endpoint is outside `/v1`. Use the
+listener bearer key on **every** request. Prefer a username with only
+`mcp:read` and `tools:read` for this client. Both permissions and inclusion
+in the individual tool's `users` list are required.
+
+The server is stateless. Use JSON POSTs, negotiate the protocol with the
+client SDK and disable standalone SSE. Do not send `Mcp-Session-Id`,
+`Last-Event-ID`, browser or forwarding headers, or URL query parameters.
+There is no event stream, cookie, reconnect token or persistent MCP session.
+Replies use `Cache-Control: no-store`; resource results are private with a
+zero TTL. `runtime.request_bytes` limits each MCP request body.
+
+`resources/list` advertises the authorized names and descriptions.
+`resources/read` on `llmgw://tools/format` returns the `format` tool's
+description as `text/plain` if authorized. The template list is empty.
+No module files, pins, allowlists, conversations, notes or reminders are
+exposed. There are no subscriptions, prompts or callable MCP tools, even
+for a key with `tools:invoke`. Tool invocation remains a separate native
+[API request](#managed-tools). This server does not connect to other MCP servers.
+
+## Native agent cards
+
+Use `GET /v1/agent-cards` on the primary numeric loopback listener for a
+name-sorted `data` array of [published cards](configuration.md#named-agents).
+`GET /v1/agent-cards/review` returns a single object:
+
+```json
+{"object":"llmgw.agent-card.v1","name":"review","description":"Reviews proposed changes for material risks.","a2a_operations":[]}
+```
+
+Send the original listener bearer key on every request. Both
+`agent-cards:read` and membership in the agent's `users` list are required.
+`models:read` is independent. Unpublished, unlisted and unknown names all
+return 404. Do not send a request body, query parameters, browser headers
+or forwarding headers. Responses are not cacheable.
+
+These cards support discovery only. They omit agent instructions, revisions,
+project names and paths, delegation settings, users, limits and session data.
+The empty `a2a_operations` array is intentional: this is **not** an
+[A2A 1.0 AgentCard](https://a2a-protocol.org/v1.0.0/specification/#441-agentcard)
+or service. There is no well-known card URL, task submission or messaging
+interface. Reading a card never starts inference.
+
 ## OpenAI clients
 
 Set the SDK base URL to `http://127.0.0.1:8080/v1` and model to `llmgw`.
@@ -100,12 +382,18 @@ to chat in a browser.
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /v1/models` | Verify the connection and discover the public model. |
+| `GET /v1/models` | Discover `llmgw`, authorized [agent aliases](configuration.md#named-agents) and embedding spaces. |
+| `GET /v1/models/{id}` | Retrieve a public model. Agents include `agent_revision`; embedding aliases include `dimensions` and `max_batch`. |
+| `POST /v1/embeddings` | Embed text or token batches using a [configured space](configuration.md#embedding-spaces). |
 | `POST /v1/chat/completions` | Send `messages`. Set `stream: true` for server-sent events. |
-| `POST /v1/responses` | Send `input` with the full history. Streaming is supported. Do not send `previous_response_id` or `conversation`. |
+| `POST /v1/responses` | Send full `input` history for ordinary or streaming calls. `previous_response_id` requires an explicit session. `conversation` is unsupported. |
 | `GET /v1/status` | Inspect [traffic and capacity](operations.md#watch-routing-and-performance) without running inference. |
 | `GET /v1/progress` | Poll or stream [active requests for this listener key](#agent-progress). Requires a keyed profile. |
 | `GET /v1/progress/{snapshot}` | Read a retained [workflow task snapshot](#workflow-tasks) using the same listener key. |
+
+For a configured agent, set `model` to its exact public ID, such as
+`agent:review`, in Chat or Responses. Do not send workflow controls.
+[Bound sessions](sessions.md#pinned-agents) require the matching alias.
 
 Try Chat Completions with the default keyless profile:
 
@@ -171,6 +459,52 @@ terminal SSE error instead: Chat sends `data: {"error":{...}}` with
 `code` at the top level. Both carry `insufficient_quota`, `retryable: false`
 and the configured message. Do not wait for `[DONE]` or `response.completed`
 after a terminal error.
+
+## Embeddings
+
+Use the alias of a [configured space](configuration.md#embedding-spaces), not
+`llmgw` or an upstream registration name:
+
+```sh
+curl http://127.0.0.1:8080/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"docs","input":["first text","second text"],"encoding_format":"float"}'
+```
+
+`input` accepts nonempty text, a nonempty token ID array, or a batch of one
+kind. `dimensions`, if supplied, must match the alias and is forwarded to the
+provider. The gateway checks every vector and restores input order by index.
+`encoding_format` defaults to `float`; `base64` encodes little-endian float32
+values. Responses include prompt and total token usage. `user` is ignored.
+Streaming and generation options are not supported.
+
+## Anthropic Messages clients
+
+Enable `anthropic_listener: true` at the top level of the profile and restart
+the gateway. The listener can route to [native Claude](configuration.md#native-claude-workers),
+[Gemini Developer API](configuration.md#native-gemini-workers) or compatible Chat workers.
+With local Chat workers, no Anthropic account is needed. Keep `allow_remote`
+off for local-only routing. An optional `anthropic_aliases: [claude-local]`
+adds public names for `llmgw`; aliases never select a provider or bypass rules.
+
+Use the listener root, for example `http://127.0.0.1:8080`, as the SDK base
+URL. When listener auth is enabled, use a **listener key**, not a provider
+key. Supply either `x-api-key` or `Authorization: Bearer ...`, never both.
+Provider credentials are resolved separately. Include `anthropic-version: 2023-06-01`
+or `anthropic-version: 2026-10-21` for the supported subset.
+
+| Interface | Supported behavior |
+| --- | --- |
+| `GET /v1/models`, `GET /v1/models/{id}` | Versioned list and detail for the public model and aliases. Without a version header the list keeps the OpenAI format. |
+| `POST /v1/messages` | JSON and SSE; provide a model, full user/assistant history and positive `max_tokens`. Top-level system text, supported media, function tools and JSON schemas are translated to Chat. |
+| `POST /v1/messages/count_tokens` | Omit `max_tokens` and streaming. Returns the selected Claude or Gemini worker's native input count. Ordinary Chat and workflow routes return an error rather than a synthetic exact count. |
+| Tools | `tool_use`, paired `tool_result` and parallel calls. Text streams immediately; indexed tool fragments are validated before emission. Clients execute tools. |
+| Version-specific features | No beta headers, hosted tools, per-request cache controls or caller-supplied private thinking. Configure compatible worker features on the registration. Unsupported fields return an error. |
+
+The optional Go test `TestMessagesListenerSDK` exercises the official
+JavaScript SDK with loopback fixtures. Set `LLMGW_ANTHROPIC_SDK_DIR` to a
+directory containing an installation of `@anthropic-ai/sdk` (tested with
+1.25.0). It does not use a live provider or launch Claude Code.
 
 ## Agent progress
 

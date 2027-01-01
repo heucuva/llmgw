@@ -101,13 +101,15 @@ type Result struct {
 type session struct {
 	Options
 	Result
-	original []byte
-	previous gateway.Config
-	action   string
-	mode     string
-	stage    string
-	notes    []string
-	mapped   map[string]poolUse
+	original       []byte
+	previous       gateway.Config
+	action         string
+	mode           string
+	stage          string
+	notes          []string
+	mapped         map[string]poolUse
+	localChatModel string
+	hostedChat     map[string]bool
 }
 
 type stage struct {
@@ -231,7 +233,7 @@ func (s *session) selectFlow() error {
 		action, err := s.ask("action", title, fallback,
 			choice("repair", "Repair profile", "Restore missing defaults and fix broken pool assignments."),
 			choice("edit", "Edit profile", "Start with your saved settings and change what you need."),
-			choice("new", "Start over", "Reset the profile but keep listener and administration credentials."))
+			choice("new", "Start over", "Reset routing but keep listener, administration and provider access settings."))
 		if err != nil {
 			return err
 		}
@@ -254,6 +256,16 @@ func (s *session) dispatch(ctx context.Context) error {
 		s.Config = gateway.DefaultConfig()
 		// Reset routing, not the credentials protecting the existing profile.
 		s.Config.Admin, s.Config.APIKeys = s.previous.Admin, s.previous.APIKeys
+		s.Config.ListenerAccess = s.previous.ListenerAccess
+		s.Config.AssistantVault = s.previous.AssistantVault
+		s.Config.Sessions = s.previous.Sessions
+		s.Config.Agents = s.previous.Agents
+		s.Config.AgentCards = s.previous.AgentCards
+		s.Config.ManagedTools = s.previous.ManagedTools
+		s.Config.Research = s.previous.Research
+		s.Config.Notifications = s.previous.Notifications
+		s.Config.ProviderVault, s.Config.ProviderAccounts = s.previous.ProviderVault, s.previous.ProviderAccounts
+		s.Config.DefaultProviderAccount, s.Config.UserProviderAccounts = s.previous.DefaultProviderAccount, s.previous.UserProviderAccounts
 	} else {
 		s.Config = s.previous.WithPools()
 	}
@@ -314,6 +326,13 @@ func (s *session) askPrompt(prompt Prompt) (string, error) {
 }
 
 func (s *session) review() error {
+	if s.localChatModel != "" {
+		model := s.Config.Model(s.localChatModel)
+		if model != nil && model.BaseURL == fmt.Sprintf("http://127.0.0.1:%d/v1", s.Config.Runtime.WithDefaults().OllamaPort) {
+			return errors.New("local Chat server must use a different address from the managed Ollama server")
+		}
+	}
+
 	if err := s.Config.Validate(); err != nil {
 		return fmt.Errorf("profile check failed: %w", err)
 	}
@@ -348,10 +367,15 @@ func (s *session) review() error {
 				continue
 			}
 
-			if model.KeyEnv != "" && !slices.Contains(review.KeyEnvs, model.KeyEnv) {
-				review.KeyEnvs = append(review.KeyEnvs, model.KeyEnv)
-				if os.Getenv(model.KeyEnv) == "" {
-					review.MissingEnvs = append(review.MissingEnvs, model.KeyEnv)
+			keyEnv := model.KeyEnv
+			if model.Account != "" {
+				keyEnv = s.Config.ProviderAccounts[model.Account].KeyEnv
+			}
+
+			if keyEnv != "" && !slices.Contains(review.KeyEnvs, keyEnv) {
+				review.KeyEnvs = append(review.KeyEnvs, keyEnv)
+				if os.Getenv(keyEnv) == "" {
+					review.MissingEnvs = append(review.MissingEnvs, keyEnv)
 				}
 			}
 

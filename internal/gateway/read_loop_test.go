@@ -321,7 +321,7 @@ func TestReadTTLWithCache(t *testing.T) {
 
 		time.Sleep(time.Second)
 		read("/first.go")
-		if activity.readsCached != 2 || plan.Reads.Total != 0 || len(plan.Reads.Seen) != 0 || len(plan.Reads.Buckets) != 0 {
+		if activity.readsCached != 2 || plan.Reads.Total != 0 || plan.Reads.Streak != 0 || len(plan.Reads.Buckets) != 0 {
 			t.Fatal("cache hit or denial extended the original read lifetime")
 		}
 
@@ -821,13 +821,13 @@ func TestReadLoopWindow(t *testing.T) {
 
 	check(103, read, "")
 	check(103, read, "max_identical")
-	if window.Total != 2 || len(window.Seen) != 1 || window.Seen[readFingerprint(read)] != 2 {
+	if window.Total != 2 || window.Streak != 2 {
 		t.Fatal("expiry did not subtract just the oldest second after handoff")
 	}
 
 	check(104, read, "")
 	check(200, search, "")
-	if window.Total != 1 || len(window.Seen) != 1 || len(window.Buckets) != 1 {
+	if window.Total != 1 || window.Streak != 1 || len(window.Buckets) != 1 {
 		t.Fatal("inactive reads did not expire")
 	}
 
@@ -842,6 +842,85 @@ func TestReadLoopWindow(t *testing.T) {
 	}
 }
 
+func TestReadLoopMatchDetails(t *testing.T) {
+	policy := ReadLoopPolicy{ReadTTL: units.Duration(30 * time.Second)}.withDefaults()
+	read := readLoopCall("read_file", string(planJSON(fileSpan{`D:\private.txt`, 11, 20})))
+	other := readLoopCall("read_file", string(planJSON(fileSpan{`D:\private.txt`, 31, 40})))
+	shell := readLoopCall("powershell", `{"command":"Get-Content 'D:\\private.txt' | Select -Skip 10 -First 10"}`)
+	var window readWindow
+	for _, step := range []struct {
+		second int64
+		call   functionCall
+	}{{1, read}, {15, read}, {20, other}, {20, shell}, {31, read}} {
+		if denial := window.screen(policy, step.call, &window.Paging, step.second); denial.message != "" {
+			t.Fatalf("unexpected denial at second %d: %s",
+				step.second,
+				denial.message)
+		}
+	}
+
+	activity := &requestLog{}
+	activity.denyTool(policy, read, window.screen(policy, read, &window.Paging, 32))
+	reply := activity.stopReply(policy)
+	for _, want := range []string{
+		"read_loop.max_identical = 2", "read_file (lines 11-20)", "rolling 30s window",
+		"1970-01-01T00:00:20Z, 1970-01-01T00:00:31Z", "Consecutive matches",
+	} {
+		if !strings.Contains(reply, want) {
+			t.Fatalf("missing %q in %q", want, reply)
+		}
+	}
+
+	for _, unwanted := range []string{"private.txt", "Get-Content", "00:00:01Z", "00:00:15Z", "00:00:32Z"} {
+		if strings.Contains(reply, unwanted) {
+			t.Fatalf("disclosed arguments or counted an unrelated, expired or blocked read: %s", reply)
+		}
+	}
+
+	policy.StopReply = "Blocked by {rule}."
+	if activity.stopReply(policy) != "Blocked by max_identical." {
+		t.Fatal("added details to a custom reply without {matches}")
+	}
+}
+
+func TestReadLoopSearchMatches(t *testing.T) {
+	gateway := router{readLoop: ReadLoopPolicy{}.withDefaults()}
+	turns := []planTurn{textTurn("user", "inspect")}
+	for index, query := range []string{"private", "other", "private", "different"} {
+		call := readLoopCall("grep_search", string(planJSON(map[string]string{"query": query})))
+		call.ID = strconv.Itoa(index)
+		turns = append(turns, planTurn{Role: "assistant", ToolCalls: []functionCall{call}},
+			planTurn{Role: "tool", ToolCallID: call.ID, Content: planJSON("no results")})
+	}
+
+	body := map[string]json.RawMessage{
+		"messages": planJSON(turns),
+		"tools":    json.RawMessage(`[{"type":"function","function":{"name":"grep_search"}}]`),
+	}
+	guard := gateway.directReads(ChatAPI, "owner", body)
+	if guard == nil || strings.Contains(string(body["messages"]), defaultReadGuidance) {
+		t.Fatal("nonconsecutive searches triggered a repeat warning on replay")
+	}
+
+	guard.complete = true
+	search := readLoopCall("grep_search", `{"query":"private"}`)
+	activity := &requestLog{}
+	if guard.filter([]functionCall{search, search}, activity) != nil || guard.window.Total != 6 {
+		t.Fatal("a revisit should start a fresh streak without resetting the rolling total")
+	}
+
+	stop := guard.filter([]functionCall{search}, activity)
+	if stop == nil {
+		t.Fatal("third consecutive search was not blocked")
+	}
+
+	reply := turnText(*stop)
+	if !strings.Contains(reply, "grep_search") || !strings.Contains(reply, "rolling 5m window") ||
+		!strings.Contains(reply, "(x2)") || strings.Contains(reply, "private") {
+		t.Fatalf("expected two matches in one second without the search text: %s", reply)
+	}
+}
+
 func TestReadLoop(t *testing.T) {
 	policy := ReadLoopPolicy{}.withDefaults()
 	var window readWindow
@@ -851,7 +930,7 @@ func TestReadLoop(t *testing.T) {
 		t.Fatal("expected the third equivalent call to be denied")
 	}
 
-	if window.Total != 2 || window.Seen[readFingerprint(read)] != 2 {
+	if window.Total != 2 || window.Streak != 2 {
 		t.Fatal("a locally rejected duplicate consumed the client read budget")
 	}
 
@@ -1195,7 +1274,7 @@ func TestReadTTLToPlanner(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if plan.Reads.Total != 1 || plan.Reads.Seen[readFingerprint(second)] != 1 {
+	if plan.Reads.Total != 1 || plan.Reads.LastReadKey != readFingerprint(second) {
 		t.Fatal("planner did not inherit only the unexpired direct read")
 	}
 }
@@ -1281,7 +1360,7 @@ func TestDistinctSearchStop(t *testing.T) {
 	}
 
 	reply := guard.filter([]functionCall{readLoopCall("file_search", `{"query":"*.go"}`)}, activity)
-	if reply == nil || !strings.Contains(turnText(*reply), "read_loop.max_reads = 2") || strings.Contains(turnText(*reply), "repeated") {
+	if reply == nil || !strings.Contains(turnText(*reply), "read_loop.max_reads = 2). The blocked calls") || strings.Contains(turnText(*reply), "repeated") {
 		t.Fatal("distinct searches must report the total limit, not a repeated call")
 	}
 

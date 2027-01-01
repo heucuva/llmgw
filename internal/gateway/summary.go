@@ -205,7 +205,7 @@ func (source summarySource) apply(policy CompactionPolicy, api string, body map[
 
 func (workers *pool) summaryRequirements(selected reservation, needs requirements, api string, body map[string]json.RawMessage) (requirements, error) {
 	input := requirements{
-		identity: needs.identity, localOnly: needs.localOnly || needs.retry, contextRetry: needs.contextRetry,
+		identity: needs.identity, username: needs.username, localOnly: needs.localOnly || needs.retry, contextRetry: needs.contextRetry,
 		taskID: needs.taskID, loopKey: needs.loopKey, specialty: needs.specialty,
 	}
 	if input.taskID != [sha256.Size]byte{} {

@@ -442,8 +442,9 @@ func (reply *watchedReply) read(response *http.Response, api string, stream bool
 		var chunk struct {
 			Choices []chatFragment
 			Error   json.RawMessage
+			Groq    groqStreamFields `json:"x_groq"`
 		}
-		if json.Unmarshal(data, &chunk) != nil {
+		if json.Unmarshal(data, &chunk) != nil || chunk.Groq.Error != "" {
 			return nil, errWatchStream
 		}
 
@@ -465,6 +466,10 @@ func (reply *watchedReply) read(response *http.Response, api string, stream bool
 				if field := fields[key]; field != nil && string(field) != "null" {
 					metadata[key] = field
 				}
+			}
+
+			if usage := chunk.Groq.Usage; metadata["usage"] == nil && usage != nil && string(usage) != "null" {
+				metadata["usage"] = usage
 			}
 		}
 

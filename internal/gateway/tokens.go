@@ -66,12 +66,20 @@ func (worker Endpoint) chatToolEffort(api string, body map[string]json.RawMessag
 }
 
 func (request *generationRequest) prepare(ctx context.Context, worker Endpoint, effort string, history *responseHistory) (int, error) {
+	if err := request.prepareBody(worker, effort, history); err != nil {
+		return http.StatusBadRequest, err
+	}
+
+	return request.budget.apply(ctx, worker, request.api, request.body)
+}
+
+func (request *generationRequest) prepareBody(worker Endpoint, effort string, history *responseHistory) error {
 	if history != nil {
 		request.api = ChatAPI
 	}
 
 	if err := worker.prepare(request.api, request.body, effort); err != nil {
-		return http.StatusBadRequest, err
+		return err
 	}
 
 	if history != nil && worker.planningAPI == ResponsesAPI {
@@ -82,7 +90,7 @@ func (request *generationRequest) prepare(ctx context.Context, worker Endpoint, 
 
 		body, err := responsesPlanRequest(request.body, turns)
 		if err != nil {
-			return http.StatusBadRequest, err
+			return err
 		}
 
 		request.api, request.body = ResponsesAPI, body
@@ -93,7 +101,7 @@ func (request *generationRequest) prepare(ctx context.Context, worker Endpoint, 
 		request.body["reasoning_effort"], _ = json.Marshal(request.toolEffort)
 	}
 
-	return request.budget.apply(ctx, worker, request.api, request.body)
+	return nil
 }
 
 func (gateway *router) preflight(ctx context.Context, selected *reservation, needs *requirements, body map[string]json.RawMessage, history *responseHistory, activity *requestLog) (generationRequest, int, error) {
@@ -439,13 +447,18 @@ func (budget *completionBudget) apply(ctx context.Context, worker Endpoint, api 
 
 	if worker.ContextTokens > 0 {
 		settings := worker.settings()
-		payload, reserve, err := openai.CountWithReserve(api, body, settings.ChatReserve, settings.ItemReserve)
-		if err != nil {
-			return http.StatusBadRequest, err
+		provider := worker.TokenCounter == "" || worker.TokenCounter == openai.ProviderCount
+		payload, reserve := body, 0
+		var err error
+		if !provider || !nativeGeneration(worker.Protocol) {
+			payload, reserve, err = openai.CountWithReserve(api, body, settings.ChatReserve, settings.ItemReserve)
+			if err != nil {
+				return http.StatusBadRequest, err
+			}
 		}
 
 		var input int
-		if worker.TokenCounter == "" || worker.TokenCounter == openai.ProviderCount {
+		if provider {
 			input, err = worker.countInput(ctx, payload)
 			if err != nil {
 				return http.StatusBadGateway, err
@@ -608,6 +621,7 @@ func (worker Endpoint) countInput(ctx context.Context, payload map[string]json.R
 
 	var count struct {
 		InputTokens *int `json:"input_tokens"`
+		TotalTokens *int `json:"totalTokens"`
 		Error       json.RawMessage
 	}
 
@@ -638,10 +652,19 @@ func (worker Endpoint) countInput(ctx context.Context, payload map[string]json.R
 		}
 
 		return invalid("provider returned an error instead of an input token count")
-	case count.InputTokens == nil:
-		return invalid("missing input_tokens")
-	case *count.InputTokens < 1:
-		return invalid("input_tokens must be positive")
+	}
+
+	field := "input_tokens"
+	if worker.Protocol == GeminiGenerateContent {
+		field, count.InputTokens = "totalTokens", count.TotalTokens
+	}
+
+	if count.InputTokens == nil {
+		return invalid("missing " + field)
+	}
+
+	if *count.InputTokens < 1 {
+		return invalid(field + " must be positive")
 	}
 
 	return *count.InputTokens, nil

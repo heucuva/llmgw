@@ -18,12 +18,16 @@ additional charges. Check [status and logs](operations.md) when tuning them.
 ## Guard repeated reads and searches
 
 The default guard checks client function calls in Chat Completions and
-Responses, including streams. It blocks the **third identical read or search**
-or the **41st read or search** in a rolling five-minute window by default.
-The total can be reached entirely by distinct calls. Only calls
-admitted for the client count. A merged read counts once. Blocked requests,
-cache hits and gateway-local `llmgw_search` and `llmgw_read` calls do not
-consume the client's read allowance or advance the paging sequence.
+Responses, including streams. By default it blocks the **third consecutive
+identical read or search** or the **41st read or search** in a rolling
+five-minute window. A different admitted read or search breaks the streak
+for `max_identical` without resetting `max_reads`. For example, `A, B, A, C, A`
+is allowed and counts as five calls, while `A, A, A` blocks the third call.
+
+Only calls admitted for the client count. A merged read counts once. Blocked
+requests, cache hits and gateway-local `llmgw_search` and `llmgw_read` calls
+neither consume the client's read allowance nor change the streak or paging
+sequence.
 
 `read_ttl` sets the window for `max_reads`, `max_identical` and each worker's
 `max_sequential`. Use a positive whole number of seconds, such as `30s` or
@@ -152,8 +156,8 @@ least as large as each identical-action limit. Set `max_identical_edits: 0`
 to disable duplicate and unchanged edit checks, or `max_identical_commands: 0`
 to disable duplicate command checks. The background limit is independent.
 
-- **Planner enabled:** the planner and delegated workers share total and
-  identical read counts. The encrypted handoff preserves bucket timestamps,
+- **Planner enabled:** the planner and delegated workers share the read total
+  and the consecutive read streak. The encrypted handoff preserves bucket timestamps,
   so time spent waiting for tool results counts toward expiry. A blocked call gets a local tool result
   telling the requesting model why it did not run. Only allowed calls reach the
   client. A local lookup or cache hit gives the model a result to use even
@@ -177,7 +181,7 @@ reader guidance, conversion, merging and reuse. `max_sequential: 0` disables onl
 the paging limit; `page_lines` is the largest range considered a small page.
 Use `setup --explicit-defaults` to see `file_guidance` (`{reader}`, `{lines}`),
 `page_message`, `repeat_message` and `total_message` (`{limit}`), `guidance`,
-`stop_reply` (`{rule}` and `{limit}`), `edit_notice`, `command_notice`, `background_notice` and
+`stop_reply` (`{rule}`, `{limit}` and `{matches}`), `edit_notice`, `command_notice`, `background_notice` and
 `action_stop_reply`. `cache_reject` matches read errors and truncation text;
 `edit_failure` matches unsuccessful edit diagnostics. Both are configurable
 Go regular expressions and must not match empty input. Apply changes with a
@@ -188,8 +192,18 @@ request logs show `reads_native` (shell requests converted), `reads_merged`
 `reads_missed` (eligible reads sent to the client), `reads_denied`,
 `edits_denied` and `commands_denied`, without file names, arguments or contents.
 When the last denial was a read or search, `read_limit` records the rule and
-threshold, for example `read_limit=max_sequential:2`. The default stop reply
-distinguishes that paging limit from `max_identical` and `max_reads`.
+threshold, for example `read_limit=max_sequential:2`.
+
+For `max_identical`, the default stop reply includes `{matches}`: the tool
+used for comparison, the line range when recognized, the rolling window and
+the UTC seconds llmgw counted for the current streak. Recognized PowerShell reads can
+count as `read_file`. A suffix such as `(x2)` means two calls counted in one
+second. Only the first four matching seconds are shown, with a note if
+there are more. These are accounting times, not confirmation of client
+execution; replayed history can have estimated times as described above.
+Paths, search text and file contents are omitted. In a custom `stop_reply`,
+put `{matches}` immediately after a sentence. It includes a leading space
+for `max_identical` and is empty for the other limits.
 
 ## Watch reasoning progress
 

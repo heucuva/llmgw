@@ -105,6 +105,154 @@ func TestStatusTimings(t *testing.T) {
 	})
 }
 
+func TestAzureOpenAIChat(t *testing.T) {
+	worker := Endpoint{
+		Name: "azure", Remote: true, Capacity: 1, APIs: []string{ChatAPI}, DisableChatTools: true,
+		Target: Target{KeyEnv: "AZURE_OPENAI_API_KEY", Protocol: AzureOpenAIChat, Model: "my-deployment.1"},
+	}
+	const messages = `"messages":[{"role":"user","content":"fixture"}]`
+	for _, host := range []string{"openai.azure.com", "services.ai.azure.com"} {
+		worker.BaseURL = "https://my-resource." + host + "/openai/v1"
+		if err := worker.validate("8080"); err != nil {
+			t.Fatal(err)
+		}
+
+		payload, err := worker.hostedChatPayload(ChatAPI, []byte(`{`+messages+`,"model":"other","max_completion_tokens":5}`))
+		var body map[string]any
+		if err != nil || json.Unmarshal(payload, &body) != nil || body["model"] != worker.Model || body["max_completion_tokens"] != 5.0 || len(body) != 3 {
+			t.Fatalf("incorrect deployment request: %s %v", payload, err)
+		}
+	}
+
+	header := make(http.Header)
+	worker.providerHeaders(header, "fixture")
+	if header.Get("api-key") != "fixture" || len(header) != 1 {
+		t.Fatal("expected only the Azure API key header")
+	}
+
+	for _, field := range []string{"data_sources", "model_extras", "deployment", "tools", "provider", "extra_body", "Model"} {
+		if _, err := worker.hostedChatPayload(ChatAPI, []byte(`{`+messages+`,"`+field+`":[]}`)); err != errHostedChatInput {
+			t.Errorf("accepted %s: %v", field, err)
+		}
+	}
+
+	for _, base := range []string{
+		"https://a.b.openai.azure.com/openai/v1", "https://bad.openai.azure.com.example.org/openai/v1",
+		"https://name@res.openai.azure.com/openai/v1", "https://res.openai.azure.com:443/openai/v1",
+		"http://res.openai.azure.com/openai/v1", "https://res.services.ai.azure.com/openai/v1?api-version=preview",
+		"https://res.openai.azure.com/openai/deployments/demo", "https://-res.openai.azure.com/openai/v1",
+	} {
+		invalid := worker
+		invalid.BaseURL = base
+		if err := invalid.validate("8080"); err == nil {
+			t.Errorf("accepted Azure base %q", base)
+		}
+	}
+
+	worker.Model = "other/deployment"
+	if err := worker.validate("8080"); err == nil {
+		t.Fatal("accepted deployment path")
+	}
+}
+
+func TestAzureOpenAIResponses(t *testing.T) {
+	worker := Endpoint{
+		Name: "azure", Remote: true, Capacity: 1, DisableChatTools: true,
+		Target: Target{Protocol: AzureOpenAIChat, BaseURL: "https://my-resource.openai.azure.com/openai/v1", KeyEnv: "AZURE_OPENAI_API_KEY", Model: "Text-Prod"},
+	}
+	for _, apis := range [][]string{nil, {ChatAPI, ChatAPI}, {ResponsesAPI, ResponsesAPI}, {EmbeddingsAPI}, {ChatAPI, ResponsesAPI, EmbeddingsAPI}} {
+		worker.APIs = apis
+		if err := worker.validate("8080"); err == nil {
+			t.Errorf("accepted invalid Azure APIs: %v", apis)
+		}
+	}
+
+	worker.APIs = []string{ChatAPI}
+	if _, err := worker.hostedChatPayload(ResponsesAPI, []byte(`{"input":"fixture"}`)); err == nil {
+		t.Fatal("existing Chat registration gained Responses")
+	}
+
+	for _, apis := range [][]string{{ResponsesAPI}, {ChatAPI, ResponsesAPI}, {ResponsesAPI, ChatAPI}} {
+		worker.APIs = apis
+		worker.DisableChatTools = len(apis) == 2
+		if err := worker.validate("8080"); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, request := range []string{
+			`{"input":"fixture","model":"other","instructions":"reply","max_output_tokens":16,"temperature":0.1,"stream":true}`,
+			`{"input":[{"role":"assistant","content":"prior"},{"type":"message","role":"user","content":[{"type":"input_text","text":"fixture"}]}],"store":false,"top_p":0.9}`,
+		} {
+			payload, err := worker.hostedChatPayload(ResponsesAPI, []byte(request))
+			var body map[string]json.RawMessage
+			if err != nil || json.Unmarshal(payload, &body) != nil || string(body["store"]) != "false" || string(body["model"]) != `"Text-Prod"` || body["input"] == nil {
+				t.Fatalf("unexpected Azure Responses payload: %s %v", payload, err)
+			}
+		}
+	}
+
+	for _, request := range []string{
+		`{"input":"test","store":true}`, `{"input":"test","store":null}`, `{"input":"test","Store":true}`,
+		`{"input":"test","previous_response_id":"remote"}`, `{"input":"test","background":true}`, `{"input":"test","conversation":"remote"}`,
+		`{"input":"test","tools":[]}`, `{"input":"test","instructions":[]}`, `{"input":"test","extra_body":{}}`,
+		`{"input":[{"type":"item_reference","id":"ref"}]}`, `{"input":[{"role":"user","content":"test","id":"ref"}]}`,
+		`{"input":[{"role":"user","content":[{"type":"input_image","image_url":"file"}]}]}`,
+		`{"input":[{"role":"user","content":[{"type":"input_file","file_id":"ref"}]}]}`,
+		`{"input":null}`, `{"input":[]}`, `{"messages":[]}`,
+	} {
+		if _, err := worker.hostedChatPayload(ResponsesAPI, []byte(request)); err != errHostedChatInput {
+			t.Errorf("unexpected result for %s: %v", request, err)
+		}
+	}
+}
+
+func TestHostedChatLimits(t *testing.T) {
+	for protocol, baseURL := range map[string]string{DeepSeekChat: DeepSeekURL, MistralChat: MistralURL} {
+		t.Run(protocol, func(t *testing.T) {
+			worker := Endpoint{
+				Name: "hosted", Capacity: 1, Remote: true, DisableChatTools: true, APIs: []string{ChatAPI},
+				Target: Target{Protocol: protocol, KeyEnv: "FIXTURE_KEY", BaseURL: baseURL, Model: "example"},
+			}
+			if err := worker.validate("8080"); err != nil {
+				t.Fatal(err)
+			}
+
+			for _, test := range []struct{ field, requested, want string }{
+				{"max_completion_tokens", "25", "16"}, {"max_tokens", "5", "5"}, {"max_completion_tokens", "7", "7"}, {"", "", "16"},
+			} {
+				worker.MaxOutputTokens = 16
+				body := map[string]json.RawMessage{
+					"messages": planJSON([]planTurn{textTurn("user", "fixture")}), "stream": planJSON(true),
+					"stream_options": json.RawMessage(`{"include_usage":true}`),
+				}
+				if test.field != "" {
+					body[test.field] = json.RawMessage(test.requested)
+				}
+
+				if _, err := worker.limitTokens(t.Context(), ChatAPI, body); err != nil {
+					t.Fatal(err)
+				}
+
+				payload, err := worker.hostedChatPayload(ChatAPI, planJSON(body))
+				var sent map[string]json.RawMessage
+				if err != nil || json.Unmarshal(payload, &sent) != nil || string(sent["max_tokens"]) != test.want || sent["max_completion_tokens"] != nil ||
+					(sent["stream_options"] != nil) != (protocol == DeepSeekChat) || string(body["max_completion_tokens"]) != test.want {
+					t.Fatalf("unexpected capped payload: %s %v", payload, err)
+				}
+			}
+
+			if _, err := worker.hostedChatPayload(ChatAPI, []byte(`{"messages":[],"max_tokens":1,"max_completion_tokens":2}`)); err == nil {
+				t.Fatal("accepted ambiguous output caps")
+			}
+
+			worker.BaseURL = "https://other.invalid/v1"
+			if err := worker.validate("8080"); err == nil {
+				t.Fatal("accepted a different provider URL")
+			}
+		})
+	}
+}
+
 func TestCacheWritePricing(t *testing.T) {
 	const responseUsage = `{"input_tokens":12000,"input_tokens_details":{
 		"cached_tokens":4000,"cache_write_tokens":7000,

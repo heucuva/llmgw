@@ -25,6 +25,7 @@ type planTurn struct {
 	Role       string          `json:"role"`
 	Content    json.RawMessage `json:"content,omitempty"`
 	ToolCallID string          `json:"tool_call_id,omitempty"`
+	ToolError  bool            `json:"is_error,omitempty"`
 	ToolCalls  []functionCall  `json:"tool_calls,omitempty"`
 	replay     []json.RawMessage
 }
@@ -79,7 +80,7 @@ func plannerTools(api string, raw json.RawMessage) ([]planTool, error) {
 	return tools, nil
 }
 
-func responseContent(raw json.RawMessage, role string) (json.RawMessage, error) {
+func responseContent(raw json.RawMessage, role string, native bool) (json.RawMessage, error) {
 	if len(raw) > 0 && raw[0] == '"' {
 		return raw, nil
 	}
@@ -87,6 +88,8 @@ func responseContent(raw json.RawMessage, role string) (json.RawMessage, error) 
 	var parts []struct {
 		Type, Text, Detail string
 		ImageURL           string `json:"image_url"`
+		FileData           string `json:"file_data"`
+		FileURL            string `json:"file_url"`
 	}
 	if json.Unmarshal(raw, &parts) != nil || len(parts) == 0 {
 		return nil, errors.New("invalid Responses message content")
@@ -98,8 +101,16 @@ func responseContent(raw json.RawMessage, role string) (json.RawMessage, error) 
 		case "input_text", "output_text", "text":
 			content = append(content, map[string]any{"type": "text", "text": part.Text})
 
+		case "input_file":
+			if !native || role != "user" && role != "tool" {
+				return nil, errors.New("unsupported document input")
+			}
+
+			file := map[string]string{"file_data": part.FileData, "file_url": part.FileURL}
+			content = append(content, map[string]any{"type": "file", "file": file})
+
 		case "input_image":
-			if role != "user" || part.ImageURL == "" {
+			if role != "user" && !(native && role == "tool") || part.ImageURL == "" {
 				return nil, errors.New("planner requires user images with image_url")
 			}
 
@@ -119,6 +130,10 @@ func responseContent(raw json.RawMessage, role string) (json.RawMessage, error) 
 }
 
 func plannerTurns(api string, body map[string]json.RawMessage) ([]planTurn, error) {
+	return providerTurns(api, body, false)
+}
+
+func providerTurns(api string, body map[string]json.RawMessage, native bool) ([]planTurn, error) {
 	var turns []planTurn
 	if api == ChatAPI {
 		if err := json.Unmarshal(body["messages"], &turns); err != nil {
@@ -139,6 +154,7 @@ func plannerTurns(api string, body map[string]json.RawMessage) ([]planTurn, erro
 
 	var items []struct {
 		Role, Type, Name, Arguments string
+		ToolError                   bool   `json:"is_error"`
 		CallID                      string `json:"call_id"`
 		Output, Content             json.RawMessage
 	}
@@ -164,12 +180,12 @@ func plannerTurns(api string, body map[string]json.RawMessage) ([]planTurn, erro
 				role, raw = "tool", item.Output
 			}
 
-			content, err := responseContent(raw, role)
+			content, err := responseContent(raw, role, native)
 			if err != nil {
 				return nil, err
 			}
 
-			turns = append(turns, planTurn{Role: role, Content: content, ToolCallID: item.CallID})
+			turns = append(turns, planTurn{Role: role, Content: content, ToolCallID: item.CallID, ToolError: native && item.ToolError})
 
 		case "reasoning":
 			continue

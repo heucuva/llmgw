@@ -597,7 +597,7 @@ func hasToolEntries(raw json.RawMessage) bool {
 
 func (rules decisionRules) inspectTask(api string, body map[string]json.RawMessage) (taskInput, requirements, error) {
 	effort, err := requestedEffort(api, body)
-	needs := requirements{effort: effort}
+	needs := requirements{effort: effort, messages: messagesNeeds(body)}
 	if err != nil {
 		return taskInput{}, needs, err
 	}
@@ -656,6 +656,8 @@ func (rules decisionRules) inspectTask(api string, body map[string]json.RawMessa
 			var texts []string
 			for _, part := range parts {
 				switch part.Type {
+				case "file", "input_file":
+					needs.messages.document = true
 				case "image_url", "input_image":
 					image = true
 					needs.vision = true

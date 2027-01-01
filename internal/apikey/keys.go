@@ -21,6 +21,10 @@ const DefaultDuration = "30d"
 
 var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$`)
 
+func ValidName(name string) bool {
+	return validName.MatchString(name)
+}
+
 func ParseLifetime(text string) (time.Duration, error) {
 	if text == "forever" {
 		return 0, nil
@@ -113,15 +117,19 @@ func (doc *document) validateRecords(key []byte) error {
 	return err
 }
 
+func (doc *document) readRecords(key []byte) ([]record, error) {
+	plain, err := unseal(key, doc.Data, doc.dataPurpose())
+	if err != nil {
+		return nil, err
+	}
+
+	defer clear(plain)
+	return decodeRecords(plain)
+}
+
 func (store *Store) records(write bool, run func(*[]record) error) error {
 	return store.access(write, func(doc *document, key []byte) error {
-		plain, err := unseal(key, doc.Data, doc.dataPurpose())
-		if err != nil {
-			return err
-		}
-
-		records, err := decodeRecords(plain)
-		clear(plain)
+		records, err := doc.readRecords(key)
 		if err != nil {
 			return err
 		}
@@ -131,7 +139,7 @@ func (store *Store) records(write bool, run func(*[]record) error) error {
 			return err
 		}
 
-		plain, err = json.Marshal(records)
+		plain, err := json.Marshal(records)
 		if err != nil {
 			return err
 		}
@@ -195,6 +203,10 @@ func (store *Store) Assign(legacyName, username, name string) error {
 			return errors.New("API key name already exists for this user")
 		}
 
+		if err := store.extendOwner(*rows, username, (*rows)[index].ID, time.Now()); err != nil {
+			return err
+		}
+
 		(*rows)[index].Username, (*rows)[index].Name = username, name
 		return nil
 	})
@@ -244,15 +256,20 @@ func (store *Store) IssueFor(username, name string, lifetime time.Duration, rota
 		}
 
 		if rotate {
-			entry = (*rows)[index].Entry
-			if entry.Expired(time.Now()) {
+			previous := (*rows)[index].Entry
+			if previous.Expired(now) {
 				return errors.New("API key expired; delete it and issue a new one")
 			}
 
+			entry.Created, entry.Expires = previous.Created, previous.Expires
 			clear((*rows)[index].Digest)
 		} else {
 			index = len(*rows)
 			*rows = append(*rows, record{})
+		}
+
+		if err := store.extendOwner(*rows, username, entry.ID, now); err != nil {
+			return err
 		}
 
 		var secret [keySize]byte

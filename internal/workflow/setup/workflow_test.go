@@ -2,14 +2,25 @@ package setup
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
+	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/gateway"
+	"github.com/heucuva/llmgw/internal/units"
 )
 
 func guided(t *testing.T, path string, answers map[string]string) Result {
@@ -85,6 +96,71 @@ func TestGuidedBranches(t *testing.T) {
 	}
 }
 
+func TestProviderSetupEdit(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "gateway.yaml")
+	config := gateway.DefaultConfig()
+	config.APIKeys = &apikey.Config{Vault: filepath.Join(dir, "listener"), UnlockFile: filepath.Join(dir, "listener.unlock")}
+	config.ListenerAccess = &gateway.ListenerAccess{Users: map[string][]string{"alice": {"chat", "research:read", "notifications:pair", "notifications:send"}}}
+	config.Notifications = &gateway.NotificationPolicy{
+		CodeTTL: units.Duration(time.Minute), GrantTTL: units.Duration(time.Hour), MaxClients: 2, MaxMessages: 5, TextBytes: 128,
+	}
+	config.Research = &gateway.ResearchPolicy{
+		MaxConcurrent: 2, Timeout: units.Duration(5 * time.Second), ResponseBytes: 8192, TextBytes: 512,
+		Sources: map[string]gateway.ResearchSource{"guide": {URL: "https://example.org/guide", Users: []string{"alice"}}},
+	}
+	config.Agents = map[string]gateway.AgentProfile{"review": {Users: []string{"alice"}, Instructions: "fixture"}}
+	config.AgentCards = map[string]string{"review": "Published description"}
+	config.AssistantVault = &apikey.Config{Vault: filepath.Join(dir, "assistant"), UnlockFile: filepath.Join(dir, "data.unlock")}
+	config.ProviderVault = &apikey.Config{Vault: filepath.Join(dir, "providers"), UnlockFile: filepath.Join(dir, "unlock")}
+	config.ProviderAccounts = map[string]gateway.ProviderAccount{"team": {BaseURL: gateway.OllamaURL, Vault: true}}
+	config.DefaultProviderAccount = "team"
+	config.Models = append(config.Models, gateway.Model{Name: "vector", Capacity: 1, APIs: []string{gateway.EmbeddingsAPI},
+		Target: gateway.Target{Model: "embed", BaseURL: gateway.OllamaURL, Account: "team"}})
+	config.EmbeddingSpaces = map[string]gateway.EmbeddingSpace{"docs": {Dimensions: 2, MaxBatch: 2, Replicas: []string{"vector"}}}
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	edit := guided(t, path, map[string]string{"source": "keep"}).Config
+	if edit.EmbeddingSpaces["docs"].Dimensions != 2 || edit.Model("vector") == nil {
+		t.Fatal("lost embedding space during setup")
+	}
+
+	reset := guided(t, path, map[string]string{"action": "new"}).Config
+	if reset.AgentCards["review"] != config.AgentCards["review"] {
+		t.Fatal("routing reset lost the published agent card")
+	}
+
+	if !reflect.DeepEqual(edit.Research, config.Research) || !reflect.DeepEqual(reset.Research, config.Research) {
+		t.Fatal("setup changed research sources, permissions or limits")
+	}
+
+	if edit.Notifications == nil || reset.Notifications == nil || *edit.Notifications != *config.Notifications || *reset.Notifications != *config.Notifications {
+		t.Fatal("setup changed notification policy")
+	}
+
+	if reset.ListenerAccess == nil || !slices.Equal(reset.ListenerAccess.Users["alice"], config.ListenerAccess.Users["alice"]) || reset.Agents["review"].Instructions != "fixture" {
+		t.Fatal("reset dropped listener restrictions")
+	}
+
+	if reset.ProviderVault == nil || reset.ProviderVault.Vault != config.ProviderVault.Vault || !reset.ProviderAccounts["team"].Vault || reset.DefaultProviderAccount != "team" {
+		t.Fatal("reset lost provider access settings")
+	}
+
+	if reset.AssistantVault == nil || reset.AssistantVault.Vault != config.AssistantVault.Vault {
+		t.Fatal("reset lost assistant vault settings")
+	}
+
+	if _, err := os.Stat(config.AssistantVault.Vault); !os.IsNotExist(err) {
+		t.Fatal("setup unexpectedly initialized assistant vault")
+	}
+
+	if _, err := os.Stat(config.ProviderVault.Vault); !os.IsNotExist(err) {
+		t.Fatal("setup unexpectedly initialized provider vault")
+	}
+}
+
 func TestFullSetupPathSuggestions(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -132,6 +208,1098 @@ func TestPoolSettings(t *testing.T) {
 		s := session{Options: Options{Ask: func(Prompt) (string, error) { return input, nil }}}
 		if err := s.settings("pools", "", &s.Config.Pools); err == nil {
 			t.Fatalf("accepted invalid YAML: %s", input)
+		}
+	}
+}
+
+func TestHostedChatSetup(t *testing.T) {
+	for _, preset := range []struct{ id, baseURL, keyEnv, protocol string }{
+		{"groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", ""},
+		{"together", "https://api.together.ai/v1", "TOGETHER_API_KEY", ""},
+		{"fireworks", "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY", ""},
+		{"xai", "https://api.grok.com/v1", "XAI_API_KEY", ""},
+		{"deepseek", "https://api.deepseek.com", "DEEPSEEK_API_KEY", "deepseek-chat"},
+		{"mistral", "https://api.mistral.ai/v1", "MISTRAL_API_KEY", "mistral-chat"},
+	} {
+		t.Run(preset.id, func(t *testing.T) {
+			t.Setenv(preset.keyEnv, "")
+			for _, format := range []string{"json", "yaml"} {
+				path := filepath.Join(t.TempDir(), "profile."+format)
+				result := guided(t, path, map[string]string{
+					"source": preset.id, "model": "org/example", "format": format, "remote": "yes", "url": "https://other.invalid/v1",
+				})
+				model := result.Config.Model(preset.id)
+				if model == nil || model.Model != "org/example" || model.BaseURL != preset.baseURL || !model.Remote || !result.Config.AllowRemote ||
+					model.KeyEnv != preset.keyEnv || model.Account != "" || !slices.Contains(result.MissingEnvs, preset.keyEnv) ||
+					model.Protocol != preset.protocol || model.Vision || model.Capacity != 1 || !model.DisableChatTools || !slices.Equal(model.APIs, []string{gateway.ChatAPI}) {
+					t.Fatalf("unexpected hosted Chat model: %+v", model)
+				}
+			}
+		})
+	}
+}
+
+func TestOpenRouterSetup(t *testing.T) {
+	t.Setenv("OPENROUTER_API_KEY", "")
+	for _, format := range []string{"json", "yaml"} {
+		path := filepath.Join(t.TempDir(), "profile."+format)
+		result := guided(t, path, map[string]string{
+			"source": "openrouter", "format": format, "model": "author/example", "openrouter-provider": "deepinfra/turbo", "remote": "yes",
+		})
+		model := result.Config.Model("openrouter")
+		if model == nil || model.Protocol != gateway.OpenRouterChat || model.BaseURL != "https://openrouter.ai/api/v1" ||
+			model.Model != "author/example" || model.OpenRouterProvider != "deepinfra/turbo" || model.KeyEnv != "OPENROUTER_API_KEY" ||
+			!model.Remote || !result.Config.AllowRemote || !model.DisableChatTools || model.Vision || !slices.Equal(model.APIs, []string{gateway.ChatAPI}) {
+			t.Fatalf("unexpected OpenRouter setup: %+v", model)
+		}
+
+		result.Config.ExplicitDefaults = true
+		path = filepath.Join(filepath.Dir(path), "explicit."+format)
+		if err := result.Config.SaveNew(path); err != nil {
+			t.Fatal(err)
+		}
+
+		loaded, err := gateway.Load(path)
+		if err != nil || loaded.Model("openrouter").Target != model.Target {
+			t.Fatalf("explicit profile did not preserve the pin: %v", err)
+		}
+
+		for _, provider := range []string{"", "first,second", "second", "imported"} {
+			answers := map[string]string{"source": "openrouter", "model": "author/example", "openrouter-provider": provider, "confirm": "yes"}
+			if provider == "imported" {
+				imported := *model
+				imported.OpenRouterProvider = provider
+				data, err := json.Marshal([]gateway.Model{imported})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				answers["source"], answers["file"] = "import", string(data)
+			}
+
+			decline := provider == "second" || provider == "imported"
+			asked := false
+			_, err := Run(t.Context(), Options{
+				Path: path, Authorize: func(gateway.Config, []byte) error { return nil },
+				Ask: func(prompt Prompt) (string, error) {
+					if prompt.ID == "remote" {
+						asked = true
+						if prompt.Default != "no" || len(prompt.Destinations) != 1 || prompt.Destinations[0].Endpoint != gateway.OpenRouterURL ||
+							prompt.Destinations[0].Name != "openrouter (author/example via "+provider+")" {
+							t.Fatalf("unexpected OpenRouter approval: %+v", prompt)
+						}
+
+						if !decline {
+							return "yes", nil
+						}
+					}
+
+					return answers[prompt.ID], nil
+				},
+			})
+			if err == nil || decline && (!asked || !errors.Is(err, ErrCanceled)) {
+				t.Fatalf("unexpected pin edit result: %q %v", provider, err)
+			}
+		}
+
+		loaded, err = gateway.Load(path)
+		if err != nil || loaded.Model("openrouter").Target != model.Target {
+			t.Fatalf("rejected edit changed the OpenRouter pin: %v", err)
+		}
+	}
+}
+
+func TestAzureOpenAISetup(t *testing.T) {
+	t.Setenv("AZURE_OPENAI_API_KEY", "")
+	for _, host := range []string{"openai.azure.com", "services.ai.azure.com"} {
+		for _, format := range []string{"json", "yaml"} {
+			path := filepath.Join(t.TempDir(), "profile."+format)
+			answers := map[string]string{
+				"source": "azure", "azure-host": host, "azure-resource": "My-Resource", "model": "Chat-Prod.2",
+				"format": format, "remote": "yes", "url": "https://other.invalid/v1",
+			}
+			result := guided(t, path, answers)
+			model := result.Config.Model("azure")
+			base := "https://my-resource." + host + "/openai/v1"
+			if model == nil || model.Protocol != gateway.AzureOpenAIChat || model.BaseURL != base || model.Model != "Chat-Prod.2" ||
+				model.KeyEnv != "AZURE_OPENAI_API_KEY" || !slices.Contains(result.MissingEnvs, model.KeyEnv) || model.Account != "" ||
+				!model.Remote || !result.Config.AllowRemote || !model.DisableChatTools || model.Vision || !slices.Equal(model.APIs, []string{gateway.ChatAPI}) {
+				t.Fatalf("unexpected Azure registration: %+v", model)
+			}
+
+			imported := *model
+			imported.Model = "Replacement"
+			data, err := json.Marshal([]gateway.Model{imported})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, source := range []string{"azure", "import"} {
+				answers["source"], answers["model"], answers["file"], answers["remote"] = source, imported.Model, string(data), ""
+				asked := false
+				_, err := Run(t.Context(), Options{
+					Path: path, Authorize: func(gateway.Config, []byte) error { return nil },
+					Ask: func(prompt Prompt) (string, error) {
+						if prompt.ID == "remote" {
+							asked = true
+							if prompt.Default != "no" || len(prompt.Destinations) != 1 || prompt.Destinations[0].Endpoint != base ||
+								prompt.Destinations[0].Name != "azure (deployment: Replacement; APIs: chat/completions)" {
+								t.Fatalf("unexpected Azure approval: %+v", prompt)
+							}
+						}
+
+						return answers[prompt.ID], nil
+					},
+				})
+				if !asked || !errors.Is(err, ErrCanceled) {
+					t.Fatalf("expected fresh deployment approval for %s: %v", source, err)
+				}
+			}
+
+			loaded, err := gateway.Load(path)
+			if err != nil || loaded.Model("azure").Target != model.Target {
+				t.Fatalf("declined replacement changed Azure deployment: %v", err)
+			}
+		}
+	}
+}
+
+func TestHostedChatConsent(t *testing.T) {
+	const keyEnv = "LLMGW_TEST_GROQ_KEY"
+	t.Setenv(keyEnv, "")
+	path := filepath.Join(t.TempDir(), "profile.yaml")
+	config := gateway.DefaultConfig()
+	config.AllowRemote = true
+	config.ProviderAccounts = map[string]gateway.ProviderAccount{"team": {BaseURL: gateway.OllamaURL, KeyEnv: "TEAM_KEY"}}
+	config.DefaultProviderAccount = "team"
+	config.Model(gateway.DefaultName).Account = "team"
+	config.Models = append(config.Models, gateway.Model{
+		Name: "off", Remote: true, Disabled: true, Capacity: 1, APIs: []string{gateway.ChatAPI},
+		Target: gateway.Target{Model: "example", BaseURL: "https://api.groq.com/openai/v1", KeyEnv: keyEnv},
+	})
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, answer := range []struct{ name, model, key, limits, approval string }{
+		{"groq", "example", keyEnv, "", ""}, {"off", "example", keyEnv, "", "no"},
+		{gateway.DefaultName, "example", keyEnv, "", "yes"}, {"groq", "", keyEnv, "", "yes"},
+		{"groq", "example", "-", "", "yes"}, {"groq", "example", "not-a-variable", "", "yes"},
+		{"groq", "example", keyEnv, `{"base_url":"https://other.invalid/v1"}`, "yes"},
+	} {
+		answers := map[string]string{
+			"mode": "full", "source": "groq", "name": answer.name, "model": answer.model, "key": answer.key,
+			"limits": answer.limits, "remote": answer.approval, "confirm": "yes",
+		}
+		asked := false
+		_, err := Run(t.Context(), Options{
+			Path: path, Authorize: func(gateway.Config, []byte) error { return nil },
+			Ask: func(prompt Prompt) (string, error) {
+				switch prompt.ID {
+				case "url":
+					t.Fatal("hosted preset offered an editable destination")
+				case "remote":
+					asked = true
+					if prompt.Default != "no" || len(prompt.Destinations) != 1 || prompt.Destinations[0].Endpoint != "https://api.groq.com/openai/v1" {
+						t.Fatal("new hosted preset did not request fresh consent for its exact destination")
+					}
+				}
+
+				return answers[prompt.ID], nil
+			},
+		})
+		if err == nil || answer.approval != "yes" && (!asked || !errors.Is(err, ErrCanceled)) {
+			t.Fatalf("unexpected hosted setup outcome for %+v: %v", answer, err)
+		}
+
+		if current, err := os.ReadFile(path); err != nil || !bytes.Equal(current, original) {
+			t.Fatal("rejected hosted setup changed the profile")
+		}
+	}
+
+	result := guided(t, path, map[string]string{"source": "groq", "model": "example", "key": keyEnv, "remote": "yes"})
+	if result.Config.DefaultProviderAccount != "team" || result.Config.Model(gateway.DefaultName).Account != "team" || result.Config.Model("groq").KeyEnv != keyEnv {
+		t.Fatal("hosted preset changed an account binding or ignored the selected key reference")
+	}
+}
+
+type chatFixture func(http.ResponseWriter, *http.Request)
+
+func (serve chatFixture) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.Body != nil {
+		defer request.Body.Close()
+	}
+
+	out := httptest.NewRecorder()
+	serve(out, request)
+	return out.Result(), nil
+}
+
+func TestHostedChatContract(t *testing.T) {
+	const classifier = "http://127.0.0.1:1/v1"
+	const provider = "deepinfra/turbo"
+	const usage = `{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}`
+	const cached = `{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10,"cached_tokens":4}`
+	const detailed = `{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10,"prompt_tokens_details":{"cached_tokens":4}}`
+	for _, preset := range []struct {
+		id, model, keyEnv, endpoint string
+		jsonUsage, streamUsage      string
+		cost                        float64
+	}{
+		{
+			"groq", "openai/gpt-oss-120b", "GROQ_API_KEY", "https://api.groq.com/openai/v1/chat/completions",
+			`"usage":` + usage + `,"x_groq":{"usage":{"dram_cached_tokens":2}}`, `"usage":null,"x_groq":{"usage":` + usage + `}`, 0.000052,
+		},
+		{
+			"together", "MiniMaxAI/MiniMax-M3.1-Flash", "TOGETHER_API_KEY", "https://api.together.ai/v1/chat/completions",
+			`"usage":` + cached, `"usage":` + detailed, 0.000044,
+		},
+		{
+			"fireworks", "accounts/fireworks/models/llama-v3p1-8b-instruct", "FIREWORKS_API_KEY", "https://api.fireworks.ai/inference/v1/chat/completions",
+			`"usage":` + usage, `"usage":` + usage, 0.000052,
+		},
+		{
+			"openrouter", "google/gemma-4-31b-it", "OPENROUTER_API_KEY", "https://openrouter.ai/api/v1/chat/completions",
+			`"usage":` + usage, `"usage":` + usage, 0.000052,
+		},
+		{
+			"xai", "grok-4", "XAI_API_KEY", "https://api.grok.com/v1/chat/completions",
+			`"usage":` + detailed, `"usage":` + detailed, 0.000044,
+		},
+		{
+			"deepseek", "deepseek-flash", "DEEPSEEK_API_KEY", "https://api.deepseek.com/chat/completions",
+			`"usage":{"prompt_tokens":7,"completion_tokens":3,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":3}`, `"usage":` + detailed, 0.000044,
+		},
+		{
+			"mistral", "mistral-small-latest", "MISTRAL_API_KEY", "https://api.mistral.ai/v1/chat/completions",
+			`"usage":` + usage, `"usage":` + detailed, 0.000048,
+		},
+		{
+			"azure", "Chat-Prod.2", "AZURE_OPENAI_API_KEY", "https://my-resource.services.ai.azure.com/openai/v1/chat/completions",
+			`"usage":` + detailed, `"usage":` + detailed, 0.000044,
+		},
+	} {
+		t.Run(preset.id, func(t *testing.T) {
+			var calls atomic.Int32
+			previous := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = previous })
+			http.DefaultTransport = chatFixture(func(out http.ResponseWriter, request *http.Request) {
+				out.Header().Set("Content-Type", "application/json")
+				if request.URL.String() == classifier+"/chat/completions" && request.Header.Get("Authorization") == "" && request.Header.Get("api-key") == "" {
+					io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
+					return
+				}
+
+				calls.Add(1)
+				var body struct {
+					Model    string
+					Messages []struct{ Role, Content string }
+					Stream   bool
+					Tools    json.RawMessage
+					Provider map[string]any
+					Options  json.RawMessage `json:"stream_options"`
+					Limit    int             `json:"max_tokens"`
+					Modern   int             `json:"max_completion_tokens"`
+				}
+				authorization, apiKey := "Bearer fixture-"+preset.id, ""
+				if preset.id == "azure" {
+					authorization, apiKey = "", "fixture-azure"
+				}
+
+				if request.Method != http.MethodPost || request.URL.String() != preset.endpoint || request.Header.Get("Content-Type") != "application/json" ||
+					request.Header.Get("Authorization") != authorization || request.Header.Get("api-key") != apiKey || json.NewDecoder(request.Body).Decode(&body) != nil ||
+					body.Model != preset.model || body.Tools != nil || len(body.Messages) != 1 || body.Messages[0].Role != "user" || body.Messages[0].Content != "fixture" {
+					t.Error("unexpected hosted Chat request")
+					out.WriteHeader(http.StatusBadRequest)
+					return
+				}
+
+				var pin map[string]any
+				if preset.id == "openrouter" {
+					pin = map[string]any{"only": []any{provider}, "allow_fallbacks": false}
+				}
+
+				if !reflect.DeepEqual(body.Provider, pin) {
+					t.Errorf("unexpected provider routing fields: %+v", body.Provider)
+				}
+
+				if preset.id == "mistral" || preset.id == "deepseek" {
+					if body.Limit != 8 || body.Modern != 0 || preset.id == "mistral" && body.Options != nil {
+						t.Error("unsupported token cap or streaming fields sent to provider")
+					}
+				} else if body.Modern != 8 || body.Limit != 0 {
+					t.Error("unexpected cap translation on ordinary Chat request")
+				}
+
+				if body.Stream {
+					out.Header().Set("Content-Type", "text/event-stream")
+					io.WriteString(out, `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"OK"}}]}`+"\n\n")
+					io.WriteString(out, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],`+preset.streamUsage+"}\n\ndata: [DONE]\n\n")
+					return
+				}
+
+				io.WriteString(out, `{"choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],`+preset.jsonUsage+`}`)
+			})
+
+			t.Setenv(preset.keyEnv, "")
+			config := guided(t, filepath.Join(t.TempDir(), "profile.yaml"), map[string]string{
+				"source": preset.id, "model": preset.model, "remote": "yes", "openrouter-provider": provider,
+				"azure-host": "services.ai.azure.com", "azure-resource": "my-resource",
+			}).Config
+			config.Model("classifier").BaseURL = classifier
+			config.Classification.Categories = map[string]gateway.Label{}
+			config.Costs.Enabled = true
+			probe := gateway.ModelProbe{Capability: "chat", Prompt: "fixture", OutputTokens: 8}
+			if config.ProbeModel(t.Context(), preset.id, probe) == nil {
+				t.Fatal("hosted model accepted a missing key")
+			}
+
+			t.Setenv(preset.keyEnv, "fixture-"+preset.id)
+			config.AllowRemote = false
+			if config.ProbeModel(t.Context(), preset.id, probe) == nil {
+				t.Fatal("hosted model ignored disabled remote routing")
+			}
+
+			config.AllowRemote = true
+			if preset.id == "azure" {
+				if _, err := config.DiscoverModels(t.Context(), preset.id); err == nil {
+					t.Fatal("Azure allowed model discovery")
+				}
+			}
+
+			for _, capability := range []string{"chat-tools", "responses"} {
+				probe.Capability = capability
+				if config.ProbeModel(t.Context(), preset.id, probe) == nil {
+					t.Fatalf("unexpected %s support", capability)
+				}
+			}
+
+			if calls.Load() != 0 {
+				t.Fatal("setup or blocked probe contacted a hosted provider")
+			}
+
+			for _, priced := range []bool{false, true} {
+				if priced {
+					config.Costs.PerMillion = map[string]gateway.TokenRates{
+						preset.id: {Input: new(2.0), CachedInput: new(1.0), Output: new(4.0)},
+					}
+				}
+
+				handler, err := gateway.New(config)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				defer handler.Close()
+				for _, stream := range []string{"false", "true"} {
+					out := httptest.NewRecorder()
+					body := strings.NewReader(`{"model":"llmgw","messages":[{"role":"user","content":"fixture"}],"max_completion_tokens":8,"stream":` + stream + `}`)
+					request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", body)
+					request.Header.Set("Content-Type", "application/json")
+					handler.ServeHTTP(out, request)
+					if out.Code != http.StatusOK || out.Header().Get(gateway.EndpointHeader) != preset.id ||
+						!strings.Contains(out.Body.String(), `"content":"OK"`) || strings.Contains(out.Body.String(), "[DONE]") != (stream == "true") {
+						t.Fatalf("unexpected hosted response: %d %s", out.Code, out.Body)
+					}
+				}
+
+				costs := handler.Status().Costs
+				if costs == nil || !slices.ContainsFunc(costs.Models, func(cost gateway.ModelCost) bool {
+					if cost.Name != preset.id || cost.Calls != 2 || cost.Tokens != 20 || cost.MissingUsage != 0 {
+						return false
+					}
+
+					if priced {
+						return cost.UnpricedTokens == 0 && math.Abs(cost.Estimated-preset.cost) < 1e-12
+					}
+
+					return cost.UnpricedTokens == 20 && cost.Estimated == 0
+				}) {
+					t.Fatalf("unexpected hosted ledger (priced=%t): %+v", priced, costs)
+				}
+			}
+
+			if calls.Load() != 4 {
+				t.Fatalf("expected four hosted requests, got %d", calls.Load())
+			}
+
+			probe.Capability = "chat-stream"
+			if err := config.ProbeModel(t.Context(), preset.id, probe); err != nil {
+				t.Fatal(err)
+			}
+
+			if calls.Load() != 5 {
+				t.Fatal("expected one streaming probe")
+			}
+
+			if preset.id != "openrouter" && preset.id != "azure" {
+				return
+			}
+
+			handler, err := gateway.New(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			defer handler.Close()
+			for _, field := range []string{`"provider":{"only":["other"]}`, `"models":["author/other"]`, `"plugins":[{"id":"web"}]`, `"data_sources":[{}]`} {
+				out := httptest.NewRecorder()
+				body := strings.NewReader(`{"model":"llmgw","messages":[{"role":"user","content":"fixture"}],` + field + `}`)
+				request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", body)
+				request.Header.Set("Content-Type", "application/json")
+				handler.ServeHTTP(out, request)
+				if out.Code != http.StatusBadRequest || calls.Load() != 5 {
+					t.Fatalf("did not reject conflicting route %s before dispatch: %d", field, out.Code)
+				}
+			}
+
+			for _, cost := range handler.Status().Costs.Models {
+				if cost.Name == preset.id && cost.Calls != 0 {
+					t.Fatal("local routing rejections counted as provider calls")
+				}
+			}
+		})
+	}
+}
+
+func TestAzureResponsesContract(t *testing.T) {
+	const classifier = "http://127.0.0.1:1/v1"
+	const endpoint = "https://my-resource.openai.azure.com/openai/v1/responses"
+	const reply = `{"id":"resp_fixture","object":"response","status":"completed","store":false,"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}],"usage":{"input_tokens":7,"input_tokens_details":{"cached_tokens":4},"output_tokens":3,"total_tokens":10}}`
+	t.Setenv("AZURE_OPENAI_API_KEY", "fixture-azure")
+	for _, mode := range []string{"responses", "both"} {
+		t.Run(mode, func(t *testing.T) {
+			var calls atomic.Int32
+			previous := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = previous })
+			http.DefaultTransport = chatFixture(func(out http.ResponseWriter, request *http.Request) {
+				out.Header().Set("Content-Type", "application/json")
+				if request.URL.String() == classifier+"/chat/completions" && request.Header.Get("api-key") == "" {
+					io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
+					return
+				}
+
+				calls.Add(1)
+				var body map[string]json.RawMessage
+				if request.Method != http.MethodPost || request.URL.String() != endpoint || request.Header.Get("api-key") != "fixture-azure" ||
+					request.Header.Get("Authorization") != "" || json.NewDecoder(request.Body).Decode(&body) != nil ||
+					string(body["model"]) != `"Text-Prod"` || string(body["store"]) != "false" || string(body["max_output_tokens"]) != "32" ||
+					string(body["input"]) != `"fixture"` || body["previous_response_id"] != nil || body["tools"] != nil {
+					t.Error("unexpected Azure Responses request")
+					out.WriteHeader(http.StatusBadRequest)
+					return
+				}
+
+				if string(body["stream"]) == "true" {
+					out.Header().Set("Content-Type", "text/event-stream")
+					io.WriteString(out, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n")
+					io.WriteString(out, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":"+reply+"}\n\n")
+					return
+				}
+
+				io.WriteString(out, reply)
+			})
+
+			config := guided(t, filepath.Join(t.TempDir(), "profile.yaml"), map[string]string{
+				"source": "azure", "azure-host": "openai.azure.com", "azure-resource": "my-resource", "azure-apis": mode,
+				"model": "Text-Prod", "remote": "yes",
+			}).Config
+			model := config.Model("azure")
+			if model == nil || !slices.Contains(model.APIs, gateway.ResponsesAPI) || slices.Contains(model.APIs, gateway.ChatAPI) != (mode == "both") ||
+				model.DisableChatTools != (mode == "both") || model.Capacity != 1 {
+				t.Fatalf("unexpected Azure API selection: %+v", model)
+			}
+
+			config.Model("classifier").BaseURL = classifier
+			config.Classification.Categories = map[string]gateway.Label{}
+			config.Costs.Enabled = true
+			config.Costs.PerMillion = map[string]gateway.TokenRates{"azure": {Input: new(2.0), CachedInput: new(1.0), Output: new(4.0)}}
+			model.MaxOutputTokens = 32
+			for _, capability := range []string{"responses", "responses-stream", "responses-tools", "responses-structured"} {
+				probe := gateway.ModelProbe{Capability: capability, Prompt: "fixture", OutputTokens: 64}
+				allowed := capability == "responses" || capability == "responses-stream"
+				if err := config.ProbeModel(t.Context(), "azure", probe); (err == nil) != allowed {
+					t.Fatalf("unexpected %s probe result: %v", capability, err)
+				}
+			}
+
+			handler, err := gateway.New(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			defer handler.Close()
+			call := func(fields string) *httptest.ResponseRecorder {
+				out := httptest.NewRecorder()
+				body := strings.NewReader(`{"model":"llmgw","input":"fixture","max_output_tokens":64,` + fields + `}`)
+				request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", body)
+				request.Header.Set("Content-Type", "application/json")
+				handler.ServeHTTP(out, request)
+				return out
+			}
+			for _, stream := range []string{"false", "true"} {
+				out := call(`"stream":` + stream)
+				if out.Code != http.StatusOK || out.Header().Get(gateway.EndpointHeader) != "azure" || !strings.Contains(out.Body.String(), `"text":"OK"`) ||
+					strings.Contains(out.Body.String(), "response.completed") != (stream == "true") {
+					t.Fatalf("unexpected Azure Responses reply: %d %s", out.Code, out.Body)
+				}
+			}
+
+			for _, field := range []string{`"store":true`, `"previous_response_id":"remote"`, `"background":true`, `"conversation":"remote"`} {
+				if out := call(field); out.Code != http.StatusBadRequest {
+					t.Fatalf("expected local rejection for %s: %d %s", field, out.Code, out.Body)
+				}
+			}
+
+			if calls.Load() != 4 || !slices.ContainsFunc(handler.Status().Costs.Models, func(cost gateway.ModelCost) bool {
+				return cost.Name == "azure" && cost.Calls == 2 && cost.Tokens == 20 && cost.MissingUsage == 0 && math.Abs(cost.Estimated-0.000044) < 1e-12
+			}) {
+				t.Fatalf("unexpected Azure dispatches or billing: %d %+v", calls.Load(), handler.Status().Costs)
+			}
+		})
+	}
+}
+
+func TestBedrockSetup(t *testing.T) {
+	const base = "https://bedrock-runtime.us-east-1.amazonaws.com"
+	const modelID = "us.anthropic.claude-3-5-sonnet-20240620-v1:0"
+	t.Setenv("AWS_BEARER_TOKEN_BEDROCK", "")
+	path := filepath.Join(t.TempDir(), "profile.json")
+	result := guided(t, path, map[string]string{
+		"source": "bedrock", "bedrock-region": "us-east-1", "model": modelID, "bedrock-apis": "both", "remote": "yes", "format": "json",
+	})
+	model := result.Config.Model("bedrock")
+	if model == nil || model.BaseURL != base || model.Protocol != gateway.BedrockConverse || model.Model != modelID || !model.Remote ||
+		!result.Config.AllowRemote || !model.DisableChatTools || model.KeyEnv != "AWS_BEARER_TOKEN_BEDROCK" || !slices.Contains(result.MissingEnvs, model.KeyEnv) ||
+		!slices.Equal(model.APIs, []string{gateway.ChatAPI, gateway.ResponsesAPI}) {
+		t.Fatalf("unexpected Bedrock profile: %+v", model)
+	}
+
+	data, err := json.Marshal([]gateway.Model{*model})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, source := range []string{"bedrock", "import"} {
+		answers := map[string]string{"source": source, "bedrock-region": "us-east-1", "model": modelID, "bedrock-apis": "both", "file": string(data)}
+		asked := false
+		_, err := Run(t.Context(), Options{
+			Path: path, Authorize: func(gateway.Config, []byte) error { return nil },
+			Ask: func(prompt Prompt) (string, error) {
+				if prompt.ID == "remote" {
+					asked = true
+					if prompt.Default != "no" || len(prompt.Destinations) != 1 || prompt.Destinations[0].Endpoint != base ||
+						!strings.Contains(prompt.Destinations[0].Name, modelID) || !strings.Contains(prompt.Destinations[0].Name, "AWS may route across regions") {
+						t.Fatalf("missing geographic profile warning: %+v", prompt)
+					}
+				}
+
+				return answers[prompt.ID], nil
+			},
+		})
+		if !asked || !errors.Is(err, ErrCanceled) {
+			t.Fatalf("expected fresh Bedrock approval for %s: %v", source, err)
+		}
+	}
+}
+
+func TestBedrockContract(t *testing.T) {
+	const classifier = "http://127.0.0.1:1/v1"
+	const modelID = "amazon.nova-lite-v1:0"
+	const endpoint = "https://bedrock-runtime.eu-west-1.amazonaws.com/model/" + modelID + "/converse"
+	const usage = `{"inputTokens":7,"outputTokens":3,"totalTokens":10}`
+	var calls atomic.Int32
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	http.DefaultTransport = chatFixture(func(out http.ResponseWriter, request *http.Request) {
+		out.Header().Set("Content-Type", "application/json")
+		if request.URL.String() == classifier+"/chat/completions" && request.Header.Get("Authorization") == "" {
+			io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
+			return
+		}
+
+		calls.Add(1)
+		data, err := io.ReadAll(request.Body)
+		stream := request.URL.String() == endpoint+"-stream"
+		if err != nil || request.Method != http.MethodPost || !stream && request.URL.String() != endpoint ||
+			request.Header.Get("Authorization") != "Bearer fixture-bedrock" || request.Header.Get("api-key") != "" ||
+			string(data) != `{"inferenceConfig":{"maxTokens":16},"messages":[{"content":[{"text":"fixture"}],"role":"user"}]}` {
+			t.Errorf("unexpected native Bedrock request: %s %s", request.URL, data)
+			out.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
+		if !stream {
+			io.WriteString(out, `{"output":{"message":{"role":"assistant","content":[{"text":"OK"}]}},"stopReason":"end_turn","usage":`+usage+`}`)
+			return
+		}
+
+		out.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+		encoder := eventstream.NewEncoder()
+		for _, event := range []struct{ kind, body string }{
+			{"messageStart", `{"role":"assistant"}`}, {"contentBlockDelta", `{"contentBlockIndex":0,"delta":{"text":"OK"}}`},
+			{"contentBlockStop", `{"contentBlockIndex":0}`}, {"messageStop", `{"stopReason":"end_turn"}`}, {"metadata", `{"usage":` + usage + `}`},
+		} {
+			frame := eventstream.Message{Payload: []byte(event.body)}
+			frame.Headers.Set(":message-type", eventstream.StringValue("event"))
+			frame.Headers.Set(":event-type", eventstream.StringValue(event.kind))
+			if err := encoder.Encode(out, frame); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+
+	t.Setenv("AWS_BEARER_TOKEN_BEDROCK", "")
+	config := guided(t, filepath.Join(t.TempDir(), "profile.yaml"), map[string]string{
+		"source": "bedrock", "bedrock-region": "eu-west-1", "bedrock-apis": "both", "model": modelID, "remote": "yes",
+	}).Config
+	config.Model("classifier").BaseURL = classifier
+	config.Classification.Categories = map[string]gateway.Label{}
+	testNativeTextContract(t, config, "bedrock", &calls)
+}
+
+func TestVertexSetup(t *testing.T) {
+	const base = "https://aiplatform.googleapis.com/v1/projects/test-project/locations/global/publishers/google"
+	const modelID = "gemini-2.5-flash"
+	t.Setenv("GOOGLE_OAUTH_ACCESS_TOKEN", "")
+	path := filepath.Join(t.TempDir(), "profile.json")
+	answers := map[string]string{
+		"source": "vertex", "vertex-project": "test-project", "vertex-location": "global", "model": modelID,
+		"vertex-apis": "responses", "remote": "yes", "format": "json",
+	}
+	result := guided(t, path, answers)
+	model := result.Config.Model("vertex")
+	if model == nil || model.BaseURL != base || model.Protocol != gateway.VertexGenerateContent || model.Model != modelID || !model.Remote ||
+		!result.Config.AllowRemote || model.DisableChatTools || model.KeyEnv != "GOOGLE_OAUTH_ACCESS_TOKEN" || !slices.Contains(result.MissingEnvs, model.KeyEnv) ||
+		!slices.Equal(model.APIs, []string{gateway.ResponsesAPI}) || model.Capacity != 1 {
+		t.Fatalf("unexpected Vertex profile: %+v", model)
+	}
+
+	data, err := json.Marshal([]gateway.Model{*model})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	delete(answers, "remote")
+	answers["file"] = string(data)
+	for _, source := range []string{"vertex", "import"} {
+		answers["source"] = source
+		asked := false
+		_, err := Run(t.Context(), Options{
+			Path: path, Authorize: func(gateway.Config, []byte) error { return nil },
+			Ask: func(prompt Prompt) (string, error) {
+				if prompt.ID == "remote" {
+					asked = true
+					if prompt.Default != "no" || len(prompt.Destinations) != 1 || prompt.Destinations[0].Endpoint != base ||
+						prompt.Destinations[0].Name != "vertex (model: gemini-2.5-flash; APIs: responses) - Global: Google may route worldwide" {
+						t.Fatalf("missing global routing warning: %+v", prompt)
+					}
+				}
+
+				return answers[prompt.ID], nil
+			},
+		})
+		if !asked || !errors.Is(err, ErrCanceled) {
+			t.Fatalf("expected fresh Vertex approval for %s: %v", source, err)
+		}
+	}
+
+	model.ContextTokens = 1024
+	if err := result.Config.Validate(); err == nil || !strings.Contains(err.Error(), "local token_counter") {
+		t.Fatalf("expected local counter requirement: %v", err)
+	}
+}
+
+func TestVertexContract(t *testing.T) {
+	const classifier = "http://127.0.0.1:1/v1"
+	const modelID = "gemini-2.5-flash"
+	const reply = `{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2,"thoughtsTokenCount":1,"totalTokenCount":10}}`
+	for location, host := range map[string]string{"europe-west4": "europe-west4-aiplatform.googleapis.com", "global": "aiplatform.googleapis.com"} {
+		t.Run(location, func(t *testing.T) {
+			endpoint := "https://" + host + "/v1/projects/test-project/locations/" + location + "/publishers/google/models/" + modelID
+			var calls atomic.Int32
+			previous := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = previous })
+			http.DefaultTransport = chatFixture(func(out http.ResponseWriter, request *http.Request) {
+				out.Header().Set("Content-Type", "application/json")
+				if request.URL.String() == classifier+"/chat/completions" && request.Header.Get("Authorization") == "" {
+					io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
+					return
+				}
+
+				calls.Add(1)
+				data, err := io.ReadAll(request.Body)
+				stream := request.URL.String() == endpoint+":streamGenerateContent?alt=sse"
+				if err != nil || request.Method != http.MethodPost || !stream && request.URL.String() != endpoint+":generateContent" ||
+					request.Header.Get("Authorization") != "Bearer fixture-vertex" || request.Header.Get("X-Goog-Api-Key") != "" ||
+					string(data) != `{"contents":[{"role":"user","parts":[{"text":"fixture"}]}],"generationConfig":{"maxOutputTokens":16}}` {
+					t.Errorf("unexpected native Vertex request: %s %s", request.URL, data)
+					out.WriteHeader(http.StatusBadRequest)
+					return
+				}
+
+				if stream {
+					out.Header().Set("Content-Type", "text/event-stream")
+					io.WriteString(out, "data: "+reply+"\n\n")
+					return
+				}
+
+				io.WriteString(out, reply)
+			})
+
+			t.Setenv("GOOGLE_OAUTH_ACCESS_TOKEN", "")
+			config := guided(t, filepath.Join(t.TempDir(), "profile.yaml"), map[string]string{
+				"source": "vertex", "vertex-project": "test-project", "vertex-location": location, "vertex-apis": "both", "model": modelID, "remote": "yes",
+			}).Config
+			config.Model("classifier").BaseURL = classifier
+			config.Classification.Categories = map[string]gateway.Label{}
+			testNativeTextContract(t, config, "vertex", &calls)
+		})
+	}
+}
+
+func testNativeTextContract(t *testing.T, config gateway.Config, name string, calls *atomic.Int32) {
+	t.Helper()
+	model := config.Model(name)
+	model.MaxOutputTokens = 16
+	config.Costs.Enabled = true
+	probe := gateway.ModelProbe{Capability: "chat", Prompt: "fixture", OutputTokens: 32}
+	if config.ProbeModel(t.Context(), name, probe) == nil {
+		t.Fatalf("%s accepted a missing credential", name)
+	}
+
+	t.Setenv(model.KeyEnv, "fixture-"+name)
+	if _, err := config.DiscoverModels(t.Context(), name); err == nil {
+		t.Fatalf("%s allowed discovery", name)
+	}
+
+	for _, capability := range []string{"chat-stream", "responses-stream", "chat-tools", "responses-tools", "responses-structured"} {
+		probe.Capability = capability
+		if err := config.ProbeModel(t.Context(), name, probe); (err == nil) != strings.HasSuffix(capability, "-stream") {
+			t.Fatalf("unexpected %s probe: %v", capability, err)
+		}
+	}
+
+	for _, priced := range []bool{false, true} {
+		if priced {
+			config.Costs.PerMillion = map[string]gateway.TokenRates{name: {Input: new(2.0), Output: new(4.0)}}
+		}
+
+		handler, err := gateway.New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		defer handler.Close()
+		for _, field := range []string{`"store":true`, `"previous_response_id":"remote"`, `"cachedContent":"cloud"`, `"top_p":2`} {
+			body := strings.NewReader(`{"model":"llmgw","input":"fixture",` + field + `}`)
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", body)
+			request.Header.Set("Content-Type", "application/json")
+			out := httptest.NewRecorder()
+			handler.ServeHTTP(out, request)
+			if out.Code != http.StatusBadRequest {
+				t.Fatalf("expected local refusal of %s, got %d %s", field, out.Code, out.Body)
+			}
+		}
+
+		for api, fields := range map[string]string{
+			gateway.ChatAPI:      `"messages":[{"role":"user","content":"fixture"}],"max_completion_tokens":32`,
+			gateway.ResponsesAPI: `"input":"fixture","max_output_tokens":32`,
+		} {
+			for _, stream := range []string{"true", "false"} {
+				body := strings.NewReader(`{"model":"llmgw",` + fields + `,"stream":` + stream + `}`)
+				request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/"+api, body)
+				request.Header.Set("Content-Type", "application/json")
+				out := httptest.NewRecorder()
+				handler.ServeHTTP(out, request)
+				if out.Code != 200 || out.Header().Get(gateway.EndpointHeader) != name || !strings.Contains(out.Body.String(), `"OK"`) ||
+					strings.Contains(out.Body.String(), "[DONE]") != (stream == "true" && api == gateway.ChatAPI) ||
+					strings.Contains(out.Body.String(), "response.completed") != (stream == "true" && api == gateway.ResponsesAPI) {
+					t.Fatalf("unexpected %s reply: %d %s", api, out.Code, out.Body)
+				}
+			}
+		}
+
+		if !slices.ContainsFunc(handler.Status().Costs.Models, func(cost gateway.ModelCost) bool {
+			if cost.Name != name || cost.Calls != 4 || cost.Tokens != 40 || cost.MissingUsage != 0 {
+				return false
+			}
+
+			if priced {
+				return cost.UnpricedTokens == 0 && math.Abs(cost.Estimated-0.000104) < 1e-12
+			}
+
+			return cost.UnpricedTokens == 40 && cost.Estimated == 0
+		}) {
+			t.Fatalf("unexpected %s ledger: %+v", name, handler.Status().Costs)
+		}
+	}
+
+	if calls.Load() != 10 {
+		t.Fatalf("expected two probes and eight generation calls, got %d", calls.Load())
+	}
+}
+
+func TestLocalChatSetup(t *testing.T) {
+	for _, preset := range []struct{ id, port string }{
+		{"lmstudio", "1234"}, {"llamacpp", "9931"}, {"vllm", "8000"}, {"sglang", "30000"},
+	} {
+		t.Run(preset.id, func(t *testing.T) {
+			for _, format := range []string{"json", "yaml"} {
+				path := filepath.Join(t.TempDir(), "profile."+format)
+				result := guided(t, path, map[string]string{"source": preset.id, "model": "local/example", "format": format})
+				model := result.Config.Model(preset.id)
+				if model == nil || model.Model != "local/example" || model.BaseURL != "http://127.0.0.1:"+preset.port+"/v1" ||
+					model.Remote || result.Config.AllowRemote || model.Vision || model.KeyEnv != "" || model.Account != "" || model.Protocol != "" ||
+					model.Capacity != 1 || !model.DisableChatTools || !slices.Equal(model.APIs, []string{gateway.ChatAPI}) {
+					t.Fatalf("unexpected local Chat model: %+v", model)
+				}
+			}
+		})
+	}
+}
+
+func TestLocalChatContract(t *testing.T) {
+	const key = "LLMGW_LOCAL_CHAT_FIXTURE_KEY"
+	t.Setenv(key, "synthetic-chat-token")
+	classifier := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/v1/chat/completions" || req.Header.Get("Authorization") != "" {
+			t.Error("unexpected classifier request")
+		}
+
+		out.Header().Set("Content-Type", "application/json")
+		io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
+	}))
+	defer classifier.Close()
+
+	for _, preset := range []struct{ source, model, keyEnv string }{
+		{"lmstudio", "gpt-4.1-mini", ""}, {"llamacpp", "example.gguf", key},
+		{"vllm", "org/model-instruct", key}, {"sglang", "served-alias", ""},
+	} {
+		t.Run(preset.source, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+				calls.Add(1)
+				var body struct {
+					Model    string
+					Messages []struct{ Role, Content string }
+					Stream   bool
+					Tools    json.RawMessage
+				}
+				authorization := ""
+				if preset.keyEnv != "" {
+					authorization = "Bearer synthetic-chat-token"
+				}
+
+				if req.Method != "POST" || req.URL.RequestURI() != "/v1/chat/completions" || req.Header.Get("Authorization") != authorization ||
+					json.NewDecoder(req.Body).Decode(&body) != nil || body.Model != preset.model || body.Tools != nil ||
+					len(body.Messages) != 1 || body.Messages[0].Role != "user" || body.Messages[0].Content != "fixture" {
+					t.Error("unexpected local Chat request")
+					out.WriteHeader(http.StatusBadRequest)
+					return
+				}
+
+				if body.Stream {
+					out.Header().Set("Content-Type", "text/event-stream")
+					io.WriteString(out, `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"OK"}}]}`+"\n\n")
+					io.WriteString(out, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
+					return
+				}
+
+				out.Header().Set("Content-Type", "application/json")
+				io.WriteString(out, `{"choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+			}))
+			defer server.Close()
+			result := guided(t, filepath.Join(t.TempDir(), "profile.yaml"), map[string]string{
+				"source": preset.source, "model": preset.model, "url": server.URL + "/v1", "key": preset.keyEnv,
+			})
+			if calls.Load() != 0 {
+				t.Fatal("setup contacted the local server")
+			}
+
+			config := result.Config
+			config.Model("classifier").BaseURL = classifier.URL + "/v1"
+			config.Classification.Categories = map[string]gateway.Label{}
+			config.Costs.Enabled = true
+			handler, err := gateway.New(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			defer handler.Close()
+			out := httptest.NewRecorder()
+			body := strings.NewReader(`{"model":"llmgw","messages":[{"role":"user","content":"fixture"}]}`)
+			request := httptest.NewRequestWithContext(t.Context(), "POST", "/v1/chat/completions", body)
+			request.Header.Set("Content-Type", "application/json")
+			handler.ServeHTTP(out, request)
+			if out.Code != http.StatusOK || out.Header().Get(gateway.EndpointHeader) != preset.source || !strings.Contains(out.Body.String(), `"content":"OK"`) {
+				t.Fatalf("unexpected Chat route: %d %s %s", out.Code, out.Header().Get(gateway.EndpointHeader), out.Body)
+			}
+
+			costs := handler.Status().Costs
+			if costs == nil || !slices.ContainsFunc(costs.Models, func(cost gateway.ModelCost) bool {
+				return cost.Name == preset.source && cost.Calls == 1 && cost.Tokens == 2 && cost.UnpricedTokens == 2 && cost.Estimated == 0
+			}) {
+				t.Fatalf("expected two unpriced local tokens: %+v", costs)
+			}
+
+			for _, capability := range []string{"chat-stream", "chat-tools", "responses"} {
+				probe := gateway.ModelProbe{Capability: capability, OutputTokens: 8, Prompt: "fixture"}
+				err := config.ProbeModel(t.Context(), preset.source, probe)
+				if (err == nil) != (capability == "chat-stream") {
+					t.Fatalf("%s: unexpected probe result: %v", capability, err)
+				}
+			}
+
+			if calls.Load() != 2 {
+				t.Fatalf("expected only the two selected Chat requests, got %d", calls.Load())
+			}
+		})
+	}
+}
+
+func TestLocalChatEdit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "profile.yaml")
+	guided(t, path, map[string]string{"source": "openai", "remote": "yes"})
+	answers := map[string]string{
+		"mode": "full", "source": "vllm", "name": "openai", "model": "org/instruct", "remote": "no",
+		"limits": `{"capacity":2,"max_output_tokens":128}`,
+	}
+	result := guided(t, path, answers)
+	model := result.Config.Model("openai")
+	if model == nil || model.Remote || model.BaseURL != "http://127.0.0.1:8000/v1" || model.KeyEnv != "" || model.Model != "org/instruct" ||
+		model.Vision || !model.DisableChatTools || !slices.Equal(model.APIs, []string{gateway.ChatAPI}) || model.Capacity != 2 || model.MaxOutputTokens != 128 {
+		t.Fatalf("unexpected replacement registration: %+v", model)
+	}
+
+	delete(answers, "limits")
+	delete(answers, "mode")
+	edited := guided(t, path, answers)
+	if current := edited.Config.Model("openai"); current == nil || current.Capacity != 2 || current.MaxOutputTokens != 128 {
+		t.Fatal("editing the same local worker lost explicit limits")
+	}
+}
+
+func TestLocalChatLimits(t *testing.T) {
+	for _, overrides := range []map[string]string{
+		{"url": "http://localhost:1234/v1"}, {"url": "https://external.invalid/v1"}, {"url": "http://0.0.0.0:8088/v1"},
+		{"url": "http://127.0.0.1:1234/api"}, {"url": "http://127.0.0.1:1234/v1?"}, {"url": "http://127.0.0.1:1234/v1#"},
+		{"url": "http://user@127.0.0.1:1234/v1"}, {"url": "http://127.0.0.1:8080/v1"}, {"url": "http://127.0.0.1:08080/v1"},
+		{"url": gateway.OllamaURL}, {"url": "http://127.0.0.1/v1"}, {"model": " "}, {"model": "test:cloud"}, {"key": "not-a-name"},
+		{"name": "classifier"}, {"mode": "full", "limits": `{"apis":["responses"]}`},
+		{"mode": "full", "limits": `{"key_env":"OTHER_KEY"}`}, {"mode": "full", "limits": `{"disable_chat_tools":false}`},
+		{"mode": "full", "limits": `{"base_url":"https://external.invalid/v1","remote":true}`},
+		{"mode": "full", "advanced": "yes", "runtime": `{"ollama_port":1234}`},
+	} {
+		answers := map[string]string{"source": "lmstudio", "model": "local-example", "confirm": "yes"}
+		for name, value := range overrides {
+			answers[name] = value
+		}
+
+		path := filepath.Join(t.TempDir(), "local.yaml")
+		_, err := Run(t.Context(), Options{Path: path, Ask: func(prompt Prompt) (string, error) { return answers[prompt.ID], nil }})
+		if err == nil {
+			t.Fatalf("accepted incompatible local preset: %+v", overrides)
+		}
+
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatal("invalid preset wrote a profile")
+		}
+	}
+
+	result := guided(t, filepath.Join(t.TempDir(), "local.yaml"), map[string]string{
+		"mode": "full", "source": "sglang", "name": "chat", "model": "local-id", "url": "http://[::1]:30001/v1", "key": "LOCAL_CHAT_KEY",
+	})
+	model := result.Config.Model("chat")
+	if model == nil || model.Model != "local-id" || model.KeyEnv != "LOCAL_CHAT_KEY" || model.BaseURL != "http://[::1]:30001/v1" || model.Remote || !model.DisableChatTools {
+		t.Fatalf("unexpected custom local server: %+v", model)
+	}
+}
+
+func TestAnthropicSetup(t *testing.T) {
+	const catalog = `{"providers":{
+		"native":{"baseUrl":"https://example.com","api":"anthropic-messages","apiKey":"literal-fixture-value","models":[
+			{"id":"test","input":["text","image"],"maxTokens":128,"contextWindow":8192,"cost":{"input":1,"cacheRead":0.25,"cacheWrite":2}},
+			{"id":"ordinary","api":"openai-completions"}]},
+		"second":{"baseUrl":"https://example.org/v1","apiKey":{"source":"env","id":"SECOND_KEY"},"models":[{"id":"test","api":"anthropic-messages"}]}}}`
+	for _, extension := range []string{".json", ".yaml"} {
+		path := filepath.Join(t.TempDir(), "profile"+extension)
+		result := guided(t, path, map[string]string{
+			"source": "import", "file": catalog, "provider-key-native": "FIXTURE_KEY", "remote": "yes", "format": extension[1:],
+		})
+		model := result.Config.Model("native/test")
+		if model == nil || model.Protocol != gateway.AnthropicMessages || !model.Remote || !model.Vision || model.KeyEnv != "FIXTURE_KEY" ||
+			!slices.Equal(model.APIs, []string{gateway.ChatAPI, gateway.ResponsesAPI}) || model.MaxOutputTokens != 128 {
+			t.Fatalf("lost imported model: %+v", model)
+		}
+
+		rates := result.Config.Costs.PerMillion[model.Name]
+		if rates.CachedInput == nil || *rates.CachedInput != 0.25 || rates.CacheWrite5m == nil || *rates.CacheWrite5m != 2 || rates.CacheWrite1h != nil {
+			t.Fatalf("bad cache rates: %+v", rates)
+		}
+
+		second, ordinary := result.Config.Model("second/test"), result.Config.Model("native/ordinary")
+		if ordinary == nil || ordinary.Protocol != "" || second == nil || second.KeyEnv != "SECOND_KEY" || second.Protocol != gateway.AnthropicMessages {
+			t.Fatal("lost per-model API or environment reference")
+		}
+
+		data, err := os.ReadFile(result.Destination)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if filepath.Ext(result.Destination) != extension || bytes.Contains(data, []byte("literal-fixture-value")) {
+			t.Fatal("wrong profile format or literal credentials persisted")
+		}
+	}
+
+	result := guided(t, filepath.Join(t.TempDir(), "profile.yaml"), map[string]string{"source": "anthropic", "model": "fixture", "remote": "yes"})
+	model := result.Config.Model("anthropic")
+	if model == nil || model.Protocol != gateway.AnthropicMessages || model.KeyEnv != "ANTHROPIC_API_KEY" || model.Model != "fixture" {
+		t.Fatal("guided native provider settings missing")
+	}
+}
+
+func TestGeminiSetup(t *testing.T) {
+	const catalog = `{"providers":{
+		"google":{"baseUrl":"https://generativelanguage.googleapis.com/v1beta","api":"google-generative-ai","apiKey":"${TEAM_KEY}","models":[
+			{"id":"fixture","input":["text","image"],"contextWindow":8192,"maxTokens":128,"cost":{"cacheRead":0.25}},
+			{"id":"other","api":"openai-responses"}]},
+		"proxy":{"baseUrl":"https://proxy.example.com","apiKey":"literal-fixture-key","models":[{"id":"flash","api":"google-generative-ai"}]}}}`
+	for _, format := range []string{"yaml", "json"} {
+		path := filepath.Join(t.TempDir(), "guided."+format)
+		result := guided(t, path, map[string]string{"source": "gemini", "model": "fixture", "remote": "yes", "format": format})
+		model := result.Config.Model("gemini")
+		if model == nil || model.Model != "fixture" || model.Protocol != gateway.GeminiGenerateContent || model.KeyEnv != "GEMINI_API_KEY" || model.BaseURL != "https://generativelanguage.googleapis.com/v1beta" || !model.Vision || !model.Remote || !result.Config.AllowRemote {
+			t.Fatalf("missing guided Gemini settings: %+v", model)
+		}
+
+		result = guided(t, filepath.Join(t.TempDir(), "catalog."+format), map[string]string{
+			"source": "import", "file": catalog, "provider-key-proxy": "PROXY_KEY", "remote": "yes", "format": format,
+		})
+		model = result.Config.Model("google/fixture")
+		if model == nil || model.Protocol != gateway.GeminiGenerateContent || model.KeyEnv != "TEAM_KEY" || !model.Vision || model.ContextTokens != 8192 || model.MaxOutputTokens != 128 || !slices.Equal(model.APIs, []string{gateway.ChatAPI, gateway.ResponsesAPI}) {
+			t.Fatalf("lost native model settings: %+v", model)
+		}
+
+		rates := result.Config.Costs.PerMillion[model.Name]
+		if rates.CachedInput == nil || *rates.CachedInput != 0.25 || rates.CacheWrite5m != nil || rates.CacheWrite1h != nil {
+			t.Fatal("invalid Gemini cache pricing")
+		}
+
+		proxy, other := result.Config.Model("proxy/flash"), result.Config.Model("google/other")
+		if proxy == nil || proxy.KeyEnv != "PROXY_KEY" || proxy.Protocol != gateway.GeminiGenerateContent || other == nil || other.Protocol != "" || !slices.Equal(other.APIs, []string{gateway.ResponsesAPI}) {
+			t.Fatal("lost model-specific protocol or environment reference")
+		}
+
+		data, err := os.ReadFile(result.Destination)
+		if err != nil || filepath.Ext(result.Destination) != "."+format || bytes.Contains(data, []byte("literal-fixture-key")) {
+			t.Fatal("wrong format or literal credential persisted")
 		}
 	}
 }

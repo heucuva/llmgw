@@ -1,4 +1,7 @@
 quota_message: The upstream model provider has insufficient credits or billing quota. Check the provider account balance and billing limits before retrying.
+probe_prompt: Reply with only the word OK.
+probe_tool_prompt: Call the provided function once with ok set to true.
+probe_schema_prompt: Return only a JSON object with ok set to true.
 router:
   workflow_prompt: >-
     For the newest user request, first decide whether to start or switch to one of the active workflows below.
@@ -119,6 +122,8 @@ reasoning_watchdog:
   rescue_message: >-
     This component failed because the worker stopped making progress. No partial answer or tool calls were accepted.
     Use completed work to answer, revise the task, or delegate a different approach.
+read_matches: >-
+  Consecutive matches for {tool} in the rolling {ttl} window: {times}.
 read_loop:
   page_message: >-
     You have already requested {limit} consecutive small ranges of this file. Stop paging.
@@ -127,11 +132,11 @@ read_loop:
     For text files prefer {reader} (filePath, startLine, endLine; inclusive, 1-based) over shell commands.
     Locate symbols with a declared search tool first when possible. Request one focused range of up to {lines} lines around the relevant code, not successive small pages.
     Batch independent reads when allowed. Reuse returned evidence.
-  repeat_message: The client has already been asked for the same file read or search {limit} times.
+  repeat_message: The client has already been asked for the same file read or search {limit} times in a row.
   total_message: The current read window reached {limit} file reads or searches without a recorded edit.
   guidance: Use the evidence already gathered to make the next requested edit, answer the user, or report the exact blocker.
   stop_reply: >-
-    llmgw reached the client read limit (read_loop.{rule} = {limit}). The blocked calls were not sent to the agent.
+    llmgw reached the client read limit (read_loop.{rule} = {limit}).{matches} The blocked calls were not sent to the agent.
   command_notice: >-
     This command was already requested without an intervening edit. It was not run again.
     Use the earlier result or check the existing terminal instead of starting another copy.

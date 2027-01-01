@@ -509,6 +509,16 @@ func TestWatchedReply(t *testing.T) {
 		t.Fatal("truncated tool stream escaped")
 	}
 
+	const groq = `data: {"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}],"x_groq":{"id":"private","usage":{"prompt_tokens":3,"completion_tokens":2}}}` + "\n\ndata: [DONE]\n\n"
+	if data, err := read(ChatAPI, groq, false); err != nil || !strings.Contains(string(data), `"usage":{"prompt_tokens":3,"completion_tokens":2}`) || strings.Contains(string(data), "private") {
+		t.Fatalf("unexpected Groq usage assembly: %s %v", data, err)
+	}
+
+	const interrupted = `data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"stop"}],"x_groq":{"error":"private"}}` + "\n\ndata: [DONE]\n\n"
+	if data, err := read(ChatAPI, interrupted, false); err != errWatchStream || len(data) != 0 {
+		t.Fatal("assembled a partial answer from a failed Groq stream")
+	}
+
 	for _, test := range []struct{ api, event string }{
 		{ChatAPI, `{"error":{"code":"insufficient_quota","message":"private"}}`},
 		{ResponsesAPI, `{"type":"error","code":"insufficient_quota","message":"private"}`},

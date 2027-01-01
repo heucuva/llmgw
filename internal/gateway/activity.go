@@ -481,10 +481,35 @@ func modelRates(usage *tokenUsage, timings *modelTimings, elapsed time.Duration)
 type tokenUsage struct {
 	PromptTokens     int           `json:"prompt_tokens"`
 	CompletionTokens int           `json:"completion_tokens"`
+	CachedTokens     int64         `json:"cached_tokens,omitempty"`
+	PromptCacheHits  int64         `json:"prompt_cache_hit_tokens,omitempty"`
 	InputTokens      int           `json:"input_tokens"`
 	OutputTokens     int           `json:"output_tokens"`
 	PromptDetails    *inputDetails `json:"prompt_tokens_details,omitempty"`
 	InputDetails     *inputDetails `json:"input_tokens_details,omitempty"`
+}
+
+type groqStreamFields struct {
+	Usage json.RawMessage
+	Error string
+}
+
+type chatUsageFields struct {
+	Usage *tokenUsage
+	Groq  groqStreamFields `json:"x_groq"`
+}
+
+func (fields chatUsageFields) streamUsage(previous *tokenUsage) *tokenUsage {
+	if fields.Usage != nil || previous != nil || fields.Groq.Usage == nil {
+		return cmp.Or(fields.Usage, previous)
+	}
+
+	var usage tokenUsage
+	if json.Unmarshal(fields.Groq.Usage, &usage) != nil || usage.PromptTokens == 0 && usage.CompletionTokens == 0 {
+		return nil
+	}
+
+	return &usage
 }
 
 type inputDetails struct {
@@ -495,7 +520,9 @@ type inputDetails struct {
 }
 
 type cacheWriteDetails struct {
+	TTL5mTokens  int64 `json:"ttl_5m_tokens,omitempty"`
 	TTL30mTokens int64 `json:"ttl_30m_tokens"`
+	TTL1hTokens  int64 `json:"ttl_1h_tokens,omitempty"`
 	TTL12hTokens int64 `json:"ttl_12h_tokens"`
 }
 
@@ -613,6 +640,7 @@ func (guard *directReads) relayStream(dest io.Writer, src io.Reader, activity *r
 
 func (activity *requestLog) observe(data []byte, pending *bool) {
 	var event struct {
+		chatUsageFields
 		Type string
 		Item struct {
 			Type string
@@ -620,7 +648,6 @@ func (activity *requestLog) observe(data []byte, pending *bool) {
 		Status   string
 		Delta    string
 		Error    json.RawMessage
-		Usage    *tokenUsage
 		Timings  *modelTimings
 		Response struct {
 			Usage *tokenUsage
@@ -658,12 +685,14 @@ func (activity *requestLog) observe(data []byte, pending *bool) {
 	}
 
 	if event.Type == "response.failed" || event.Type == "response.incomplete" || event.Type == "error" ||
-		(event.Error != nil && string(event.Error) != "null") {
+		(event.Error != nil && string(event.Error) != "null") || pending != nil && event.Groq.Error != "" {
 		activity.stage = "stream_error"
 		activity.quotaFailed = activity.quotaFailed || parseProviderFailure(data).insufficientQuota()
 	}
 
-	if event.Usage != nil {
+	if pending != nil {
+		activity.usage = event.streamUsage(activity.usage)
+	} else if event.Usage != nil {
 		activity.usage = event.Usage
 	}
 

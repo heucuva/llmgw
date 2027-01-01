@@ -163,6 +163,14 @@ func (config Config) fileSettings() any {
 		config.APIKeys = new(config.APIKeys.WithDefaults())
 	}
 
+	if config.AssistantVault != nil {
+		config.AssistantVault = new(config.AssistantVault.WithDefaults())
+	}
+
+	if config.ProviderVault != nil {
+		config.ProviderVault = new(config.ProviderVault.WithDefaults())
+	}
+
 	policy := config.Classification.withDefaults()
 
 	labels := make(map[Workload]any)
@@ -183,6 +191,16 @@ func (config Config) fileSettings() any {
 
 		fields := model.Settings.explicit()
 		fields["name"], fields["model"], fields["base_url"] = model.Name, model.Model, model.BaseURL
+		fields["protocol"] = model.Protocol
+		fields["account"] = model.Account
+		if model.Protocol == AnthropicMessages {
+			fields["anthropic"] = model.Anthropic.withDefaults()
+		}
+
+		if model.Protocol == OpenRouterChat {
+			fields["openrouter_provider"] = model.OpenRouterProvider
+		}
+
 		fields["pricing_provider"] = model.PricingProvider
 		fields["capability"] = model.Capability
 		fields["task_capabilities"] = model.TaskCapabilities
@@ -224,15 +242,17 @@ func (config Config) fileSettings() any {
 
 	return struct {
 		Config
-		Planner        any              `json:"planner"`
-		Classification map[string]any   `json:"classification"`
-		Templates      modelTemplates   `json:"model_templates,omitempty"`
-		Models         []any            `json:"models"`
-		Pools          []map[string]any `json:"pools"`
+		AnthropicListener bool             `json:"anthropic_listener"`
+		Planner           any              `json:"planner"`
+		Classification    map[string]any   `json:"classification"`
+		Templates         modelTemplates   `json:"model_templates,omitempty"`
+		Models            []any            `json:"models"`
+		Pools             []map[string]any `json:"pools"`
 	}{
-		Config:    config,
-		Planner:   config.Planner.explicit(),
-		Templates: config.templates,
+		Config:            config,
+		AnthropicListener: config.AnthropicListener,
+		Planner:           config.Planner.explicit(),
+		Templates:         config.templates,
 		Classification: map[string]any{
 			"media_placeholder": policy.MediaPlaceholder,
 			"tool_placeholder":  policy.ToolPlaceholder,
@@ -732,6 +752,10 @@ func (config Config) validatePools(port string) error {
 		models[model.Name] = model
 	}
 
+	if err := config.validateEmbeddingSpaces(models); err != nil {
+		return err
+	}
+
 	groups := make(map[string]bool)
 	ordinaryPools := make(map[string]bool)
 	roles := make(map[string]string)
@@ -758,6 +782,10 @@ func (config Config) validatePools(port string) error {
 			model, ok := models[member.Model]
 			if !ok || seen[member.Model] {
 				return fmt.Errorf("pool %q: unknown or duplicate model %q", group.Name, member.Model)
+			}
+
+			if slices.Contains(model.APIs, EmbeddingsAPI) {
+				return fmt.Errorf("pool %q: embedding model %q belongs in embedding_spaces", group.Name, member.Model)
 			}
 
 			if model.NPU != nil && role != classifierPool {

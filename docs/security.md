@@ -10,7 +10,7 @@ you configure `api_keys`.
 | --- | --- | --- |
 | Editor, SDK or CLI to the inference listener | Listener API key | Client secret storage, prompt, `--api-key-file` or `--api-key-env` |
 | Administrator to the console or local commands | Configured `admin` sign-in | Administrator's browser, prompt or private file |
-| Gateway to a remote model | Provider token | Gateway process environment; put only its variable name in `key_env` |
+| Gateway to a remote model | Provider API key or OAuth bearer token | Environment (`key_env`, API keys only) or the [provider vault](#provider-vault) |
 | Gateway to an encrypted vault | Unlock file or recovery passphrase | Private storage separate from the vault and its backups |
 
 For a shared machine, start with [listener keys](#listener-api-keys), then
@@ -155,6 +155,109 @@ without inference. Explicit `--web`, `--console-only` and `--web-port` flags
 override profile defaults. The web port defaults to 8081. Persistent sign-ins
 default to `session_ttl: 30m`, `challenge_ttl: 5m` and `max_pending: 128`.
 
+## Provider vault
+
+Provider keys are independent of listener and administrator credentials.
+For an existing [named account](configuration.md), replace its `key_env`
+with `vault: true` and configure separate absolute paths. Create the private
+directory first, outside the checkout, with access restricted to the service
+identity. Do not reuse listener or admin files.
+
+```yaml
+provider_vault:
+  vault: 'C:\LLMGW\private\providers.vault'
+  unlock_file: 'C:\LLMGW\private\providers.unlock'
+provider_accounts:
+  team:
+    base_url: https://api.anthropic.com/v1
+    protocol: anthropic-messages
+    vault: true
+default_provider_account: team
+```
+
+Configure the model's matching destination, protocol and `account: team` as
+usual. These local commands require the profile's administrative authorization:
+
+```sh
+llmgw providers init --provider-passphrase
+llmgw providers set team
+```
+
+`init` creates a new encrypted vault without overwriting an existing one.
+With `unlock_file`, the service can unlock unattended. `--provider-passphrase`
+adds a recovery passphrase during initialization or selects that slot when
+opening the vault. Omit `unlock_file` for interactive-only operation. Back up
+the vault separately from the unlock file and protect the recovery passphrase.
+Changing `provider_vault` requires a fresh serve process. `keys` commands
+manage the listener vault only, not provider credentials.
+
+`set` reads the API key without echoing it. For unattended file unlock, use
+`--key-stdin` with a secret manager's redirected output, never a literal key
+in shell arguments. The input is limited by `runtime.console_key_bytes`.
+Repeat `set` to rotate a key. A new request checks the stored credential and
+its binding to the account name, URL, protocol, owner, organization and region.
+Re-enter the credential after changing any of these fields. No credential
+is written to the profile. `llmgw models` stays offline and does not unlock
+the vault; `--discover` requires access to the selected account.
+
+Run `llmgw providers remove team` before deleting the account from the
+profile. This only removes the local copy. Revoke the key at the provider
+separately. Existing in-flight calls and old backups are not invalidated.
+
+### OAuth device sign-in
+
+For an OpenAI-compatible service that documents the [OAuth device grant](https://www.rfc-editor.org/rfc/rfc8628),
+configure an issuer-approved **public client** and explicit scopes. The
+following replaces the example account above; keep the provider vault, match
+the model's `base_url` and `account`, and enable `allow_remote` for remote
+use. These are example addresses, not provider presets.
+
+```yaml
+provider_accounts:
+  team:
+    base_url: https://models.example/v1
+    vault: true
+    oauth:
+      issuer: https://login.example
+      device_endpoint: https://login.example/oauth/device
+      token_endpoint: https://login.example/oauth/token
+      revoke_endpoint: https://login.example/oauth/revoke
+      client_id: registered-public-client
+      scopes: [models:read, offline_access]
+```
+
+Use the provider's actual URLs and scope names. No discovery, client secret,
+browser launch or sign-in happens automatically. The device, token, optional
+revocation and returned verification URLs must share the issuer's origin.
+URLs cannot contain credentials, query strings or fragments. Both the
+issuer and inference endpoint require HTTPS except on loopback. Redirects
+are rejected. These settings do not enable OAuth for Claude or Gemini.
+
+After `providers init`, run `llmgw providers login team`. Check the displayed
+URL, then enter the one-time user code **only at that issuer**. The code is
+printed to standard error; keep it out of logs. Do not paste credentials into
+the CLI. The issuer must return an expiring Bearer token. If it reports
+granted scopes they must match the configured set. Changing OAuth settings
+requires fresh sign-in. Failed sign-in does not replace the previous grant.
+
+Startup and status stay offline. Once access expires, the next authorized
+use attempts renewal if the issuer supplied a refresh token. Rotated tokens
+are saved in the encrypted vault. The separate `.oauth.lock` file coordinates
+renewal and revocation across processes. `runtime.request_timeout` limits
+each sign-in, renewal or revocation; `runtime.reply_bytes` bounds replies.
+An expired nonrenewable grant or an issuer's `invalid_grant` requires new
+sign-in. Transient renewal failures do not switch to another paid account.
+Administrative status includes `access_expires_at` and `renewable`; account
+`expires_at` and `disabled` still take precedence.
+
+With `revoke_endpoint` configured, `llmgw providers revoke team` requests
+[revocation](https://www.rfc-editor.org/rfc/rfc7009) of the refresh token, or
+the access token when no refresh token exists. HTTP 200 removes the matching
+local grant. A failed request keeps it for retry. The issuer decides whether
+revoking the refresh token also invalidates outstanding access tokens.
+Without a revocation endpoint, revoke directly at the provider and use
+`llmgw providers remove team` to forget the local grant.
+
 ## Listener API keys
 
 ### Initialize a listener vault
@@ -197,7 +300,126 @@ duration wins. Changing the default does not change existing expirations,
 including during rotation. Both the setting and `--duration` accept
 [durations](configuration.md#sizes-and-times) of at least one second, or `forever` for a key that does
 not expire. `list` shows names, creation times, lifetimes, expirations and
-status, never tokens. Clients can list their own keys but cannot change them.
+status, never tokens. Clients can list their own keys when permitted but
+cannot change them.
+
+### Listener permissions
+
+Omit `listener_access` for the existing listener behavior. Adding it requires
+`api_keys` and switches the listener to **deny by default**. An empty policy
+grants no access. Only verified, case-sensitive usernames receive scopes.
+Unassigned keys, unlisted users, request headers and the API `user` field
+cannot confer access. Unknown or duplicate scopes fail profile validation.
+Restart the listener to apply policy changes. No listener scope grants
+administrative access or changes provider-account eligibility.
+
+```yaml
+listener_access:
+  users:
+    alice: [models:read, chat, progress:read, workflows:run, workflows:write]
+    indexer: [models:read, embeddings]
+    monitor: [status:read]
+  limits:
+    alice: {requests: 30, window: 1m}
+    indexer: {requests: 10, window: 5s}
+```
+
+| Scope | Permitted operation |
+| --- | --- |
+| `chat` | Chat, Responses, optional Messages and Messages token counts. Without `workflows:run`, use direct inference only. |
+| `embeddings` | Embed inputs in an accessible space. |
+| `models:read` | Model list and detail. Embedding aliases also require `embeddings`. |
+| `agent-cards:read` | Read explicitly [published agent descriptions](clients.md#native-agent-cards) on direct loopback, subject to each agent's allowlist. No A2A operations. |
+| `research:read` | List permitted [research sources](clients.md#registered-research-pages) and explicitly fetch their fixed public HTTPS pages. Requires per-source membership. No arbitrary URLs or automated use. |
+| `status:read` | Listener status, not administrative information. |
+| `health:read` | Enable and query [local health probes](operations.md#local-health-probes). Status codes only, without `status:read`, provider access or administration. |
+| `progress:read` | This key's progress stream and run snapshots. |
+| `cache:read` | This key's cache inventory and permitted previews. |
+| `keys:read` | This username's key metadata. |
+| `workflows:run` | With `chat`, allow workflow selection, listing and planner continuations. Existing sharing checks still apply. |
+| `workflows:write` | Edit owned personal workflows. Conversational creation also requires `chat` and `workflows:run`. |
+| `approvals:decide` | Review and decide a [sharing proposal](workflows.md#independent-sharing-approval) from a different username when the gate is enabled. |
+| `sessions:read` | List, search and read owned [private sessions](sessions.md) when enabled. |
+| `sessions:write` | With `sessions:read`, manage private sessions. Sending a text turn also requires `chat`. |
+| `sessions:share` | With read and write access, propose and apply independently approved [read-only snapshots](sessions.md#read-only-snapshots). |
+| `sessions:detach` | With session read, write and chat, explicitly request a [bounded send after disconnect](sessions.md#detached-turns). |
+| `sessions:transfer` | With read, export an [encrypted conversation](sessions.md#encrypted-transfers); import also needs write and the original vault and owner link. |
+| `sessions:delegate` | With read, write, chat and detach, explicitly start an [isolated child task](sessions.md#delegated-tasks) on an allowed agent. |
+| `memory:read` | List, search and read the owner's [private notes](sessions.md#private-notes) when enabled. Does not grant conversation access. |
+| `memory:write` | With `memory:read`, explicitly create, replace or delete the owner's notes. |
+| `reminders:read` | Read the owner's [private reminders](sessions.md#private-reminders) and due inbox over a direct local native connection. |
+| `reminders:write` | With `reminders:read`, create, acknowledge or delete the owner's one-time reminders. |
+| `attachments:read` | List metadata and explicitly retrieve the owner's [private text attachments](sessions.md#private-text-attachments) over direct loopback. |
+| `attachments:write` | With `attachments:read`, upload immutable text or conditionally delete one attachment. No filesystem or session access. |
+| `control:read` | With `sessions:read`, observe [one owned session](sessions.md#local-live-control) from a direct loopback WebSocket client. No administrator operations. |
+| `notifications:pair` | Issue, list and revoke [local notification pairings](clients.md#notification-pairing) for this exact listener key. |
+| `notifications:send` | Send explicit text only to a paired client of the same key. No automatic sends or other device capabilities. |
+| `webchat:login` | With `sessions:read`, request a [one-time WebChat sign-in](clients.md#webchat). Creating sessions or changing drafts additionally requires `sessions:write`; sending also requires `chat`. |
+| `tools:read` | List, search and describe only [registered WASI tools](configuration.md#managed-wasi-tools) that explicitly allow this username. |
+| `tools:invoke` | With `tools:read` and the individual tool allowlist, make a direct local [text filter call](clients.md#managed-tools). No model or WebChat access. |
+| `mcp:read` | With `tools:read` and each tool's allowlist, read only [MCP catalog resources](clients.md#mcp-resources) over stateless loopback HTTP. No tool execution through MCP. |
+
+Invalid credentials return HTTP 401. Valid credentials without permission
+return 403. An optional rolling limit applies across all of a user's keys
+on this listener. Each admitted generation, embedding or token-count request
+counts once, even if its payload fails validation. Reads, progress and
+workflow edits do not consume the allowance. Excess requests return 429
+and `Retry-After` in seconds without extending the window. Limits are held
+in memory and reset on a fresh server process. Omit a user's limit to leave
+their request rate unrestricted.
+
+### Notification grants
+
+Treat one-use codes and receive grants as temporary secrets. The process
+holds their digests and pending text in memory, not in assistant backups.
+An inbox grant permits only polling and acknowledgment for one client.
+It is not a listener key, WebChat login or device-wide credential. The
+original key is rechecked before delivery and acknowledgment. Expired or
+revoked entries are pruned on access; a drain or shutdown clears the hub.
+No permissions for files, models, remote access or device control follow
+from pairing.
+
+### Offline browser isolation
+
+The [HTML preview](clients.md#offline-html-preview) is a local CLI operation.
+Node, Playwright and its matching browser are trusted executable dependencies.
+Only use a package directory that you control, never one selected by a page
+or an untrusted project. A package name check is not a signature check.
+
+The command passes HTML bytes on stdin rather than navigating to a file URL.
+It launches sandboxed Chromium with a fresh temporary profile, no existing
+tabs, no remote attachment and no inherited gateway credentials. Page scripts,
+service workers and downloads are disabled. An offline context aborts requests;
+only static presentation elements and selected attributes are copied from
+a detached document to a blank page under a restrictive content policy.
+The command closes the browser and removes the temporary working directory.
+
+No listener permission enables previews. There is no WebChat, agent or tool
+entry point. Rendered text remains untrusted and may include sensitive content.
+This policy limits the page, not a malicious browser installation or the
+total memory used by the browser process.
+
+### WebChat sign-in
+
+Only a direct, non-browser listener client can request a code with an empty
+`POST /v1/webchat/code` and its bearer key. The separate browser origin accepts
+`Authorization: Code ...` on `POST /v1/login` and returns a temporary bearer
+grant, not a listener key. Keep codes private: whoever redeems one first
+gets that grant. The listener does not accept browser grants.
+
+Both lifetimes are capped by the issuing key's expiry. Codes and grants are
+process-local and cleared on profile drain or shutdown. Browser requests
+recheck the original active key and owner link. Rotation or revocation
+invalidates access even when the owner has other keys. Sign-out sends
+`POST /v1/logout` and clears the tab. Closing a tab alone may leave a server
+grant occupying capacity until expiry.
+
+Use only the configured loopback URL. Forwarded requests are rejected;
+mutations require the exact browser origin. There is no shared sign-in cookie.
+The page keeps only the grant and expiry in `sessionStorage`. The non-secret
+theme preference uses `localStorage` separately. The browser surface excludes
+admin operations, attachments, notes, listener credentials, tools, live control, task
+management, detached sends, sharing and exports regardless of key privileges.
 
 ### Manage keys and unlock slots
 
@@ -208,15 +430,20 @@ rekeying changes how the service unlocks the vault.
 ```powershell
 .\llmgw.exe -c $pool keys create laptop --user alice --duration 30d
 .\llmgw.exe -c $pool keys create vscode --user bob --duration 90d
-.\llmgw.exe -c $pool keys rotate vscode --user alice  # new token, same identity and expiry
+.\llmgw.exe -c $pool keys rotate vscode --user alice  # fresh key identity, same owner and expiry
 .\llmgw.exe -c $pool keys delete laptop --user alice  # revoke; recreating starts fresh
 .\llmgw.exe -c $pool keys rekey file                  # replace the service unlock file
 .\llmgw.exe -c $pool keys rekey passphrase            # replace the recovery passphrase
 .\llmgw.exe -c $pool keys remove-slot passphrase      # requires a working file slot
 ```
 
-Changes apply to the next request, not an already running stream. Expired keys
-remain listed until deleted. Missing or corrupt vaults fail closed. The shell
+Rotation keeps the username, key name, creation time and expiration, but
+issues a fresh internal key ID. Username-owned workflows, permissions and
+request allowances remain. The new key cannot inherit the old key's private
+handoffs, checkpoints, progress, cache namespace, history or worker affinity.
+This applies even without `listener_access`. Rotation does not erase stored
+records or cancel in-flight inference. Progress streams recheck credentials.
+Expired keys remain listed until deleted. Missing or corrupt vaults fail closed. The shell
 commands `cli`, `status` and `cache` prompt privately or read one listener
 token from `--api-key-file PATH` (a UTF-8 file, not the vault unlock file) or
 `--api-key-env NAME`. The flags are mutually exclusive. Pass the variable's
@@ -229,7 +456,8 @@ file. The standalone `npu` adapter is separate from this listener.
 
 ### List your own keys
 
-Send `GET /v1/keys` with any active bearer token over HTTPS (or loopback).
+Send `GET /v1/keys` with an active bearer token over HTTPS (or loopback).
+With a listener policy enabled, the username needs `keys:read`.
 The server derives the username only from the authenticated key. All active
 and expired keys for that owner are returned in `data`, with `username`,
 `name`, `created`, `duration`, `status` and, for expiring keys, `expires`.

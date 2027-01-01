@@ -1,30 +1,8 @@
+//go:build windows
+
 package apikey
 
-import (
-	"errors"
-	"os"
-	"time"
-
-	"golang.org/x/sys/windows"
-)
-
-func (config Config) replaceFile(source, destination string) error {
-	deadline := time.Now().Add(time.Duration(config.RetryWindow))
-	maximum := time.Duration(config.MaxDelay)
-	for delay := time.Duration(config.FirstDelay); ; delay += min(delay, maximum-delay) {
-		err := os.Rename(source, destination)
-		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
-			return err
-		}
-
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return err
-		}
-
-		time.Sleep(min(delay, remaining))
-	}
-}
+import "golang.org/x/sys/windows"
 
 func restrictFile(path string) error {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()

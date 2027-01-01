@@ -67,9 +67,13 @@ func promptReformat(prompt string) string {
 }
 
 type promptMessages struct {
-	QuotaMessage   string          `json:"quota_message"`
-	Router         WorkflowRouting `json:"router"`
-	Classification struct {
+	QuotaMessage      string          `json:"quota_message"`
+	ProbePrompt       string          `json:"probe_prompt"`
+	ProbeToolPrompt   string          `json:"probe_tool_prompt"`
+	ProbeSchemaPrompt string          `json:"probe_schema_prompt"`
+	ReadMatches       string          `json:"read_matches"`
+	Router            WorkflowRouting `json:"router"`
+	Classification    struct {
 		ClassificationPolicy
 		FallbackDescriptions map[Workload]string `json:"fallback_descriptions"`
 		Examples             []struct {

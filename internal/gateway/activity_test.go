@@ -81,6 +81,13 @@ func TestBillableTokens(t *testing.T) {
 		{`{"usage":{"prompt_tokens":100,"completion_tokens":14,"prompt_tokens_details":{"cached_tokens":75,"cache_write_tokens":10,"cache_write_tokens_12h":5}}}`, costTokens{input: 10, cached: 75, writes: 10, writes12h: 5, output: 14}},
 		{`{"type":"response.completed","response":{"usage":{"input_tokens":120,"output_tokens":30,"input_tokens_details":{"cached_tokens":40},"output_tokens_details":{"reasoning_tokens":20}}}}`, costTokens{input: 80, cached: 40, output: 30}},
 		{`{"usage":{"input_tokens":120,"output_tokens":30}}`, costTokens{input: 120, output: 30}},
+		{`{"usage":{"prompt_tokens":10,"completion_tokens":2,"cached_tokens":4}}`, costTokens{input: 6, cached: 4, output: 2}},
+		{`{"usage":{"prompt_tokens":10,"cached_tokens":4,"prompt_tokens_details":{"cached_tokens":3}}}`, costTokens{input: 7, cached: 3}},
+		{`{"usage":{"prompt_tokens":10,"cached_tokens":4,"prompt_tokens_details":{"cache_write_tokens":1}}}`, costTokens{input: 5, cached: 4, writes: 1}},
+		{`{"usage":{"prompt_tokens":10,"cached_tokens":11}}`, costTokens{}},
+		{`{"usage":{"prompt_tokens":10,"cached_tokens":-1}}`, costTokens{}},
+		{`{"usage":{"prompt_tokens":10,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":6,"prompt_tokens_details":{"cached_tokens":4}}}`, costTokens{input: 6, cached: 4}},
+		{`{"usage":{"prompt_tokens":10,"prompt_cache_hit_tokens":11}}`, costTokens{}},
 		{`{"usage":{"input_tokens":10,"input_tokens_details":{"cached_tokens":9,"cache_write_tokens":2}}}`, costTokens{}},
 		{`{"usage":{"input_tokens":10,"output_tokens":-1}}`, costTokens{}},
 		{`{}`, costTokens{}},
@@ -128,6 +135,27 @@ func TestActivityMetrics(t *testing.T) {
 				`data: {"choices":[{"delta":{"reasoning":"private"}}]}` + "\n\n" +
 				`data: {"usage":{"prompt_tokens":35,"completion_tokens":18},"timings":{"prompt_per_second":200.25,"predicted_per_second":41.8}}` + "\n\ndata: [DONE]\n\n",
 			want: []string{"first_output=", "in=35 out=18 avg_out=", "prefill=200.2tok/s decode=41.8tok/s"},
+		},
+		{
+			name:      "groq final usage",
+			streaming: true,
+			data: `data: {"choices":[{"delta":{"content":"private"}}]}` + "\n\n" +
+				`data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":null,"x_groq":{"id":"private","usage":{"prompt_tokens":17,"completion_tokens":4}}}` + "\n\ndata: [DONE]\n\n",
+			want: []string{"first_output=", "in=17 out=4 avg_out="},
+		},
+		{
+			name:      "groq interrupted after output",
+			streaming: true,
+			data: `data: {"choices":[{"delta":{"content":"private"}}]}` + "\n\n" +
+				`data: {"choices":[{"delta":{},"finish_reason":"stop"}],"x_groq":{"error":"private"}}` + "\n\ndata: [DONE]\n\n",
+			want: []string{"failed", "stage=stream_error"},
+		},
+		{
+			name:      "standard usage before groq metadata",
+			streaming: true,
+			data: `data: {"usage":{"prompt_tokens":9,"completion_tokens":2}}` + "\n\n" +
+				`data: {"x_groq":{"usage":{"prompt_tokens":17,"completion_tokens":4}}}` + "\n\ndata: [DONE]\n\n",
+			want: []string{"in=9 out=2 avg_out="},
 		},
 		{
 			name:      "responses",

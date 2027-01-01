@@ -20,6 +20,7 @@ import (
 
 	"github.com/awnumar/memguard"
 	"github.com/gofrs/flock"
+	"github.com/heucuva/llmgw/internal/fileops"
 	"github.com/heucuva/llmgw/internal/units"
 	"golang.org/x/crypto/argon2"
 )
@@ -43,16 +44,20 @@ type Config struct {
 	MaxDelay        units.Duration `json:"max_delay,omitempty"`
 }
 
+func (config Config) replaceRetry() fileops.Retry {
+	return fileops.Retry{
+		Window:     time.Duration(config.RetryWindow),
+		FirstDelay: time.Duration(config.FirstDelay),
+		MaxDelay:   time.Duration(config.MaxDelay),
+	}
+}
+
 func (config Config) WithDefaults() Config {
-	const (
-		retryWindow = 2 * time.Second
-		firstDelay  = 10 * time.Millisecond
-		maxDelay    = 160 * time.Millisecond
-	)
+	retry := config.replaceRetry().WithDefaults()
 	config.DefaultDuration = cmp.Or(config.DefaultDuration, DefaultDuration)
-	config.RetryWindow = cmp.Or(config.RetryWindow, units.Duration(retryWindow))
-	config.FirstDelay = cmp.Or(config.FirstDelay, units.Duration(firstDelay))
-	config.MaxDelay = cmp.Or(config.MaxDelay, units.Duration(maxDelay))
+	config.RetryWindow = units.Duration(retry.Window)
+	config.FirstDelay = units.Duration(retry.FirstDelay)
+	config.MaxDelay = units.Duration(retry.MaxDelay)
 	return config
 }
 
@@ -76,7 +81,7 @@ func (config Config) Validate() error {
 		return fmt.Errorf("api_keys.default_duration: %w", err)
 	}
 
-	if min(config.RetryWindow, config.FirstDelay, config.MaxDelay) <= 0 || config.FirstDelay > config.MaxDelay {
+	if !config.replaceRetry().Valid() {
 		return errors.New("api_keys replacement delays must be positive and first_delay <= max_delay")
 	}
 
@@ -84,8 +89,10 @@ func (config Config) Validate() error {
 		return errors.New("api_keys requires an absolute vault path and an absolute unlock_file if configured")
 	}
 
-	if strings.EqualFold(filepath.Clean(config.UnlockFile), filepath.Clean(config.Vault)) || strings.EqualFold(filepath.Clean(config.UnlockFile), filepath.Clean(config.Vault)+".lock") {
-		return errors.New("api_keys.unlock_file must be separate from the vault and its lock")
+	for _, path := range []string{config.Vault, config.Vault + ".lock", config.OwnerPath()} {
+		if strings.EqualFold(filepath.Clean(config.UnlockFile), filepath.Clean(path)) {
+			return errors.New("api_keys.unlock_file must be separate from the vault, lock and owner records")
+		}
 	}
 
 	return nil
@@ -138,7 +145,7 @@ func (config Config) atomicWrite(path string, data []byte, replace bool) error {
 		return os.Link(file.Name(), path)
 	}
 
-	return config.WithDefaults().replaceFile(file.Name(), path)
+	return config.replaceRetry().Rename(file.Name(), path)
 }
 
 func (doc *document) dataPurpose() string {
@@ -342,6 +349,10 @@ func (doc *document) setFile(config Config, key []byte) error {
 }
 
 func (config Config) Init(passphrase []byte) error {
+	return config.initialize(passphrase, (*document).dataPurpose)
+}
+
+func (config Config) initialize(passphrase []byte, purpose func(*document) string) error {
 	return config.locked(true, func() error {
 		if _, err := os.Lstat(config.Vault); !errors.Is(err, os.ErrNotExist) {
 			return errors.New("vault already exists or cannot be checked")
@@ -351,7 +362,7 @@ func (config Config) Init(passphrase []byte) error {
 		rand.Read(key)
 		defer clear(key)
 		doc := document{Version: CurrentVersion}
-		data, err := seal(key, []byte("[]"), doc.dataPurpose())
+		data, err := seal(key, []byte("[]"), purpose(&doc))
 		if err != nil {
 			return err
 		}
@@ -374,6 +385,10 @@ func (config Config) Init(passphrase []byte) error {
 }
 
 func (config Config) Open(passphrase []byte) (*Store, error) {
+	return config.open(passphrase, (*document).validateRecords)
+}
+
+func (config Config) open(passphrase []byte, validate func(*document, []byte) error) (*Store, error) {
 	store := &Store{config: config}
 	err := config.locked(false, func() error {
 		doc, err := config.read()
@@ -387,7 +402,7 @@ func (config Config) Open(passphrase []byte) (*Store, error) {
 		}
 
 		defer clear(key)
-		if err := doc.validateRecords(key); err != nil {
+		if err := validate(doc, key); err != nil {
 			return err
 		}
 
@@ -410,6 +425,16 @@ func (store *Store) WorkflowCipher() (cipher.AEAD, error) {
 }
 
 func (store *Store) WorkflowDefinitions(write bool, visit func([]byte) ([]byte, error)) error {
+	return store.workflowDefinitions(write, func(data []byte, entries []Entry) ([]byte, error) {
+		return visit(data)
+	}, false)
+}
+
+func (store *Store) EditWorkflowDefinitions(visit func([]byte, []Entry) ([]byte, error)) error {
+	return store.workflowDefinitions(true, visit, true)
+}
+
+func (store *Store) workflowDefinitions(write bool, visit func([]byte, []Entry) ([]byte, error), includeEntries bool) error {
 	const purpose = "llmgw/workflow-definitions/v1"
 	return store.config.locked(write, func() error {
 		box, err := store.deriveCipher(purpose)
@@ -431,7 +456,32 @@ func (store *Store) WorkflowDefinitions(write bool, visit func([]byte) ([]byte, 
 			return err
 		}
 
-		next, err := visit(plain)
+		var entries []Entry
+		if includeEntries {
+			doc, err := store.config.read()
+			if err != nil {
+				return err
+			}
+
+			key, err := store.key.Open()
+			if err != nil {
+				return err
+			}
+
+			records, err := doc.readRecords(key.Bytes())
+			key.Destroy()
+			if err != nil {
+				return err
+			}
+
+			for _, row := range records {
+				entries = append(entries, row.Entry)
+			}
+
+			clearRecords(records)
+		}
+
+		next, err := visit(plain, entries)
 		if err != nil || !write {
 			return err
 		}
@@ -463,7 +513,11 @@ func (store *Store) deriveCipher(purpose string) (cipher.AEAD, error) {
 }
 
 func (store *Store) access(write bool, run func(*document, []byte) error) error {
-	return store.config.locked(write, func() error {
+	return store.lockedAccess(write, write, run)
+}
+
+func (store *Store) lockedAccess(exclusive, write bool, run func(*document, []byte) error) error {
+	return store.config.locked(exclusive, func() error {
 		doc, err := store.config.read()
 		if err != nil {
 			return err
@@ -565,8 +619,12 @@ func (store *Store) Upgrade() (string, error) {
 }
 
 func (store *Store) Slot(slot string, passphrase []byte, remove bool) error {
+	return store.slot(slot, passphrase, remove, (*document).validateRecords)
+}
+
+func (store *Store) slot(slot string, passphrase []byte, remove bool, validate func(*document, []byte) error) error {
 	return store.access(true, func(doc *document, key []byte) error {
-		if err := doc.validateRecords(key); err != nil {
+		if err := validate(doc, key); err != nil {
 			return err
 		}
 

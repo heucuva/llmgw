@@ -56,6 +56,10 @@ func (workers *pool) workflowModels() []WorkflowModel {
 	for _, group := range workers.ordinary {
 		for _, entry := range group.slots {
 			worker := entry.worker
+			if !worker.accountAllowed("") {
+				continue
+			}
+
 			api := worker.planningAPI
 			if !slices.Contains(worker.APIs, api) {
 				if len(worker.APIs) == 0 {
@@ -82,6 +86,7 @@ func (model WorkflowModel) Query(ctx context.Context, prompt string) (WorkflowRe
 		return reply, errors.New("workflow prompt exceeds runtime.request_bytes")
 	}
 
+	workers.accounts.refresh()
 	facts := requestFacts{API: model.api}
 	worker, release, err := workers.waitForSlot(ctx, facts, reservationMode{}, func(now time.Time) (*workerGroup, int, error) {
 		index, err := model.group.selectWorker(model.api, requirements{}, now, "", map[string]bool{model.Name: true})
@@ -105,17 +110,23 @@ func (model WorkflowModel) Query(ctx context.Context, prompt string) (WorkflowRe
 	}
 
 	if _, err := worker.limitTokens(ctx, model.api, body); err != nil {
+		if errors.Is(err, errInsufficientQuota) {
+			workers.coolQuota(worker.Name)
+		}
+
 		return reply, err
 	}
 
 	var result struct {
 		Usage struct {
-			Prompt        *int          `json:"prompt_tokens"`
-			Completion    *int          `json:"completion_tokens"`
-			Input         *int          `json:"input_tokens"`
-			Output        *int          `json:"output_tokens"`
-			PromptDetails *inputDetails `json:"prompt_tokens_details"`
-			InputDetails  *inputDetails `json:"input_tokens_details"`
+			Prompt          *int          `json:"prompt_tokens"`
+			Completion      *int          `json:"completion_tokens"`
+			CachedTokens    int64         `json:"cached_tokens"`
+			PromptCacheHits int64         `json:"prompt_cache_hit_tokens"`
+			Input           *int          `json:"input_tokens"`
+			Output          *int          `json:"output_tokens"`
+			PromptDetails   *inputDetails `json:"prompt_tokens_details"`
+			InputDetails    *inputDetails `json:"input_tokens_details"`
 		}
 		Status  string
 		Choices []struct {
@@ -136,7 +147,12 @@ func (model WorkflowModel) Query(ctx context.Context, prompt string) (WorkflowRe
 
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return reply, fmt.Errorf("worker returned HTTP %d", response.StatusCode)
+		err := worker.upstreamFailure(model.api, response, fmt.Errorf("worker returned HTTP %d", response.StatusCode))
+		if errors.Is(err, errInsufficientQuota) {
+			workers.coolQuota(worker.Name)
+		}
+
+		return reply, err
 	}
 
 	limit := int64(workers.runtime.ReplyBytes)
@@ -153,9 +169,11 @@ func (model WorkflowModel) Query(ctx context.Context, prompt string) (WorkflowRe
 	if input != nil && output != nil && *input >= 0 && *output >= 0 {
 		reply.Input, reply.Output, reply.Usage = *input, *output, true
 		usage = &tokenUsage{
-			InputTokens:  *input,
-			OutputTokens: *output,
-			InputDetails: cmp.Or(result.Usage.PromptDetails, result.Usage.InputDetails),
+			InputTokens:     *input,
+			OutputTokens:    *output,
+			CachedTokens:    result.Usage.CachedTokens,
+			PromptCacheHits: result.Usage.PromptCacheHits,
+			InputDetails:    cmp.Or(result.Usage.PromptDetails, result.Usage.InputDetails),
 		}
 	}
 

@@ -251,6 +251,10 @@ func (s *session) candidates() []gateway.Model {
 
 	var models []gateway.Model
 	for _, model := range s.Config.Models {
+		if slices.Contains(model.APIs, gateway.EmbeddingsAPI) {
+			continue
+		}
+
 		if !reserved[model.Name] && !model.Disabled && model.NPU == nil && len(model.Specialties) == 0 && (!model.Remote || s.Config.AllowRemote) {
 			models = append(models, model)
 		}
@@ -436,7 +440,11 @@ func (s *session) mapPools(policy string) error {
 
 		eligible := slices.Clone(models)
 		eligible = slices.DeleteFunc(eligible, func(model gateway.Model) bool {
-			if pin != "" && model.Name != pin || name == "planner" && model.DisableChatTools && model.PlanningAPI != gateway.ResponsesAPI {
+			if pin != "" && model.Name != pin {
+				return true
+			}
+
+			if name == "planner" && (model.HostedDeployment() || model.DisableChatTools && model.PlanningAPI != gateway.ResponsesAPI) {
 				return true
 			}
 

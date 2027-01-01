@@ -3,6 +3,8 @@ package cmd
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,6 +17,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,7 +29,477 @@ import (
 	"github.com/heucuva/llmgw/internal/gateway"
 	"github.com/heucuva/llmgw/internal/npu"
 	"github.com/heucuva/llmgw/internal/units"
+	"github.com/heucuva/llmgw/internal/workflow"
 )
+
+func TestDiagnosticsCheck(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "private-profile.json")
+	config := gateway.DefaultConfig()
+	save := func() {
+		t.Helper()
+		if err := config.Save(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(success bool, flags ...string) policyReport {
+		t.Helper()
+		root := newRoot()
+		root.SetArgs(append([]string{"diagnostics", "check", path}, flags...))
+		var output, diagnostics strings.Builder
+		root.SetOut(&output)
+		root.SetErr(&diagnostics)
+		err := root.ExecuteContext(t.Context())
+		if (err == nil) != success || err != nil && strings.Contains(err.Error(), "private-") || diagnostics.Len() != 0 {
+			t.Fatal("unexpected diagnostic result or identifying error")
+		}
+
+		var report policyReport
+		if json.Unmarshal([]byte(output.String()), &report) != nil || strings.Contains(output.String(), "private-") ||
+			strings.Contains(output.String(), "789123") || strings.Contains(output.String(), filepath.Base(dir)) {
+			t.Fatal("expected redacted policy JSON")
+		}
+
+		if report.Passed+report.Errors+report.Warnings+report.Skipped != len(report.Checks) {
+			t.Fatal("policy totals do not match findings")
+		}
+
+		return report
+	}
+	if report := run(false); report.Checks["profile"] != "missing" || report.Errors != 1 {
+		t.Fatal("missing profile not reported")
+	}
+
+	save()
+	defaults := run(true)
+	if defaults.Warnings != 2 || defaults.Skipped != 2 || defaults.Checks["listener_authentication"] != "warning" ||
+		defaults.Checks["persistent_admin"] != "warning" || !reflect.DeepEqual(defaults, run(false, "--strict")) {
+		t.Fatalf("unexpected default policy report: %+v", defaults)
+	}
+
+	config.APIKeys = &apikey.Config{Vault: filepath.Join(dir, "private-keys")}
+	config.Admin = &adminauth.Config{Mode: adminauth.RSA, PublicKey: filepath.Join(dir, "private-admin")}
+	save()
+	if report := run(true); report.Warnings != 1 || report.Checks["listener_scopes"] != "warning" {
+		t.Fatal("expected unscoped key warning")
+	}
+
+	config.ListenerAccess = &gateway.ListenerAccess{Users: map[string][]string{"private-monitor": {"health:read"}}}
+	save()
+	if report := run(true, "--strict"); report.Skipped != 1 || report.Checks["inference_limits"] != "not_applicable" {
+		t.Fatal("health-only access should not require inference limits")
+	}
+
+	access := config.ListenerAccess
+	access.Users["private-user"] = []string{"chat", "embeddings"}
+	access.Users["private-indexer"] = []string{"embeddings"}
+	access.Limits = map[string]gateway.ListenerLimit{"private-user": {Requests: 789123, Window: units.Duration(time.Minute)}}
+	save()
+	if report := run(false, "--strict"); report.Warnings != 1 || report.Checks["inference_limits"] != "warning" {
+		t.Fatal("missing embedding user limit not reported")
+	}
+
+	access.Limits["private-indexer"] = access.Limits["private-user"]
+	path = filepath.Join(dir, "private-profile.yaml")
+	save()
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if report := run(true, "--strict"); report.Passed != 5 {
+		t.Fatalf("unexpected strict policy report: %+v", report)
+	}
+
+	if after, err := os.ReadFile(path); err != nil || !slices.Equal(before, after) {
+		t.Fatal("diagnostic check modified profile")
+	}
+
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 2 {
+		t.Fatal("diagnostic check created files")
+	}
+
+	if report := run(false, "--profile-bytes", "1"); report.Checks["profile"] != "unavailable" || len(report.Checks) != 1 {
+		t.Fatal("expected bounded profile read")
+	}
+
+	if err := os.WriteFile(path, []byte("listen: private-invalid\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if report := run(false); report.Checks["profile"] != "invalid" || len(report.Checks) != 1 {
+		t.Fatal("invalid profile had policy findings")
+	}
+}
+
+func TestRecoveryInventory(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "private-profile.yaml")
+	config := gateway.DefaultConfig()
+	config.APIKeys = &apikey.Config{Vault: filepath.Join(dir, "private-listener"), UnlockFile: filepath.Join(dir, "private-unlock")}
+	config.ProviderVault = &apikey.Config{Vault: filepath.Join(dir, "private-provider")}
+	config.AssistantVault = &apikey.Config{Vault: filepath.Join(dir, "private-assistant")}
+	config.ListenerAccess = &gateway.ListenerAccess{Users: map[string][]string{"private-user": {"sessions:read"}}}
+	config.Sessions = &gateway.SessionPolicy{IdleTTL: units.Duration(time.Hour), QuotaBytes: 4096}
+	config.Admin = &adminauth.Config{Mode: adminauth.Vault, Vault: &apikey.Config{Vault: filepath.Join(dir, "private-admin")}}
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(success bool, args ...string) recoveryInventory {
+		t.Helper()
+		root := newRoot()
+		var output, diagnostics strings.Builder
+		root.SetArgs(append([]string{"recovery", "inventory"}, args...))
+		root.SetOut(&output)
+		root.SetErr(&diagnostics)
+		root.SetIn(strings.NewReader(""))
+		err := root.ExecuteContext(t.Context())
+		if (err == nil) != success {
+			t.Fatalf("unexpected inventory exit: %v", err)
+		}
+
+		combined := output.String() + diagnostics.String()
+		if err != nil {
+			combined += err.Error()
+		}
+
+		if strings.Contains(combined, "private-") || strings.Contains(combined, filepath.Base(dir)) {
+			t.Fatal("inventory leaked profile or path data")
+		}
+
+		var report recoveryInventory
+		if json.Unmarshal([]byte(output.String()), &report) != nil {
+			t.Fatal("expected a JSON inventory")
+		}
+
+		return report
+	}
+	missing := run(false, path)
+	if missing.Gaps != 7 || missing.Present != 1 || missing.External != 3 || missing.Components["listener_owners"] != "missing" || missing.Components["assistant_state"] != "missing" {
+		t.Fatalf("unexpected missing inventory: %+v", missing)
+	}
+
+	for _, file := range []string{
+		config.APIKeys.Vault, config.APIKeys.OwnerPath(), config.APIKeys.UnlockFile, config.ProviderVault.Vault,
+		config.AssistantVault.Vault, config.AssistantVault.AssistantStatePath(), config.Admin.Vault.Vault,
+	} {
+		if err := os.WriteFile(file, []byte("private-not-a-vault"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	report := run(true, path)
+	if report.Gaps != 0 || report.Present != 8 || report.External != 3 || report.Components["provider_passphrase"] != "external" {
+		t.Fatalf("unexpected presence inventory: %+v", report)
+	}
+
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 8 {
+		t.Fatal("inventory created unexpected files")
+	}
+
+	if report := run(false, path, "--profile-bytes", "1"); report.Gaps != 1 || len(report.Components) != 1 {
+		t.Fatal("oversized profile was inspected")
+	}
+
+	if report := run(false, filepath.Join(dir, "private-absent.yaml")); report.Components["profile"] != "missing" {
+		t.Fatal("missing profile was not reported")
+	}
+
+	if report := run(false, dir); report.Components["profile"] != "unavailable" {
+		t.Fatal("directory accepted as a profile")
+	}
+
+	if err := os.WriteFile(path, []byte(`listen: private-invalid-address`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if report := run(false, path); report.Components["profile"] != "invalid" || len(report.Components) != 1 {
+		t.Fatal("invalid profile dependencies were reported")
+	}
+
+	config.Sessions = nil
+	config.Admin = &adminauth.Config{
+		Mode: adminauth.RSA, PublicKey: filepath.Join(dir, "private-key.pem"),
+		PasskeysFile: filepath.Join(dir, "private-passkeys.json"), ConsoleSettingsFile: filepath.Join(dir, "private-ui.json"),
+		OIDC: &adminauth.Provider{
+			Issuer: "https://private-issuer.invalid", ClientID: "private-client", Subjects: []string{"private-subject"}, SecretEnv: "private-env",
+		},
+	}
+	path = filepath.Join(dir, "private-profile.json")
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	report = run(false, path)
+	if report.Gaps != 3 || report.External != 4 || report.Components["admin_private_key"] != "external" ||
+		report.Components["admin_oidc"] != "external" || report.Components["assistant_state"] != "present" {
+		t.Fatalf("unexpected admin or disabled session inventory: %+v", report)
+	}
+
+	for _, args := range [][]string{
+		nil, {path, path}, {path, "--config", path}, {path, "--admin-key-file", path}, {path, "--admin-browser"},
+		{path, "--admin-passphrase"}, {path, "--assistant-passphrase"}, {path, "--provider-passphrase"}, {path, "--profile-bytes", "private-value"},
+	} {
+		root := newRoot()
+		var output strings.Builder
+		root.SetArgs(append([]string{"recovery", "inventory"}, args...))
+		root.SetOut(&output)
+		root.SetErr(&output)
+		if err := root.ExecuteContext(t.Context()); err == nil || strings.Contains(err.Error(), "private-") || output.Len() != 0 {
+			t.Fatal("invalid or identifying inventory invocation")
+		}
+	}
+}
+
+func TestRecoveryLocalFiles(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "profile.yaml")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{file, dir, "relative", "//not-local.invalid/share/file"} {
+		if recoveryFile(path) != "unavailable" {
+			t.Fatal("accepted a non-local, empty or non-regular file")
+		}
+	}
+
+	if err := os.WriteFile(file, []byte("sample"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Skip("symlink creation unavailable")
+	}
+
+	if recoveryFile(filepath.Join(link, "profile.yaml")) != "unavailable" {
+		t.Fatal("followed a linked profile directory")
+	}
+}
+
+func TestAssistantCommands(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "profile.yaml")
+	config := gateway.DefaultConfig()
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(success bool, args ...string) string {
+		t.Helper()
+		root := newRoot()
+		root.SetArgs(append([]string{"-c", path, "assistant"}, args...))
+		var result strings.Builder
+		root.SetIn(strings.NewReader("synthetic-not-a-terminal"))
+		root.SetOut(&result)
+		root.SetErr(&result)
+		if err := root.ExecuteContext(t.Context()); (err == nil) != success || strings.Contains(result.String(), "synthetic-") {
+			t.Fatalf("assistant %s: %v", args[0], err)
+		}
+
+		return result.String()
+	}
+	run(false, "init")
+	config.AssistantVault = &apikey.Config{Vault: filepath.Join(dir, "assistant"), UnlockFile: filepath.Join(dir, "data.unlock")}
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	run(false, "init", "--assistant-passphrase")
+	run(true, "init")
+	run(false, "init")
+	run(false, "remove-slot", "file")
+	run(false, "rekey", "passphrase")
+	run(false, "rekey", "other")
+	run(true, "rekey", "file")
+	if _, err := config.AssistantVault.OpenAssistant(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	config.APIKeys = &apikey.Config{Vault: filepath.Join(dir, "listener")}
+	config.ListenerAccess = &gateway.ListenerAccess{Users: map[string][]string{"alice": {"sessions:read", "sessions:write"}}}
+	config.Sessions = &gateway.SessionPolicy{IdleTTL: units.Duration(time.Hour), QuotaBytes: 4096}
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	backup := filepath.Join(dir, "backup")
+	run(false, "backup", backup)
+	run(true, "init-state")
+	run(false, "init-state")
+	run(false, "backup", config.APIKeys.Vault)
+	run(false, "backup", config.APIKeys.OwnerPath())
+	run(false, "backup", config.AssistantVault.AssistantLockPath())
+	run(true, "backup", backup)
+	run(false, "backup", backup)
+	var preview struct {
+		Revision                      string
+		Replacing, Applied            bool
+		Notes, Reminders, Attachments *int
+	}
+	if json.Unmarshal([]byte(run(true, "restore", backup)), &preview) != nil || preview.Applied || !preview.Replacing ||
+		preview.Revision == "" || preview.Notes == nil || *preview.Notes != 0 || preview.Reminders == nil || *preview.Reminders != 0 ||
+		preview.Attachments == nil || *preview.Attachments != 0 {
+		t.Fatal("invalid restore preview")
+	}
+
+	run(false, "restore", backup, "--apply", preview.Revision)
+	run(true, "restore", backup, "--apply", preview.Revision, "--rollback", backup+".previous")
+}
+
+func TestProviderCommands(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		out.Header().Set("Content-Type", "application/json")
+		switch req.URL.Path {
+		case "/chat/completions":
+			var payload struct {
+				Tokens   int `json:"max_completion_tokens"`
+				Messages []struct{ Content string }
+			}
+			if json.NewDecoder(req.Body).Decode(&payload) != nil || payload.Tokens != 19 || len(payload.Messages) != 1 ||
+				payload.Messages[0].Content != "fixture" || req.Header.Get("Authorization") != "Bearer synthetic-provider-key" {
+				t.Error("unexpected probe or ignored flags")
+			}
+
+			io.WriteString(out, `{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"private":"synthetic-hidden"}`)
+			return
+		case "/device":
+			io.WriteString(out, `{"verification_uri":"http://`+req.Host+`/activate","user_code":"TEST-CODE","device_code":"synthetic-device","interval":1,"expires_in":60}`)
+			return
+		case "/token":
+			io.WriteString(out, `{"token_type":"bearer","access_token":"synthetic-provider-key","expires_in":300}`)
+			return
+		case "/revoke":
+			if req.PostFormValue("token") != "synthetic-provider-key" || req.PostFormValue("token_type_hint") != "access_token" {
+				t.Error("unexpected access token revocation")
+			}
+
+			return
+		}
+
+		if req.Header.Get("Authorization") != "Bearer synthetic-provider-key" {
+			t.Error("unexpected provider key")
+		}
+
+		io.WriteString(out, `{"data":[{"id":"discovered"}]}`)
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "profile.yaml")
+	config := gateway.DefaultConfig()
+	config.ProviderVault = &apikey.Config{Vault: filepath.Join(dir, "providers"), UnlockFile: filepath.Join(dir, "unlock")}
+	config.ProviderAccounts = map[string]gateway.ProviderAccount{"team": {BaseURL: server.URL, Vault: true}}
+	config.DefaultProviderAccount = "team"
+	config.Model(gateway.DefaultName).Target = gateway.Target{Account: "team", Model: "fixture", BaseURL: server.URL}
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(input string, success bool, args ...string) string {
+		t.Helper()
+		root := newRoot()
+		root.SetArgs(append([]string{"-c", path}, args...))
+		var result strings.Builder
+		root.SetIn(strings.NewReader(input))
+		root.SetOut(&result)
+		root.SetErr(&result)
+		err := root.ExecuteContext(t.Context())
+		if (err == nil) != success || strings.Contains(result.String(), "synthetic-") {
+			t.Fatalf("unexpected result for %s", args[0])
+		}
+
+		return result.String()
+	}
+	run("", true, "models")
+	run("", false, "models", "--probe", gateway.DefaultName)
+	run("", false, "models", "--capability", "chat")
+	run("", false, "models", "--probe-prompt", "fixture")
+	run("", false, "models", "--discover", gateway.DefaultName, "--probe", gateway.DefaultName, "--capability", "chat")
+	run("", true, "providers", "init")
+	run("", false, "providers", "init")
+	run("", false, "providers", "set", "team", "--key-stdin")
+	run("synthetic-provider-key\r\n", true, "providers", "set", "team", "--key-stdin")
+	if !strings.Contains(run("", true, "models", "--discover", gateway.DefaultName), "discovered") {
+		t.Fatal("provider discovery failed")
+	}
+
+	run("", true, "providers", "remove", "team")
+	run("", false, "models", "--discover", gateway.DefaultName)
+	run("", false, "providers", "login", "team")
+	run("", false, "providers", "revoke", "team")
+	account := config.ProviderAccounts["team"]
+	account.OAuth = &gateway.ProviderOAuth{
+		Issuer: server.URL, ClientID: "test", Scopes: []string{"read"}, DeviceEndpoint: server.URL + "/device",
+		TokenEndpoint: server.URL + "/token", RevokeEndpoint: server.URL + "/revoke",
+	}
+	config.ProviderAccounts["team"] = account
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	run("ignored", false, "providers", "set", "team", "--key-stdin")
+	prompt := run("", true, "providers", "login", "team")
+	if !strings.Contains(prompt, "TEST-CODE") || !strings.Contains(prompt, server.URL+"/activate") {
+		t.Fatal("missing verification prompt")
+	}
+
+	run("", true, "models", "--discover", gateway.DefaultName)
+	result := run("", true, "models", "--probe", gateway.DefaultName, "--capability", "chat", "--probe-tokens", "19", "--probe-prompt", "fixture")
+	var check struct {
+		Registration, Capability string
+		Matched                  bool
+	}
+	if json.Unmarshal([]byte(result), &check) != nil || !check.Matched || check.Registration != gateway.DefaultName || check.Capability != "chat" {
+		t.Fatal("invalid probe result")
+	}
+
+	run("", true, "providers", "revoke", "team")
+	run("", false, "models", "--discover", gateway.DefaultName)
+}
+
+func TestModelsCommand(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		if req.Header.Get("X-Api-Key") != "fixture-key" {
+			t.Error("unexpected provider contact")
+		}
+
+		io.WriteString(out, `{"data":[{"id":"discovered"}]}`)
+	}))
+	defer server.Close()
+	config := gateway.DefaultConfig()
+	config.Model(gateway.DefaultName).Target = gateway.Target{
+		Protocol: gateway.AnthropicMessages, BaseURL: server.URL, Model: "offline", KeyEnv: "FIXTURE_CATALOG_KEY",
+	}
+	path := filepath.Join(t.TempDir(), "profile.yaml")
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, discover := range []bool{false, true} {
+		args := []string{"-c", path, "models"}
+		want := "offline"
+		t.Setenv("FIXTURE_CATALOG_KEY", "")
+		if discover {
+			t.Setenv("FIXTURE_CATALOG_KEY", "fixture-key")
+			args = append(args, "--discover", gateway.DefaultName)
+			want = "discovered"
+		}
+
+		var result strings.Builder
+		root := newRoot()
+		root.SetArgs(args)
+		root.SetOut(&result)
+		if err := root.ExecuteContext(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		if !json.Valid([]byte(result.String())) || !strings.Contains(result.String(), want) || strings.Contains(result.String(), "fixture-key") {
+			t.Error("wrong catalog or exposed key")
+		}
+	}
+}
 
 func TestKeyDurationUnits(t *testing.T) {
 	if duration, err := apikey.ParseLifetime("2 DAYS 1 hour"); err != nil || duration != 49*time.Hour {
@@ -37,6 +510,243 @@ func TestKeyDurationUnits(t *testing.T) {
 		if _, err := apikey.ParseLifetime(invalid); err == nil {
 			t.Errorf("accepted invalid key duration %q", invalid)
 		}
+	}
+}
+
+func TestExtensionInspectCommand(t *testing.T) {
+	dir := t.TempDir()
+	manifest := filepath.Join(dir, "manifest.json")
+	module := filepath.Join(dir, "trap.wasm")
+	const trapOnStart = "\x00asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00" +
+		"\x07\x0a\x01\x06_start\x00\x00\x08\x01\x00\x0a\x05\x01\x03\x00\x00\x0b"
+	write := func(path, data string) string {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		digest := sha256.Sum256([]byte(data))
+		return hex.EncodeToString(digest[:])
+	}
+	moduleHash := write(module, trapOnStart)
+	text := `{"api_version":"llmgw.extension.v1","name":"trap","revision":1,"capability":"wasi-text-filter","description":"Synthetic test","module_sha256":"` + moduleHash + `"}`
+	pin := write(manifest, text)
+	invoke := func(success bool, flags ...string) string {
+		t.Helper()
+		root := newRoot()
+		var output strings.Builder
+		root.SetOut(&output)
+		root.SetArgs(append([]string{"extensions", "inspect", manifest, module}, flags...))
+		if err := root.ExecuteContext(t.Context()); (err == nil) != success || !success && output.Len() != 0 {
+			t.Fatal("unexpected inspection result", err)
+		}
+
+		return output.String()
+	}
+	invoke(false)
+	invoke(false, "--sha256", moduleHash)
+	invoke(false, "--sha256", pin, "--config", filepath.Join(dir, "missing"))
+	invoke(false, "--sha256", pin, "--admin-browser")
+	invoke(false, "--sha256", pin, "--manifest-bytes", "1")
+	invoke(false, "--sha256", pin, "--module-bytes", "1")
+	invoke(false, "--sha256", pin, "--memory-bytes", "1")
+	var preview gateway.ExtensionPreview
+	if err := json.Unmarshal([]byte(invoke(true, "--sha256", pin)), &preview); err != nil {
+		t.Fatal(err)
+	}
+
+	tool := preview.Tools["trap"]
+	if preview.ManifestSHA256 != pin || tool.SHA256 != moduleHash || tool.Module != module || tool.Users == nil || len(tool.Users) != 0 {
+		t.Fatal("unexpected registration preview")
+	}
+
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 2 {
+		t.Fatal("inspection created files", err)
+	}
+
+	for path, expected := range map[string]string{module: trapOnStart, manifest: text} {
+		if data, err := os.ReadFile(path); err != nil || string(data) != expected {
+			t.Fatal("inspection modified input", err)
+		}
+	}
+
+	missingEntry := write(module, "\x00asm\x01\x00\x00\x00")
+	pin = write(manifest, strings.Replace(text, moduleHash, missingEntry, 1))
+	invoke(false, "--sha256", pin)
+}
+
+func TestSkillInspectCommand(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "check-data")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	const text = "---\nname: check-data\ndescription: Check data\ncustom: private\n---\nSee private.txt."
+	path := filepath.Join(dir, "SKILL.md")
+	if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	digest := sha256.Sum256([]byte(text))
+	pin := hex.EncodeToString(digest[:])
+	invoke := func(success bool, args ...string) {
+		t.Helper()
+		application := new(app)
+		root := application.root()
+		var output strings.Builder
+		root.SetOut(&output)
+		root.SetArgs(append([]string{"skills", "inspect"}, args...))
+		err := root.ExecuteContext(t.Context())
+		if (err == nil) != success || !success && output.Len() != 0 || strings.Contains(output.String(), "private") {
+			t.Fatal("unexpected inspection result", err)
+		}
+
+		if !success {
+			return
+		}
+
+		var report gateway.SkillInspection
+		if err := json.Unmarshal([]byte(output.String()), &report); err != nil || report.SHA256 != pin || report.Name != "check-data" || len(report.Unsupported) != 1 || application.path != "" {
+			t.Fatal("incorrect inspection report or loaded a profile", err)
+		}
+	}
+	invoke(true, path)
+	invoke(true, path, "--sha256", pin, "--skill-bytes", "512")
+	invoke(false, path, "--sha256=")
+	invoke(false, path, "--sha256", strings.Repeat("0", 64))
+	invoke(false, path, "--skill-bytes", "1")
+	invoke(false, path, "--skill-bytes", "0")
+	invoke(false, path, "--config", filepath.Join(dir, "missing"))
+	invoke(false, path, "--assistant-passphrase")
+	invoke(false, path, "--admin-browser")
+	invoke(false, dir)
+	invoke(false, path, path)
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatal("inspection created files", err)
+	}
+
+	if data, err := os.ReadFile(path); err != nil || string(data) != text {
+		t.Fatal("inspection changed the skill", err)
+	}
+}
+
+func TestBrowserPreviewCommand(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "page.html")
+	if err := os.WriteFile(path, []byte("<p>sample</p>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", t.TempDir())
+	for _, args := range [][]string{
+		{path}, {path, "--playwright", "relative"}, {path, "--playwright", dir, "--html-bytes", "2"},
+		{path, "--playwright", dir, "--text-bytes", "0"}, {path, "--playwright", dir, "--width", "0"},
+		{path, "--playwright", dir, "--height", "-1"}, {path, "--playwright", dir, "--timeout", "0s"},
+		{dir, "--playwright", dir}, {path, path, "--playwright", dir},
+		{path, "--playwright", dir, "--config", "missing"}, {path, "--playwright", dir, "--admin-browser"},
+		{path, "--playwright", dir, "--provider-passphrase"}, {path, "--playwright", dir, "--assistant-passphrase"},
+	} {
+		root := newRoot()
+		var output strings.Builder
+		root.SetOut(&output)
+		root.SetArgs(append([]string{"browser", "preview"}, args...))
+		if err := root.ExecuteContext(t.Context()); err == nil || errors.Is(err, exec.ErrNotFound) || output.Len() != 0 {
+			t.Fatal("invalid preview request accepted", args)
+		}
+	}
+
+	for _, invalid := range []string{"\xff", "bad\x00html"} {
+		if err := os.WriteFile(path, []byte(invalid), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		root := newRoot()
+		root.SetArgs([]string{"browser", "preview", path, "--playwright", dir})
+		if err := root.ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), "UTF-8") {
+			t.Fatal("invalid HTML reached the runtime", err)
+		}
+	}
+}
+
+func TestBrowserPreviewPlaywright(t *testing.T) {
+	directory := os.Getenv("LLMGW_PLAYWRIGHT_DIR")
+	if directory == "" {
+		t.Skip("set LLMGW_PLAYWRIGHT_DIR to a local Playwright package with Chromium")
+	}
+
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		requests.Add(1)
+		io.WriteString(out, "private")
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "offline sample.html")
+	page := strings.ReplaceAll(`<!doctype html><head>
+		<meta http-equiv="refresh" content="0;url=TARGET">
+		<link rel="stylesheet" href="TARGET"><style>
+		@import url('TARGET'); body { background: url('TARGET'); }
+		@media (max-width: 600px) { .large {display:none} }
+		</style></head><body onload="document.body.remove()">
+		<img src="TARGET"><iframe src="TARGET"></iframe><script>document.body.remove()</script>
+		<p hidden>private</p><input value="private"><span style="display:none">private</span>
+		<a href="TARGET" download>Read &amp; check&#x20ac;</a><span class="large"> wide</span></body>`, "TARGET", server.URL)
+	if err := os.WriteFile(path, []byte(page), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, variable := range []string{"TEMP", "TMP", "TMPDIR"} {
+		t.Setenv(variable, dir)
+	}
+
+	t.Setenv("NODE_OPTIONS", "--require=not-a-preview-dependency")
+	preview := func(args ...string) browserSnapshot {
+		t.Helper()
+		application := new(app)
+		root := application.root()
+		var output strings.Builder
+		root.SetOut(&output)
+		root.SetArgs(append([]string{"browser", "preview", path, "--playwright", directory}, args...))
+		if err := root.ExecuteContext(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		var snapshot browserSnapshot
+		if application.path != "" || json.Unmarshal([]byte(output.String()), &snapshot) != nil || requests.Load() != 0 || strings.Contains(output.String(), "private") {
+			t.Fatal("loaded profile, made a network request or published hidden content")
+		}
+
+		return snapshot
+	}
+	if result := preview(); result != (browserSnapshot{Width: 1280, Height: 720, Text: "Read & check\u20ac wide"}) {
+		t.Fatal("unexpected default snapshot", result)
+	}
+
+	if result := preview("--width", "360", "--height", "640"); result != (browserSnapshot{Width: 360, Height: 640, Text: "Read & check\u20ac"}) {
+		t.Fatal("viewport layout was ignored", result)
+	}
+
+	if result := preview("--text-bytes", "13"); result.Text != "Read & check" || !result.Truncated {
+		t.Fatal("incorrect UTF-8 text cap", result)
+	}
+
+	options := browserPreview{directory: directory, htmlBytes: 4096, textBytes: 256, width: 640, height: 480, timeout: time.Millisecond}
+	if result, err := options.render(t.Context(), path); !errors.Is(err, context.DeadlineExceeded) || result != nil {
+		t.Fatal("preview ignored the startup deadline", err)
+	}
+
+	ordinary := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ordinary, "index.js"), []byte(`process.exit(0)`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	options.directory, options.timeout = ordinary, time.Second
+	if result, err := options.render(t.Context(), path); err == nil || result != nil {
+		t.Fatal("loaded a directory without a Playwright manifest")
+	}
+
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(path) {
+		t.Fatal("preview left temporary data or a download", err)
 	}
 }
 
@@ -98,6 +808,96 @@ func TestWorkflowCommands(t *testing.T) {
 
 	if _, err := invoke("runs", "list"); err == nil {
 		t.Fatal("expected keyless history error")
+	}
+}
+
+func TestWorkflowApprovalCommand(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "profile.json")
+	config := gateway.DefaultConfig()
+	config.Runtime.WorkflowDirectory, config.Runtime.WorkflowOutput = dir, "json"
+	config.APIKeys = &apikey.Config{Vault: path + ".vault", UnlockFile: path + ".unlock"}
+	if err := config.APIKeys.Init(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	definitions := filepath.Join(dir, "workflows")
+	if err := os.Mkdir(definitions, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	const definition = `name: edit
+steps:
+  - {name: proposal, type: store, prompt: '[{"path":"target.txt","old":"original","new":"approved"}]'}
+  - {name: write, type: apply, source: proposal, depends_on: [proposal], verify: 'echo checked', approval_ttl: 1h}
+`
+	if err := os.WriteFile(filepath.Join(definitions, "edit.yaml"), []byte(definition), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	target := filepath.Join(dir, "target.txt")
+	invoke := func(success bool, args ...string) string {
+		t.Helper()
+		root := newRoot()
+		var result strings.Builder
+		root.SetOut(&result)
+		root.SetArgs(append([]string{"-c", path}, args...))
+		if err := root.ExecuteContext(t.Context()); (err == nil) != success {
+			t.Fatalf("workflow command %v: %v",
+				args,
+				err)
+		}
+
+		return result.String()
+	}
+	for _, decision := range []string{"--deny", "--approve"} {
+		if err := os.WriteFile(target, []byte("original"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		var pending workflow.Run
+		if err := json.Unmarshal([]byte(invoke(false, "run", "edit")), &pending); err != nil || pending.Approval == nil || pending.State != "awaiting_approval" {
+			t.Fatal("missing pending review", err)
+		}
+
+		digest := pending.Approval.Digest
+		text := invoke(true, "runs", "show", pending.ID, "--output", "console")
+		for _, expected := range []string{digest, "target.txt", "echo checked", "original", "approved", "Before SHA-256", "After SHA-256"} {
+			if !strings.Contains(text, expected) {
+				t.Fatal("missing review detail", expected)
+			}
+		}
+
+		if preview := invoke(true, "runs", "resume", pending.ID, "--dry-run"); !strings.Contains(preview, digest) {
+			t.Fatal("dry run omitted review")
+		}
+
+		invoke(false, "runs", "resume", pending.ID)
+		invoke(false, "runs", "resume", pending.ID, "--approve", "wrong")
+		invoke(false, "runs", "resume", pending.ID, "--approve", digest, "--dry-run")
+		invoke(false, "runs", "resume", pending.ID, "--approve", digest, "--deny", digest)
+		if data, err := os.ReadFile(target); err != nil || string(data) != "original" {
+			t.Fatal("target changed before decision", err)
+		}
+
+		state, expected := "denied", "original"
+		if decision == "--approve" {
+			state, expected = "completed", "approved"
+		}
+
+		var decided workflow.Run
+		if err := json.Unmarshal([]byte(invoke(true, "runs", "resume", pending.ID, decision, digest)), &decided); err != nil || decided.State != state || decided.ID != pending.ID {
+			t.Fatal("unexpected decision", err, decided.State)
+		}
+
+		invoke(false, "runs", "resume", pending.ID, "--approve", digest)
+		if data, err := os.ReadFile(target); err != nil || string(data) != expected {
+			t.Fatal("wrong final target", err)
+		}
 	}
 }
 
@@ -397,6 +1197,184 @@ func TestOllamaProbeCancellation(t *testing.T) {
 	application := app{reuseOllamaOnly: true}
 	if _, err := application.startOllama(ctx, config); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation during readiness probe, got %v", err)
+	}
+}
+
+func sessionClientFixture(t *testing.T, worker string) (gateway.Config, gateway.Options, string) {
+	t.Helper()
+	dir := t.TempDir()
+	config := gateway.DefaultConfig()
+	config.Runtime.WorkflowDirectory = dir
+	config.Classification.Categories = map[string]gateway.Label{}
+	config.Model("classifier").BaseURL = worker + "/classify"
+	config.Model(gateway.DefaultName).BaseURL = worker + "/answer"
+	config.APIKeys = &apikey.Config{Vault: filepath.Join(dir, "keys"), UnlockFile: filepath.Join(dir, "listener.unlock")}
+	config.AssistantVault = &apikey.Config{Vault: filepath.Join(dir, "data"), UnlockFile: filepath.Join(dir, "assistant.unlock")}
+	config.ListenerAccess = &gateway.ListenerAccess{Users: map[string][]string{"alice": {"sessions:read", "sessions:write", "sessions:detach", "chat"}}}
+	config.Sessions = &gateway.SessionPolicy{IdleTTL: units.Duration(time.Hour), QuotaBytes: 8192, MaxDetached: 1}
+	if err := config.APIKeys.Init(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	keys, err := config.APIKeys.Open(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key, err := keys.IssueFor("alice", "terminal", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := config.AssistantVault.InitAssistant(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := config.AssistantVault.OpenAssistant(nil)
+	if err != nil || config.Sessions.Initialize(store) != nil {
+		t.Fatal("assistant fixture unavailable")
+	}
+
+	return config, gateway.Options{Keys: keys, Assistant: store}, string(key)
+}
+
+func TestServeWebChat(t *testing.T) {
+	worker := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		if strings.HasPrefix(req.URL.Path, "/classify/") {
+			io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
+			return
+		}
+
+		io.WriteString(out, `{"choices":[{"message":{"role":"assistant","content":"Synthetic answer"},"finish_reason":"stop"}]}`)
+	}))
+	defer worker.Close()
+	config, _, key := sessionClientFixture(t, worker.URL)
+	reserve := func() net.Listener {
+		t.Helper()
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return listener
+	}
+	native, browser := reserve(), reserve()
+	defer browser.Close()
+	config.Listen = native.Addr().String()
+	native.Close()
+	config.ListenerAccess.Users["alice"] = append(config.ListenerAccess.Users["alice"], "webchat:login")
+	config.Sessions.WebChat = &gateway.WebChatPolicy{
+		Listen: browser.Addr().String(), CodeTTL: units.Duration(time.Minute), GrantTTL: units.Duration(time.Hour), MaxCodes: 3, MaxGrants: 4,
+	}
+	path := filepath.Join(t.TempDir(), "profile.yaml")
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	serve := func(output io.Writer) error {
+		root := newRoot()
+		root.SetErr(output)
+		root.SetOut(io.Discard)
+		root.SetArgs([]string{"--config", path, "serve", "--quiet"})
+		return root.ExecuteContext(ctx)
+	}
+	if err := serve(io.Discard); err == nil || !strings.Contains(err.Error(), "listen for WebChat") {
+		t.Fatalf("occupied WebChat port: %v", err)
+	}
+
+	browser.Close()
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(writer)
+		writer.Close()
+	}()
+	base := "http://" + config.Sessions.WebChat.Listen + "/"
+	lines := bufio.NewScanner(reader)
+	var announced, serving bool
+	for lines.Scan() {
+		if lines.Text() == "WebChat: "+base {
+			announced = true
+		}
+
+		if strings.HasPrefix(lines.Text(), "Serving ") {
+			serving = true
+			break
+		}
+	}
+
+	if !announced || !serving {
+		t.Fatal("listeners not announced")
+	}
+
+	go io.Copy(io.Discard, reader)
+	const variable = "LLMGW_TEST_WEBCHAT"
+	t.Setenv(variable, key)
+	application := new(app)
+	root := application.root()
+	var receipt strings.Builder
+	root.SetOut(&receipt)
+	root.SetErr(io.Discard)
+	root.SetArgs([]string{"webchat", "--listen", config.Listen, "--api-key-env", variable})
+	if err := root.ExecuteContext(ctx); err != nil || application.path != "" || strings.Contains(receipt.String(), key) {
+		t.Fatalf("profile-free webchat: %v", err)
+	}
+
+	fields := strings.Split(strings.TrimSpace(receipt.String()), "\n")
+	if len(fields) != 3 || fields[0] != "WebChat: "+base || !strings.HasPrefix(fields[2], "Expires: ") {
+		t.Fatal("unexpected sign-in receipt")
+	}
+
+	code := strings.TrimPrefix(fields[1], "One-time code: ")
+	for asset, status := range map[string]int{
+		"": 200, "webchat.js": 200, "webchat.css": 200, "vendor.js": 200, "manrope.woff2": 200, "theme.js": 200,
+		"app.js": 404, "index.html": 404, "api/profile": 404, "v1/login": 200,
+	} {
+		method := http.MethodGet
+		if asset == "v1/login" {
+			method = http.MethodPost
+		}
+
+		req, err := http.NewRequestWithContext(ctx, method, base+asset, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if method == http.MethodPost {
+			req.Header.Set("Origin", strings.TrimSuffix(base, "/"))
+			req.Header.Set("Authorization", "Code "+code)
+		}
+
+		response, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		data, err := io.ReadAll(response.Body)
+		response.Body.Close()
+		if err != nil || response.StatusCode != status || len(data) == 0 || response.Header.Get("Cache-Control") != "no-store" ||
+			!strings.Contains(response.Header.Get("Content-Security-Policy"), "frame-ancestors 'none'") ||
+			asset == "" && (!strings.Contains(string(data), `src="/webchat.js"`) || !strings.Contains(string(data), `src="/theme.js"`) ||
+				!strings.Contains(string(data), `value="system" aria-label="System" checked`)) {
+			t.Fatalf("WebChat /%s: HTTP %d or invalid content", asset, response.StatusCode)
+		}
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	for _, address := range []string{config.Listen, config.Sessions.WebChat.Listen} {
+		probe, err := net.Listen("tcp", address)
+		if err != nil {
+			t.Fatal("gateway retained a listener:", err)
+		}
+
+		probe.Close()
 	}
 }
 
@@ -1284,6 +2262,82 @@ func TestGuidedSetup(t *testing.T) {
 
 	if text := run("quick\nopenai\n\n\n\n\n/cancel\n"); !strings.Contains(text, "openai: https://api.openai.com/v1") {
 		t.Fatal("expected the remote model and endpoint before routing approval")
+	}
+
+	local := run("quick\nsglang\n\n\nserved-model\n\ncost\n")
+	for _, label := range []string{"LM Studio", "llama.cpp", "vLLM", "SGLang", "http://127.0.0.1:30000/v1", "sglang (served-model)"} {
+		if !strings.Contains(local, label) {
+			t.Fatalf("missing local provider setup detail %q", label)
+		}
+	}
+
+	if strings.Contains(local, "Allow remote routing?") || !strings.Contains(local, "Save configuration?") {
+		t.Fatal("expected a local-only review")
+	}
+
+	t.Setenv("FIREWORKS_API_KEY", "fixture-not-for-display")
+	hosted := run("quick\nfireworks\n\naccounts/fireworks/models/example\n\nyes\ncost\n")
+	for _, label := range []string{"Groq", "Together AI", "Fireworks AI", "FIREWORKS_API_KEY", "fireworks: https://api.fireworks.ai/inference/v1", "Allow remote routing?", "Save configuration?"} {
+		if !strings.Contains(hosted, label) {
+			t.Fatalf("missing hosted setup detail %q", label)
+		}
+	}
+
+	if strings.Contains(hosted, "fixture-not-for-display") || strings.Contains(hosted, "Provider base URL including /v1") {
+		t.Fatal("terminal setup revealed a key or offered to change the hosted destination")
+	}
+
+	routed := run("quick\nopenrouter\n\norg/example\ndeepinfra/turbo\n\n/cancel\n")
+	if !strings.Contains(routed, "openrouter (org/example via deepinfra/turbo): https://openrouter.ai/api/v1") || !strings.Contains(routed, "Allow remote routing?") {
+		t.Fatal("terminal approval did not identify the OpenRouter model, provider and URL")
+	}
+
+	legacy := run("quick\nxai\n\ngrok-example\n\n/cancel\n")
+	if !strings.Contains(legacy, "xAI (deprecated Chat)") || !strings.Contains(legacy, "xai: https://api.grok.com/v1") || !strings.Contains(legacy, "XAI_API_KEY") {
+		t.Fatal("terminal setup did not identify xAI's deprecated Chat contract")
+	}
+
+	for _, preset := range []struct{ id, endpoint, keyEnv string }{
+		{"deepseek", "https://api.deepseek.com", "DEEPSEEK_API_KEY"},
+		{"mistral", "https://api.mistral.ai/v1", "MISTRAL_API_KEY"},
+	} {
+		text := run("quick\n" + preset.id + "\n\nexample\n\n/cancel\n")
+		if !strings.Contains(text, preset.id+": "+preset.endpoint) || !strings.Contains(text, preset.keyEnv) || !strings.Contains(text, "Allow remote routing?") {
+			t.Fatalf("incomplete terminal approval for %s", preset.id)
+		}
+	}
+
+	t.Setenv("AZURE_OPENAI_API_KEY", "fixture-not-for-display")
+	azure := run("quick\nazure\n\nopenai.azure.com\nmy-resource\nChat-Prod.2\nresponses\n\n/cancel\n")
+	if !strings.Contains(azure, "azure (deployment: Chat-Prod.2; APIs: responses): https://my-resource.openai.azure.com/openai/v1") ||
+		!strings.Contains(azure, "AZURE_OPENAI_API_KEY") || !strings.Contains(azure, "Allow remote routing?") || strings.Contains(azure, "fixture-not-for-display") {
+		t.Fatal("incomplete or unredacted Azure approval")
+	}
+
+	if canceled := run("quick\nazure\n\n\n"); !strings.Contains(canceled, "canceled") || strings.Contains(canceled, "Azure resource name") {
+		t.Fatal("expected explicit Azure host selection")
+	}
+
+	t.Setenv("AWS_BEARER_TOKEN_BEDROCK", "fixture-not-for-display")
+	bedrock := run("quick\nbedrock\n\nus-east-1\nus.anthropic.claude-sonnet-4-6\nboth\n\n/cancel\n")
+	for _, label := range []string{"Amazon Bedrock", "AWS_BEARER_TOKEN_BEDROCK", "us.anthropic.claude-sonnet-4-6", "chat/completions, responses",
+		"US profile: AWS may route across regions", "https://bedrock-runtime.us-east-1.amazonaws.com", "Allow remote routing?"} {
+		if !strings.Contains(bedrock, label) || strings.Contains(bedrock, "fixture-not-for-display") {
+			t.Fatalf("missing or unredacted Bedrock approval detail: %s", label)
+		}
+	}
+
+	t.Setenv("GOOGLE_OAUTH_ACCESS_TOKEN", "fixture-not-for-display")
+	vertex := run("quick\nvertex\n\ntest-project\nglobal\ngemini-2.5-flash\nboth\n\n/cancel\n")
+	for _, label := range []string{"Google Vertex AI", "GOOGLE_OAUTH_ACCESS_TOKEN", "Google may route worldwide", "Allow remote routing?",
+		"vertex (model: gemini-2.5-flash; APIs: chat/completions, responses) - Global: Google may route worldwide: https://aiplatform.googleapis.com/v1/projects/test-project/locations/global/publishers/google"} {
+		if !strings.Contains(vertex, label) || strings.Contains(vertex, "fixture-not-for-display") {
+			t.Fatalf("missing or unredacted Vertex approval detail: %s", label)
+		}
+	}
+
+	if canceled := run("quick\nvertex\n\ntest-project\n\n"); !strings.Contains(canceled, "canceled") || strings.Contains(canceled, "Exact Google Gemini") {
+		t.Fatal("expected explicit Vertex location selection")
 	}
 
 	if _, err := os.Stat(path); !os.IsNotExist(err) {

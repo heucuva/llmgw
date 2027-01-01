@@ -57,8 +57,11 @@ func (application *app) workflowCommands(root *cobra.Command) {
 	}
 
 	run.Flags().Bool("dry-run", false, "Preview without running commands, calling models or opening the vault")
-	resume := &cobra.Command{Use: "resume ID", Short: "Resume unfinished steps in a new run", Args: cobra.ExactArgs(1), RunE: runs.RunE}
+	resume := &cobra.Command{Use: "resume ID", Short: "Resume unfinished steps or decide a pending local apply", Args: cobra.ExactArgs(1), RunE: runs.RunE}
 	resume.Flags().Bool("dry-run", false, "Preview the saved request against the current workflow")
+	resume.Flags().String("approve", "", "Apply the pending change with this exact review digest")
+	resume.Flags().String("deny", "", "Deny the pending change with this exact review digest")
+	resume.MarkFlagsMutuallyExclusive("dry-run", "approve", "deny")
 	runs.AddCommand(resume,
 		&cobra.Command{Use: "show ID", Args: cobra.ExactArgs(1), Short: "Read a saved workflow run", RunE: runs.RunE},
 		&cobra.Command{Use: "list", Args: cobra.NoArgs, Short: "List saved runs", RunE: runs.RunE})
@@ -79,6 +82,28 @@ func runWorkflowCommand(cmd *cobra.Command, args []string, options workflow.Opti
 		if format == "console" {
 			if run, ok := value.(*workflow.Run); ok && run != nil {
 				cmd.Printf("%s %s: %s\n", run.Name, run.ID, run.State)
+				if review := run.Approval; review != nil {
+					cmd.Printf("Project: %q\nStep: %s (source: %s)\nPatch: %q\nVerify: %q\nRollback: %t\n",
+						run.Directory,
+						review.Step,
+						review.Source,
+						review.Patch,
+						review.Verify,
+						review.Rollback)
+					for _, target := range review.Targets {
+						cmd.Printf("Target: %q (%#o)\n  Before SHA-256: %s\n  After SHA-256:  %s\n",
+							target.Path,
+							target.Mode,
+							target.Before,
+							target.After)
+					}
+
+					cmd.Printf("Expires: %s\nReview digest: %s\n",
+						review.Expires,
+						review.Digest)
+					return err
+				}
+
 				for _, step := range run.Steps {
 					cmd.Printf("\n%s (%d ms)\n%s\n", step.Name, step.DurationMS, step.Output)
 					if step.Error != "" {
@@ -139,6 +164,7 @@ func runWorkflowCommand(cmd *cobra.Command, args []string, options workflow.Opti
 
 	var history *workflow.History
 	var prior *workflow.Run
+	var approval string
 	var request workflow.Request
 	dry, _ := cmd.Flags().GetBool("dry-run")
 	if cmd.Name() == "runs" || cmd.Parent().Name() == "runs" || cmd.Name() == "run" && !dry {
@@ -160,16 +186,32 @@ func runWorkflowCommand(cmd *cobra.Command, args []string, options workflow.Opti
 		case "show":
 			return printValue(history.Read(args[0]))
 		case "resume":
+			if cmd.Flags().Changed("dir") || cmd.Flags().Changed("team") {
+				return errors.New("resume uses the original project directory and team")
+			}
+
+			if cmd.Flags().Changed("deny") {
+				digest, _ := cmd.Flags().GetString("deny")
+				return printValue(history.Deny(args[0], digest))
+			}
+
+			approval, _ = cmd.Flags().GetString("approve")
+			if cmd.Flags().Changed("approve") && approval == "" {
+				return errors.New("--approve requires the pending review digest")
+			}
+
 			prior, err = history.Read(args[0])
 			if err != nil {
 				return err
 			}
 
-			if cmd.Flags().Changed("dir") || cmd.Flags().Changed("team") {
-				return errors.New("resume uses the original project directory and team")
-			}
-
 			options.Directory, options.Team, request = prior.Directory, prior.Team, prior.Request
+		}
+	}
+
+	if config.ProviderVault != nil && (cmd.Name() == "run" && !dry || cmd.Name() == "resume") {
+		if err := bindProviders(cmd, &config); err != nil {
+			return err
 		}
 	}
 
@@ -240,9 +282,19 @@ func runWorkflowCommand(cmd *cobra.Command, args []string, options workflow.Opti
 		return printValue(plan, nil)
 	}
 
-	run, err := plan.Execute(cmd.Context(), prior, history)
+	var run *workflow.Run
+	if approval != "" {
+		run, err = plan.Approve(cmd.Context(), prior, history, approval)
+	} else {
+		run, err = plan.Execute(cmd.Context(), prior, history)
+	}
+
 	if run == nil {
 		return err
+	}
+
+	if err == nil && run.Approval != nil {
+		err = fmt.Errorf("workflow paused for approval; inspect with llmgw runs show %s", run.ID)
 	}
 
 	return printValue(run, err)

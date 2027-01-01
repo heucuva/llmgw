@@ -609,7 +609,16 @@ func (runner *planTools) plannerTurn(requireAction bool) (planTurn, int, error) 
 		messages[0] = textTurn("system", policy.RevisionPrompt)
 		tools = nil
 	} else if plan.Workflow != "" {
-		messages[0] = textTurn("system", view.coordinatorPrompt(policy))
+		prompt := view.coordinatorPrompt(policy)
+		messages[0] = textTurn("system", prompt)
+		instructions := prompt
+		if len(view.Completed) != 0 || len(view.Blocked) != 0 {
+			base := view
+			base.Completed, base.Blocked = nil, nil
+			instructions = base.coordinatorPrompt(policy)
+		}
+
+		ctx = context.WithValue(ctx, coordinatorReplayKey{}, coordinatorReplay{prompt: prompt, instructions: instructions})
 		schema := adaptiveTaskSchema
 		if plan.flow != nil {
 			schema = plan.flow.schema

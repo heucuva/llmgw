@@ -3,6 +3,7 @@ package gateway
 import (
 	"cmp"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"slices"
 	"sync"
@@ -40,22 +41,23 @@ type FileReadStats struct {
 type Status struct {
 	CapacityStats
 	FileReadStats
-	Change        ProfileChange `json:"profile_change,omitzero"`
-	Costs         *CostReport   `json:"costs,omitempty"`
-	UptimeSeconds int64         `json:"uptime_seconds"`
-	Active        int           `json:"active"`
-	Completed     int64         `json:"completed"`
-	Failed        int64         `json:"failed"`
-	Canceled      int64         `json:"canceled"`
-	InputTokens   int64         `json:"input_tokens"`
-	OutputTokens  int64         `json:"output_tokens"`
-	MeanMS        float64       `json:"mean_ms"`
-	P95MS         float64       `json:"p95_ms"`
-	FirstOutputMS float64       `json:"first_output_ms"`
-	OutputRate    float64       `json:"output_rate"`
-	History       []Minute      `json:"history"`
-	Pools         []PoolStatus  `json:"pools"`
-	Models        []ModelStatus `json:"models"`
+	ProviderAccounts map[string]providerStatus `json:"provider_accounts,omitempty"`
+	Change           ProfileChange             `json:"profile_change,omitzero"`
+	Costs            *CostReport               `json:"costs,omitempty"`
+	UptimeSeconds    int64                     `json:"uptime_seconds"`
+	Active           int                       `json:"active"`
+	Completed        int64                     `json:"completed"`
+	Failed           int64                     `json:"failed"`
+	Canceled         int64                     `json:"canceled"`
+	InputTokens      int64                     `json:"input_tokens"`
+	OutputTokens     int64                     `json:"output_tokens"`
+	MeanMS           float64                   `json:"mean_ms"`
+	P95MS            float64                   `json:"p95_ms"`
+	FirstOutputMS    float64                   `json:"first_output_ms"`
+	OutputRate       float64                   `json:"output_rate"`
+	History          []Minute                  `json:"history"`
+	Pools            []PoolStatus              `json:"pools"`
+	Models           []ModelStatus             `json:"models"`
 }
 
 type Minute struct {
@@ -78,6 +80,13 @@ type Minute struct {
 	outputTime        time.Duration
 }
 
+type providerStatus struct {
+	State           string    `json:"state"`
+	QuotaUntil      time.Time `json:"quota_until,omitzero"`
+	AccessExpiresAt time.Time `json:"access_expires_at,omitzero"`
+	Renewable       bool      `json:"renewable,omitempty"`
+}
+
 type PoolStatus struct {
 	QueueStats
 	Name      string        `json:"name"`
@@ -97,6 +106,7 @@ type WarmupStatus struct {
 }
 
 type ModelStatus struct {
+	Protocol          string        `json:"protocol,omitempty"`
 	Name              string        `json:"name"`
 	Active            int           `json:"active"`
 	Capacity          units.Slots   `json:"capacity"`
@@ -359,6 +369,7 @@ func (stats *statistics) snapshot(pools ...PoolStatus) Status {
 			model := stats.models[member.Name]
 			if model != nil && model.byPool[pool.Name] != nil {
 				counts := *model.byPool[pool.Name]
+				counts.Protocol = member.Protocol
 				counts.Active, counts.Capacity = member.Active, member.Capacity
 				counts.Available, counts.Disabled = member.Available, member.Disabled
 				counts.Warmup = member.Warmup
@@ -429,6 +440,10 @@ func (workers *pool) groups() []*workerGroup {
 	groups := []*workerGroup{workers.classifiers, workers.planner}
 	groups = append(groups, workers.ordinary...)
 	groups = append(groups, workers.exceptional)
+	for _, alias := range slices.Sorted(maps.Keys(workers.embeddings)) {
+		groups = append(groups, workers.embeddings[alias].group)
+	}
+
 	return slices.DeleteFunc(groups, func(group *workerGroup) bool { return group == nil })
 }
 
@@ -441,6 +456,14 @@ func (handler *Handler) CacheUsage() documents.Usage {
 
 func (handler *Handler) Status() Status {
 	handler.mu.Lock()
+	policy := handler.router.workers.accounts
+	handler.mu.Unlock()
+	policy.refresh()
+	return handler.status(true)
+}
+
+func (handler *Handler) status(admin bool) Status {
+	handler.mu.Lock()
 	defer handler.mu.Unlock()
 	workers := handler.router.workers
 	workers.mu.Lock()
@@ -450,13 +473,17 @@ func (handler *Handler) Status() Status {
 	available := make(map[string]units.Slots)
 	counted := make(map[*cooldown]units.Slots)
 	for _, group := range append(workers.groups(), workers.inactive...) {
+		if !admin && group.embedding {
+			continue
+		}
+
 		pool := PoolStatus{Name: group.Name, Strategy: cmp.Or(group.Strategy, priorityStrategy), Active: group.active, Queued: len(group.waiters)}
 		pool.Members = make([]ModelStatus, 0, len(group.slots)+len(group.disabled))
 		for _, slot := range group.slots {
 			capacity := min(slot.worker.Capacity, slot.model.capacity)
 			pool.Capacity = pool.Capacity.Add(capacity)
 			name := slot.worker.Name
-			member := ModelStatus{Name: name, Active: slot.active, Capacity: capacity}
+			member := ModelStatus{Name: name, Protocol: slot.worker.Protocol, Active: slot.active, Capacity: capacity}
 			if times := slot.worker.latency; times != nil {
 				member.Warmup = &WarmupStatus{Target: workers.runtime.FastestSamples}
 				if slot.worker.staleLatency(now) {
@@ -490,7 +517,7 @@ func (handler *Handler) Status() Status {
 		for _, member := range group.disabled {
 			name := member.Model
 			capacity := min(cmp.Or(member.Capacity, units.UnlimitedSlots), workers.models[name].capacity)
-			pool.Members = append(pool.Members, ModelStatus{Name: name, Capacity: capacity, Disabled: true})
+			pool.Members = append(pool.Members, ModelStatus{Name: name, Protocol: workers.models[name].protocol, Capacity: capacity, Disabled: true})
 		}
 
 		if group.Capacity > 0 {
@@ -502,11 +529,37 @@ func (handler *Handler) Status() Status {
 	}
 
 	result := workers.stats.snapshot(pools...)
+	if !admin && result.Costs != nil {
+		result.Costs.Accounts = nil
+		result.Costs.Models = slices.DeleteFunc(result.Costs.Models, func(cost ModelCost) bool {
+			model := handler.config.Model(cost.Name)
+			return model != nil && slices.Contains(model.APIs, EmbeddingsAPI)
+		})
+	}
+
+	if policy := workers.accounts; admin && policy != nil {
+		result.ProviderAccounts = make(map[string]providerStatus, len(policy.accounts))
+		for name := range policy.accounts {
+			var status providerStatus
+			if ready := policy.ready.Load(); ready != nil {
+				status = (*ready)[name]
+			}
+
+			status.State = policy.state(name, now)
+			if until := policy.quotas[name].quotaUntil; now.Before(until) {
+				status.QuotaUntil = until
+			}
+
+			result.ProviderAccounts[name] = status
+		}
+	}
+
 	result.Change = handler.change
 	result.Models = slices.DeleteFunc(result.Models, func(model ModelStatus) bool { return len(model.Pools) == 0 })
 	for index := range result.Models {
 		model := &result.Models[index]
 		state := workers.models[model.Name]
+		model.Protocol = state.protocol
 		model.Active, model.Capacity = state.active, state.capacity
 		model.Disabled = len(state.groups) == 0
 		model.Available = min(available[model.Name], state.capacity.Remaining(state.active))
@@ -519,5 +572,5 @@ func (handler *Handler) Status() Status {
 func (handler *Handler) serveStatus(out http.ResponseWriter, req *http.Request) {
 	out.Header().Set("Cache-Control", "no-store")
 	out.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(out).Encode(handler.Status())
+	json.NewEncoder(out).Encode(handler.status(false))
 }

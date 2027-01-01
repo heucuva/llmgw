@@ -135,6 +135,10 @@ func (config Config) Validate(listener *apikey.Config) error {
 		paths = append(paths, config.PasskeysFile+".lock")
 	}
 
+	if listener != nil {
+		paths = append(paths, listener.OwnerPath())
+	}
+
 	for _, store := range []*apikey.Config{config.Vault, listener} {
 		if store != nil {
 			paths = append(paths, store.Vault, store.Vault+".lock", store.UnlockFile)

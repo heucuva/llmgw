@@ -1,0 +1,635 @@
+# Private conversations and recovery
+
+[Home](../README.md) | [Clients](clients.md) | [Security](security.md#listener-permissions)
+
+Sessions are optional. Create them explicitly through `/v1/sessions`.
+Ordinary Chat, Responses, Messages and terminal history do not enroll a user,
+and the gateway never imports planner checkpoints into a session. Existing
+client history, planner caching and provider retention are separate policies.
+
+## Enable sessions
+
+Merge these top-level settings into a profile with [listener keys](security.md#listener-api-keys).
+Use unique absolute paths in a private directory. Enabling `listener_access`
+denies every unlisted scope, including for existing keys.
+
+```yaml
+assistant_vault:
+  vault: 'C:\LLMGW\private\assistant.vault'
+  unlock_file: 'C:\LLMGW\private\assistant.unlock'
+sessions:
+  idle_ttl: 30d
+  quota_bytes: 16777216
+listener_access:
+  users:
+    alice: [models:read, chat, sessions:read, sessions:write]
+```
+
+Run the local administrative command once for a **new** vault:
+
+```powershell
+.\llmgw.exe -c $pool assistant init --assistant-passphrase
+```
+
+This creates the independent vault, the configured file slot, a recovery
+passphrase slot and an empty encrypted state file. Without the flag a
+configured unlock file suffices. Omit `unlock_file` for passphrase-only use.
+The hidden prompt requires an interactive terminal. Use `--assistant-passphrase`
+on `serve` or `assistant` commands to choose the passphrase instead of a file.
+`assistant rekey file|passphrase` adds or replaces a slot; `assistant remove-slot
+file|passphrase` refuses to remove the last one. Back up the updated vault
+after changing slots. Existing copies retain their previous unlock methods.
+
+Configuring `assistant_vault` alone does not enable sessions. If the vault
+already exists and has never held data, use `assistant init-state` after
+configuring `sessions`. Never initialize missing state as a substitute for
+recovery. Restart the serving process after storage configuration changes.
+
+## Client requests
+
+For an existing listener, [durable terminal sessions](clients.md#durable-terminal-sessions)
+support `cli --session new` and `cli --session ID` without an operator profile.
+
+Use the listener bearer key. Session routes require `sessions:read`. Mutations
+also require `sessions:write`, and generating a turn additionally requires
+`chat` and consumes the usual request allowance. Each user can see only their
+own sessions. The first version accepts text turns, not tools or attachments.
+
+1. `POST /v1/sessions` with `{"title":"Release notes"}` or `{}` returns
+   HTTP 201, a session `id`, a `revision` and a quoted `ETag` response header.
+2. `POST /v1/sessions/ID/turns` with `{"id":"client-1","user":"Draft an outline"}`
+   and `If-Match` set to that ETag, including quotes. A successful response
+   contains `id`, `user`, `assistant` and a new ETag. Use a unique turn ID of
+   1-64 characters: alphanumeric first, then alphanumeric or `_.@-`.
+3. `GET /v1/sessions/ID` retrieves the transcript and current ETag. The next
+   turn includes the previously committed conversation as direct Chat input.
+
+| Request | Effect |
+| --- | --- |
+| `GET /v1/sessions` | List metadata, pinned first and then recently updated. |
+| `POST /v1/sessions/search` | Search titles and turns with `{"query":"outline"}`. Results omit turns. |
+| `PATCH /v1/sessions/ID` | Set `title`, `pinned` or `archived`. `{"reset":true}` clears turns. |
+| `POST /v1/sessions/ID/fork` | Create an independent copy with `{}` or set new metadata. |
+| `DELETE /v1/sessions/ID` | Delete this session from live state, not existing backups. |
+
+Send the current `If-Match` for changes to the conversation above, including
+fork. Stale writes return 412. A simultaneous turn, archived conversation or
+changed input for an existing turn ID returns 409. Repeating a committed turn
+ID with identical text returns its saved answer without generating again.
+This only deduplicates retained turns. A crash or failed commit after a
+provider request can still incur cost. Read the session before retrying.
+
+## Browser sessions
+
+[WebChat](clients.md#webchat) lists, searches and reads the same private
+conversations as the terminal. Create a conversation with an optional title.
+An existing pinned agent still governs its session; binding changes are not
+available here. Archived conversations and child tasks are read-only in the UI.
+
+Typing edits only the current page. **Save draft** writes a [private draft](#private-drafts)
+without sending. **Load saved draft** retrieves the current text and its own
+revision. Sending that exact text submits the reviewed revision. Editing the
+text before sending leaves the previously saved draft intact unless you save
+the replacement first. A stale revision cannot overwrite a newer draft.
+Refresh the conversation or explicitly load the latest draft after a conflict.
+
+Sends are attached to the browser request. Stopping, disconnecting, signing
+out or grant expiry cancels pending generation, but a provider may already
+have billed for it or a reply may already have committed. Check the transcript
+before sending again. The page never automatically retries a send.
+
+## Pinned agents
+
+`GET /v1/models/agent:review` returns the current `agent_revision` for an
+[authorized agent](configuration.md#named-agents). To assign it at creation,
+send `{"agent":"review","agent_revision":"REVISION"}` with the actual revision
+to `POST /v1/sessions`. The stored binding contains the name and revision,
+not a copy of the instructions. A fork inherits the binding unless explicitly
+assigned another agent. A single-session transfer copies only text and title.
+
+A changed profile, removed agent or lost agent access blocks new turns with
+409. Authorized owners can still read the transcript. After reviewing the
+intended agent, send both fields to `PATCH /v1/sessions/ID` with the current
+session `If-Match`. This explicitly allows future sends to use the existing
+transcript with the new agent. Rebinding changes the session ETag and
+invalidates the previous Responses ID. No inference occurs during rebind.
+
+To associate a session with an allowed project, include `"project":"release"`
+alongside `agent` and `agent_revision` at creation or in a conditional patch.
+Use `"project":""` with the same fields to remove the binding. Changing to
+another agent on a project-bound session requires an explicit project choice
+or removal. The binding never grants filesystem access or sends project
+contents to a model.
+
+## OpenAI session turns
+
+Set `X-LLMGW-Session: ID` **on every stateful call** to `/v1/responses` or
+`/v1/chat/completions`. Use the session ID from creation, the same listener
+permissions as a session turn, and model `llmgw` or the pinned alias such as
+`agent:review`. Without this header there
+is no local transcript lookup or write. Neither `user` nor `store` selects
+an owner or creates a session.
+
+With the OpenAI JavaScript SDK, `session` is the JSON from session creation
+and `etag` is its quoted ETag header:
+
+```js
+const headers = { 'X-LLMGW-Session': session.id };
+const first = await client.responses.create(
+  { model: 'llmgw', input: 'Draft a short outline.' },
+  { headers: { ...headers, 'If-Match': etag } }
+);
+const next = await client.responses.create(
+  { model: 'llmgw', input: 'Expand the first point.', previous_response_id: first.id },
+  { headers }
+).withResponse();
+const chat = await client.chat.completions.create(
+  { model: 'llmgw', messages: [{ role: 'user', content: 'Summarize it.' }] },
+  { headers: { ...headers, 'If-Match': next.response.headers.get('etag') } }
+);
+```
+
+Send only the new user text. Chat requires the current `If-Match`. Responses
+can use the latest local `previous_response_id` instead; if both are given,
+both must match. An inaccessible session or unavailable response ID gives
+404, a missing or stale ETag gives 412, and a busy session gives 409.
+The ID survives a listener restart but cannot cross a fork, owner recovery,
+conversation edit, subsequent turn, reset, deletion or expiry. After a lost
+response, read the current transcript before retrying. The gateway does not
+offer a separate remote response store or forward local IDs to providers.
+
+These are direct, non-streaming text turns. Omit `store` or set it to `true`
+for local storage; `false` conflicts with the session header. The gateway
+requests `store: false` upstream. Provider retention policies still apply.
+Responses `instructions` apply only to that request. Only a complete user
+and assistant pair is persisted. Use ordinary full-history requests for
+tools, streaming, attachments, or workflows.
+
+## Private drafts
+
+Each session has one optional encrypted draft. Saving a draft while another
+turn runs neither interrupts it nor schedules a model call. Drafts have their
+own revision and do not extend the conversation's idle lifetime.
+
+1. `PUT /v1/sessions/ID/draft` with `If-None-Match: *` and
+  `{"user":"Check the conclusion"}` creates a draft. A 412 means the
+  precondition failed. Use `GET` on the same URL to read the current draft.
+2. Replace it with `PUT` or discard it with `DELETE` using `If-Match`
+  and the quoted **draft** ETag. These operations need session write access.
+3. To submit explicitly, `POST /v1/sessions/ID/turns` with the current
+  **conversation** ETag and `{"id":"client-3","user":"Check the conclusion","draft_revision":"REVISION"}`.
+  The text and draft revision must match. A successful commit clears only
+  the submitted revision. Failure or a newer draft edit leaves the draft intact.
+
+Drafts survive restart and are included in encrypted data backups. They are
+excluded from transcript reads, searches, shared snapshots and forks. Reset,
+deletion, expiry and administrative ownership relinking clear the draft.
+
+## Detached turns
+
+By default, disconnecting cancels an unfinished send. For clients that need to
+reconnect, set `sessions.max_detached` to a positive concurrency limit, and
+grant the sender `sessions:detach` in addition to `chat`, `sessions:read` and
+`sessions:write`. Omitted or zero capacity disables detached work.
+
+Send `{"id":"client-2","user":"Expand the outline","detach":true}`
+to the usual turns endpoint with `If-Match`. Only explicit `detach: true`
+permits continued inference and potential provider charges after disconnect.
+HTTP 202 includes a `Location` such as `/v1/sessions/ID/turns/client-2`.
+
+- `GET` that location using a current owner key with read access. HTTP 202
+  means running, 200 returns a committed turn and current ETag, and 404
+  means no accessible running or saved turn. This includes failed and
+  canceled sends. A missing turn does not prove a provider did not bill it.
+- `DELETE` that location with owner read and write access to cancel. HTTP 204
+  signals cancellation. A committed turn returns 409 and is not deleted.
+- HTTP 429 on admission indicates the request allowance or detached capacity
+  is exhausted. Each session still admits at most one running turn.
+
+The earliest of `runtime.request_timeout`, session expiry and submitting-key
+expiry bounds generation. Profile reload drains admitted work; shutdown
+cancels unfinished work. The listener rechecks the original key and session
+revision before committing an answer.
+
+### Detached task receipt
+
+`GET /v1/sessions/ID/task` with owner read access returns the latest detached
+turn's `id`, `started_at`, `updated_at` and `state`. It returns 404 if there
+is no accessible receipt. States are `running`, `completed`, `failed`,
+`timed_out`, `canceled` and `interrupted`. Use the turn URL for the answer.
+The receipt holds no prompt, partial reply or provider error. Saving it
+uses encrypted storage quota but does not change the conversation ETag or
+extend the idle lifetime. Admission must save the receipt before dispatch.
+
+Only the latest detached receipt is retained per session. Completed answers
+remain in the transcript. Reset, deletion, expiry and ownership relinking
+clear the receipt. Forking and single-session transfers exclude it. Data
+backups include it: the next listener startup marks any stranded `running`
+receipts `interrupted`, including after restore. An interruption does not
+prove a provider did not bill the request. No work is automatically replayed.
+
+## Delegated tasks
+
+An owner can explicitly start an isolated task under an agent-bound parent.
+The operator must enable both capacities, grant the scopes and allow the
+parent to delegate to the selected child. For example, merge these settings
+with the vault and listener configuration above:
+
+```yaml
+sessions:
+  idle_ttl: 30d
+  quota_bytes: 16777216
+  max_detached: 2
+  max_children: 4
+listener_access:
+  users:
+    alice: [models:read, chat, sessions:read, sessions:write, sessions:detach, sessions:delegate]
+agents:
+  lead:
+    users: [alice]
+    instructions: "Coordinate the release."
+    delegates: [review]
+  review:
+    users: [alice]
+    instructions: "Review the submitted text."
+```
+
+1. Bind the parent to `lead`. Fetch `GET /v1/models/agent:review` for the
+   approved child revision. Both agents must be directly available to you.
+2. `POST /v1/sessions/ID/children` with the parent `If-Match` and
+   `{"id":"check-1","agent":"review","agent_revision":"REVISION","user":"Review this outline: ..."}`.
+   The child receives only its instructions and the submitted text, not
+   the parent transcript, project, instructions, or draft. No tools or
+   nested delegation are available. This is an explicit detached send.
+3. HTTP 202 returns the child `session` ID and a `Location` for its turn.
+   Read the result there or use `GET /v1/sessions/CHILD/task` for status.
+   The session list includes `parent` on each child. Answers are not posted
+   to the parent. Reusing a retained child task ID under one parent gives 409.
+4. Cancel one active turn with `DELETE` on its `Location`, or signal all
+   running children with `POST /v1/sessions/ID/children/cancel` and the
+   current parent `If-Match`. The response reports `canceled`. This leaves
+   the parent's own turn, transcript and completed children alone.
+
+The caller's listener limit, both agent request limits, the smaller applicable
+output cap, provider quotas and global detached capacity still apply.
+`max_children` caps all retained children per parent, including completed or
+canceled tasks. Zero or omission disables new delegation. To release a slot,
+delete a child with its own ETag. Child sessions otherwise remain read-only:
+no edits, further sends, shares, exports or forks. A child cannot outlive
+its parent. Parent reset or deletion cancels unfinished tasks and removes
+children. Relinking a parent removes children too; the offline preview
+reports `children_removed` and must be repeated if a child outcome changes.
+
+## Session events
+
+`GET /v1/sessions/ID/events` returns a server-sent event stream for the
+owner. Each `turn` event identifies a committed turn and carries an opaque
+SSE `id`. The `session` event reports the latest revision and turn count.
+Events exclude titles, drafts, prompts and replies. Retrieve the content
+with `GET /v1/sessions/ID/turns/TURN_ID`. This is a commit stream, not a
+live token stream.
+
+Send the last SSE ID as `Last-Event-ID` to resume **after** that turn,
+including after a restart. Without a cursor the stream starts with all
+retained turns. Forks get independent cursors. For a stale or foreign
+cursor, HTTP 410 means to read the session again. The listener rechecks
+key and session ownership at `runtime.progress_interval`, ends the stream
+on loss of access, and bounds each connection by `runtime.request_timeout`.
+Closing a viewer does not cancel a detached send.
+
+## Local live control
+
+The optional `llmgw.session.v1` WebSocket observes **one owned session**.
+It is an llmgw protocol, not an OpenClaw-compatible handshake or an admin
+channel. Set `sessions.max_control_connections` to a positive listener-wide
+connection cap and grant both `control:read` and `sessions:read`. Restart
+the listener after changing the profile. Zero or omission disables the route.
+
+Use a native WebSocket client with a direct connection to the configured
+numeric loopback address. Upgrade `GET /v1/sessions/ID/control` with these
+headers in addition to the standard WebSocket handshake:
+
+```http
+Authorization: Bearer LISTENER_KEY
+Sec-WebSocket-Protocol: llmgw.session.v1
+```
+
+Do not put credentials in the URL. Query strings, browser origins and
+forwarding headers are rejected. Do not expose this listener via a proxy.
+The endpoint accepts exactly the protocol above. An unknown protocol returns
+400, insufficient permissions 403, an unavailable session 404 and exhausted
+connection capacity 503. Client application messages close the connection
+with code 1008. Standard WebSocket ping, pong and close frames are supported.
+
+Without a cursor, the first text frame is a current JSON snapshot. On later
+commits, `turn` frames precede the updated `session` frame. For example:
+
+```json
+{"type":"turn","cursor":"CURSOR"}
+{"type":"session","revision":"REVISION","turns":2,"cursor":"CURSOR","task":null}
+```
+
+`cursor` is empty before the first retained cursor. `task` is null or the
+latest [detached receipt](#detached-task-receipt) with `id`, `state`,
+`started_at` and `updated_at`. Task changes can produce a new snapshot with
+the same session revision. No titles, transcripts, drafts, notes or other
+sessions are sent. Read text through the authorized HTTP endpoints.
+
+On reconnect, send `Last-Event-ID: CURSOR` to receive later committed
+cursors followed by the current snapshot. These are the same cursors as
+[session events](#session-events). HTTP 410 means to read the session again.
+Only the latest task state is retained, not a history of intermediate states.
+Access and changes are checked at `runtime.progress_interval`. Connections
+end on loss of access, drain, shutdown or `runtime.request_timeout`.
+`runtime.event_bytes` limits each frame and `runtime.idle_timeout` bounds
+writing one batch. A disconnected viewer never cancels submitted work.
+
+## Read-only snapshots
+
+To share a fixed set of completed turns, add `sessions.sharing` and enable
+the [independent approval queue](workflows.md#independent-sharing-approval).
+The same queue also gates personal workflow additions. Merge the following
+into your profile; keep the vault and listener settings above.
+
+```yaml
+sessions:
+  idle_ttl: 30d
+  quota_bytes: 16777216
+  sharing: {ttl: 1h, max_grants: 16}
+listener_access:
+  users:
+   alice: [chat, sessions:read, sessions:write, sessions:share]
+   bob: [sessions:read]
+   reviewer: [approvals:decide]
+  share_approval: {ttl: 5m, max_pending: 32}
+```
+
+1. The owner sends `POST /v1/sessions/ID/shares/bob` with the current
+  `If-Match` and no body. The session must contain a completed turn. A 202
+  approval receipt is **not** a grant. Give its ID to the reviewer.
+2. The independent reviewer checks `GET /v1/approvals/APPROVAL_ID`. Verify
+  the `sessions.snapshot` action, requester, destination, revision, turn
+  count and lifetime. The receipt omits titles and messages. Send
+  `POST /v1/approvals/APPROVAL_ID` with `{"decision":"approve"}` or
+  `{"decision":"deny"}`.
+3. The original owner key repeats the POST with the same `If-Match` plus
+  `X-LLMGW-Approval: APPROVAL_ID`. The 200 response contains a new grant
+  `id`, recipient, turn count and expiry. Give the grant ID to Bob.
+4. Bob authenticates with his own key and calls `GET /v1/session-shares/GRANT_ID`.
+  The result contains only the approved turns and expiry. The grant cannot
+  open or modify the source, send turns, fork or reshare it. Refreshing the
+  snapshot requires fresh approval and replaces the previous grant.
+
+The owner lists grants with `GET /v1/sessions/ID/shares`. To revoke a grant
+and cancel pending refreshes, send `DELETE /v1/sessions/ID/shares/bob`.
+Revocation needs no ETag, approval or `sessions:share` grant. The owner still
+needs read and write access. Reset and deletion revoke shares. Copies already
+read by a recipient cannot be recalled.
+
+The grant lifetime cannot extend beyond the original session expiry. Grants
+are bounded, process-local references, not copies of the transcript. Restart,
+profile reload and offline recovery clear them. Backups never restore grants.
+Reusing a deleted username does not inherit a grant. A full queue or grant
+limit returns 429; ask for a fresh approval if the apply step failed.
+
+## Encrypted transfers
+
+Grant `sessions:transfer` separately to an owner with `sessions:read`.
+Import also requires `sessions:write`. Neither operation needs `chat` or
+calls a model. These archives work only with **the same assistant vault and
+the same active owner link**. Sibling and rotated keys work. Reissuing a
+username after losing its last key, or replacing the listener vault, does not.
+
+1. `POST /v1/sessions/ID/export` with the quoted current `If-Match` and
+  no body returns `application/octet-stream`. Keep the response as binary.
+2. `POST /v1/sessions/import` with those exact bytes as the request body
+  creates a new private conversation. HTTP 201 returns metadata, `Location`
+  and a fresh `ETag`. Each successful import makes a separate copy.
+
+Only the title and completed user/assistant pairs travel. Turn IDs, cursors,
+timestamps and the idle lifetime start fresh. Drafts, shares, pins, archive
+status, credentials and continuation IDs do not transfer. The encrypted
+file remains independent of later changes, deletion and expiry of the source.
+Protect and delete copies separately. There is no plaintext transfer format.
+
+The file must fit `sessions.quota_bytes` and `runtime.request_bytes`; export
+also checks `runtime.reply_bytes`. The resulting store must fit its quota.
+Invalid, damaged and inaccessible files return the same 400. This is not an
+instance backup or ownership recovery mechanism; use [backup and restore](#backup-and-restore)
+and [owner recovery](#recover-an-owner) for those operations.
+
+## Private notes
+
+Personal memory is optional. The gateway saves only notes explicitly written
+by the owner. It never creates notes from a conversation, model response,
+tool, file or planner entry. Search is local. To use a note in a request,
+read it and include the selected text yourself. That text is then part of
+the request and subject to its normal storage and provider policies.
+
+Merge `memory` into the [session storage settings](#enable-sessions) and add
+the relevant listener scopes. A notes-only user needs no chat or session
+permissions. Restart the listener after changing the profile.
+
+```yaml
+sessions:
+  idle_ttl: 30d
+  quota_bytes: 16777216
+  memory:
+    max_notes: 100
+    max_bytes: 65536
+listener_access:
+  users:
+    alice: [memory:read, memory:write]
+```
+
+All note routes require `memory:read`. Create, replace and delete also
+require `memory:write`. Use the listener bearer key. No session ID is needed.
+
+| Request | Result |
+| --- | --- |
+| `POST /v1/memory/notes` with `{"text":"Use SI units for reports."}` | 201, the note, `Location` and a quoted `ETag`. |
+| `GET /v1/memory/notes` | Owner's IDs, revisions and timestamps in `data`, newest update first. |
+| `POST /v1/memory/notes/search` with `{"query":"SI units"}` | Same metadata for case-insensitive substring matches. No text in the URL or results. |
+| `GET /v1/memory/notes/ID` | The note including `text` and the current `ETag`. |
+| `PUT /v1/memory/notes/ID` with `{"text":"Use metric units."}` | Replace the text with the current `If-Match`; returns a new `ETag`. |
+| `DELETE /v1/memory/notes/ID` | Delete from live storage with the current `If-Match`; returns 204. |
+
+Missing or stale edit and delete preconditions return 412. Unknown and
+other owners' IDs both return 404. Both limits must be positive. `max_bytes`
+counts the combined UTF-8 bytes of the owner's note text and cannot exceed
+`sessions.quota_bytes`. The encrypted file quota also applies. Exceeding a
+limit returns 507; no notes are evicted. Lowering note limits still permits
+reads, replacements that do not increase text size, and deletions.
+
+Notes have **no idle expiry**. Disabling `sessions.memory` removes the routes
+but retains existing notes. Conversation reset, deletion, sharing, forks,
+transfers and relinking do not affect or include them. Sibling and rotated
+keys share the same owner and allowance. Once the last active key is lost,
+a reissued username cannot read the old notes, even after session recovery.
+
+## Private reminders
+
+One-time reminders are optional, private and independent of conversations.
+Merge these fields into the existing [encrypted session configuration](#enable-sessions)
+and the intended user's listener scopes:
+
+```yaml
+sessions:
+  reminders:
+    max_reminders: 50
+    max_bytes: 32768
+listener_access:
+  users:
+    alice: [reminders:read, reminders:write]
+```
+
+Use the listener bearer key on a direct native loopback connection. No
+conversation ID, session permissions or chat access are needed. All routes
+require `reminders:read`; creation, acknowledgment and deletion also require
+`reminders:write`. Browser, forwarded and query-string requests are refused.
+
+| Request | Result |
+| --- | --- |
+| `POST /v1/reminders` with `{"text":"Check release notes","due_at":"2030-06-20T09:00:00-04:00"}` | 201, reminder with text, `Location` and a quoted `ETag`. |
+| `GET /v1/reminders` | All owner metadata in `data`, earliest due time first, with `state` of `scheduled`, `due` or `acknowledged`. |
+| `GET /v1/reminders/inbox` | Only due, unacknowledged metadata. Reading does not dismiss reminders. |
+| `GET /v1/reminders/ID` | Full reminder including text and the current `ETag`. |
+| `POST /v1/reminders/ID/acknowledge` | Empty body and exact `If-Match`. Returns the retained reminder with `acknowledged_at` and a new `ETag`. |
+| `DELETE /v1/reminders/ID` | Empty body and exact `If-Match`. Cancels or removes a record in any state; returns 204. |
+
+Choose a **future** RFC 3339 timestamp with seconds and an explicit `Z` or
+numeric offset. Times are stored in UTC. The gateway checks the clock when
+the inbox is read. A reminder is due at that instant or later, including
+after downtime. There is no timer, polling worker, recurrence, automatic
+message, external notification, inference, workflow or tool invocation.
+To change a reminder, delete it and create a new one.
+
+Blank text and invalid times return 400. Missing or foreign records return
+404, early or repeated acknowledgment returns 409, and stale or missing
+`If-Match` returns 412. All retained records count toward the owner's
+positive `max_reminders` and `max_bytes` (combined UTF-8 text bytes). The
+latter must fit `sessions.quota_bytes`. A full quota returns 507 without
+eviction. Acknowledgment does not free space; deletion does.
+
+There is no idle expiry. Disabling `sessions.reminders` removes the routes
+without deleting records. Sibling and rotated keys retain access. A reissued
+username cannot inherit reminders. No conversation operation, including
+sharing, transfer or relinking, includes them.
+
+## Private text attachments
+
+An owner can keep named UTF-8 text files in the encrypted assistant store,
+independent of any conversation. Add these settings to an existing keyed
+sessions profile, retaining any other scopes the user needs:
+
+```yaml
+sessions:
+  attachments:
+    max_files: 20
+    max_file_bytes: 65536
+    max_bytes: 524288
+listener_access:
+  users:
+    alice: [attachments:read, attachments:write]
+```
+
+Use the original listener bearer key on direct numeric loopback. Browser,
+forwarded and query-string requests are rejected. All routes require
+`attachments:read`; POST and DELETE additionally require `attachments:write`.
+No session ID, conversation access or model permissions are required.
+
+| Request | Result |
+| --- | --- |
+| `POST /v1/attachments` with `{"name":"draft.txt","text":"First draft"}` | 201, metadata, `Location` and quoted `ETag`. No text echoed. |
+| `GET /v1/attachments` | `data` array of metadata sorted by filename. |
+| `GET /v1/attachments/ID` | Metadata, exact `text` and `ETag`. Unknown or inaccessible IDs return 404. |
+| `DELETE /v1/attachments/ID` | Empty body and the exact `If-Match` tag. Returns 204 or 412 for missing or stale tags. |
+
+Metadata includes `id`, `revision`, `created_at`, `name` and UTF-8 `bytes`.
+The name is a case-sensitive label, never a filesystem path. Use 1 to 255
+printable UTF-8 bytes without surrounding spaces, path separators or colons.
+`.` and `..` are invalid. Only the two JSON fields shown are accepted;
+`text` may be empty but cannot contain NUL. No paths or URLs are opened.
+
+The three limits are positive and apply per original owner. The size caps
+count text bytes. Keep `max_file_bytes` within `max_bytes` and `max_bytes`
+within `sessions.quota_bytes`. The whole JSON request must also fit
+`runtime.request_bytes`. A single oversized request or file returns 413.
+Exceeding the count, combined text bytes or encrypted state quota returns
+507 without evicting other data. An existing name returns 409. To replace
+a file, delete it and upload a new one with a new ID and revision.
+
+Attachments have no idle expiry. Reducing limits leaves existing files
+readable and removable. Disabling the policy preserves data and backups.
+Active sibling and rotated keys retain access. Reissued usernames do not.
+No automatic inclusion in messages, search, prompts, workflows, WebChat,
+forks, shares, session transfers or ownership relinks occurs.
+
+## Storage limits
+
+The versioned encrypted snapshot is `<assistant vault>.state`. One serving
+process holds `<assistant vault>.state.lock`. Updates replace the whole
+snapshot atomically, so size the store for a small local deployment. Both
+`idle_ttl` and `quota_bytes` are required. Expiry is measured from creation
+or the last successful change, not reads. Pinning or archiving does not exempt
+a session. Expired entries are filtered at access and pruned on startup,
+successful access or backup. This is not a background secure-erasure timer.
+The quota covers the encrypted file. A write that would exceed it returns
+507 without evicting active sessions or committing a partial turn.
+
+## Backup and restore
+
+Use the [offline recovery inventory](operations.md#recovery-inventory) to
+check for missing core files without opening vaults. It does not replace
+archive verification or a restore preview.
+
+Back up the **original assistant vault separately** and retain an unlock
+method in a different secure location. Data archives contain no vault, unlock
+file, profile, listener or provider credentials. This is not a whole-instance
+backup. Backups and restore previews can run while serving.
+
+```powershell
+.\llmgw.exe -c $pool assistant backup D:\Backups\sessions.enc
+.\llmgw.exe -c $pool assistant restore D:\Backups\sessions.enc
+```
+
+The preview authenticates the archive, validates its format and reports counts
+for unexpired `sessions`, `notes`, `reminders` and `attachments`, whether state
+exists and a revision. Restore replaces **all four collections**, even when
+their routes are disabled. An older archive missing a collection replaces it
+with an empty one. Restoring an unacknowledged overdue reminder puts it back
+in the inbox.
+Stop the listener before applying. Review a new preview if the archive or live
+state changed.
+
+```powershell
+.\llmgw.exe -c $pool assistant restore D:\Backups\sessions.enc --apply REVISION --rollback D:\Backups\previous.enc
+```
+
+The rollback file must be new and is verified before replacing existing
+state. For an empty destination, configure the restored assistant vault and
+omit `--rollback`. To revert, preview and restore the previous file using the
+same procedure. Existing backups and rollback files may retain subsequently
+deleted sessions, notes, reminders and attachments. Restoring one can bring them back.
+
+## Recover an owner
+
+The listener stores an encrypted ownership record in `<listener vault>.owners`.
+Keep that file with its matching listener vault. Active sibling keys and key
+rotations retain session ownership, but deleting or expiring every key ends
+that identity. A new listener vault or a missing ownership file also requires
+explicit recovery. Do not mix an old ownership file with a new listener vault.
+Only sessions can be relinked. Notes, reminders and attachments stay with the original owner;
+username-owned personal workflows are separate.
+
+An administrator can preview former sessions for the same verified username
+and relink **one** to its current active keys. Check the identity out of band
+before proceeding. The preview shows IDs and dates without titles or messages.
+Stop the listener before applying. The selected user's current keys and the
+session revision must still match the preview. `--passphrase` unlocks the
+listener vault; `--assistant-passphrase` unlocks the assistant vault.
+
+```powershell
+.\llmgw.exe -c $pool assistant relink alice
+.\llmgw.exe -c $pool assistant relink alice SESSION_ID --apply REVISION
+```

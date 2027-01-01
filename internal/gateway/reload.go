@@ -42,8 +42,24 @@ func effectiveProfile(config Config) map[string]json.RawMessage {
 	return fields
 }
 
-func (model Model) plannerBinding() string {
-	return string(planJSON([]string{model.BaseURL, model.Model, model.KeyEnv, model.PlanningAPI}))
+func (config Config) plannerBinding(model Model) string {
+	fields := []string{model.BaseURL, model.Model, model.KeyEnv, model.PlanningAPI}
+	if model.Protocol != "" {
+		fields = append(fields, model.Protocol)
+	}
+
+	if model.Protocol == OpenRouterChat {
+		fields = append(fields, model.OpenRouterProvider)
+	}
+
+	if model.Account != "" {
+		fields = append(fields, "account:"+model.Account, string(planJSON(config.ProviderAccounts[model.Account])))
+		if config.ProviderAccounts[model.Account].Vault && config.ProviderVault != nil {
+			fields = append(fields, config.ProviderVault.Vault)
+		}
+	}
+
+	return string(planJSON(fields))
 }
 
 func profileDiff(current, next Config) ProfileChange {
@@ -67,7 +83,7 @@ func profileDiff(current, next Config) ProfileChange {
 			"runtime.workflow_directory", "runtime.workflow_output", "runtime.workflow_debug",
 			"rules.queue", "runtime.profile_interval", "runtime.progress_interval", "runtime.profile_indent", "runtime.help_width", "runtime.probe_timeout",
 			"runtime.console_bytes", "runtime.console_key_bytes", "runtime.refresh_interval", "runtime.refresh_timeout", "runtime.scroll_margin":
-		case "listen", "api_keys", "admin", "runtime.quiet", "runtime.request_usage", "runtime.workflow_team",
+		case "listen", "api_keys", "listener_access", "admin", "provider_vault", "assistant_vault", "sessions", "agents", "agent_cards", "managed_tools", "research", "notifications", "anthropic_listener", "anthropic_aliases", "runtime.quiet", "runtime.request_usage", "runtime.workflow_team",
 			"runtime.header_bytes", "runtime.header_timeout", "runtime.read_timeout", "runtime.idle_timeout", "runtime.ollama_binary":
 			change.State = "restart"
 		default:
@@ -80,10 +96,11 @@ func profileDiff(current, next Config) ProfileChange {
 	slices.Sort(change.Fields)
 	if planner := current.Pool(plannerPool); planner != nil && !planner.Disabled {
 		updated := next.Pool(plannerPool)
-		change.ClearCache = updated == nil || updated.Disabled || slices.Contains(change.Fields, "planner_cache")
+		change.ClearCache = updated == nil || updated.Disabled || slices.Contains(change.Fields, "planner_cache") ||
+			slices.Contains(change.Fields, "user_provider_accounts") || slices.Contains(change.Fields, "default_provider_account")
 		for _, model := range current.Models {
 			other := next.Model(model.Name)
-			if other == nil || other.plannerBinding() != model.plannerBinding() {
+			if other == nil || next.plannerBinding(*other) != current.plannerBinding(model) {
 				change.ClearCache = true
 				break
 			}
@@ -152,6 +169,18 @@ func (handler *Handler) beginDrain(revision string) <-chan struct{} {
 
 	handler.change.State = "draining"
 	handler.drained = make(chan struct{})
+	if handler.webchat != nil {
+		handler.webchat.reset()
+	}
+
+	if handler.notifications != nil {
+		clear(handler.notifications.clients)
+	}
+
+	for _, cancel := range handler.controls {
+		cancel()
+	}
+
 	if handler.active == 0 {
 		close(handler.drained)
 	}
@@ -193,6 +222,15 @@ func (workers *pool) inherit(old *pool) {
 	}
 
 	workers.stats.inheritCosts(old.stats, costs)
+	if workers.accounts != nil && old.accounts != nil {
+		for name, account := range workers.accounts.accounts {
+			prior, ok := old.accounts.accounts[name]
+			if ok && prior.KeyEnv == account.KeyEnv && prior.BaseURL == account.BaseURL && prior.Protocol == account.Protocol {
+				workers.accounts.quotas[name].quotaUntil = old.accounts.quotas[name].quotaUntil
+			}
+		}
+	}
+
 	if workers.escalated != nil && old.escalated != nil {
 		workers.escalated = old.escalated
 	}
@@ -240,6 +278,15 @@ func (workers *pool) inherit(old *pool) {
 }
 
 func (handler *Handler) replace(next Config, services map[string]*npu.Service) error {
+	if next.ProviderVault != nil {
+		handler.mu.Lock()
+		store := handler.config.providers
+		handler.mu.Unlock()
+		if err := next.BindProviderStore(store); err != nil {
+			return err
+		}
+	}
+
 	workers, err := configuredPool(next, services)
 	if err != nil {
 		return err
@@ -284,23 +331,75 @@ func (handler *Handler) replace(next Config, services map[string]*npu.Service) e
 	api.options.Fingerprint = next.Fingerprint()
 	api.history = classificationHistory{capacity: workers.runtime.HistoryPrefixes}
 	api.users = nil
+	if handler.shares != nil {
+		handler.shares.invalidate("")
+	}
+
 	handler.config = next
 	return nil
 }
 
-func (handler *Handler) generate(out http.ResponseWriter, req *http.Request) {
+const (
+	livePath  = "/livez"
+	readyPath = "/readyz"
+)
+
+func (handler *Handler) serveHealth(out http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodGet {
+		out.Header().Set("Allow", http.MethodGet)
+		out.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	handler.mu.Lock()
+	listen := handler.config.Listen
+	closing, draining := handler.closing, handler.drained != nil
+	handler.mu.Unlock()
+	if !directControlRequest(req, listen) || req.URL.ForceQuery {
+		out.WriteHeader(http.StatusForbidden)
+		return
+	}
+
+	if closing || draining && req.URL.Path == readyPath {
+		out.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+
+	out.WriteHeader(http.StatusOK)
+}
+
+func (handler *Handler) beginRequest(out http.ResponseWriter, req *http.Request) bool {
 	handler.mu.Lock()
 	if handler.drained != nil {
 		delay := time.Duration(handler.router.workers.runtime.RetryAfter)
 		handler.mu.Unlock()
 		out.Header().Set("Retry-After", fmt.Sprint(1+int64((delay-1)/time.Second)))
-		writeError(out, http.StatusServiceUnavailable, "gateway is draining for a profile reload; retry shortly")
-		return
+		listenerError(out, req, http.StatusServiceUnavailable, "gateway is draining for a profile reload; retry shortly")
+		return false
 	}
 
 	handler.active++
 	handler.mu.Unlock()
+	return true
+}
+
+func (handler *Handler) generate(out http.ResponseWriter, req *http.Request) {
+	if !handler.beginRequest(out, req) {
+		return
+	}
+
 	defer handler.finishRequest()
+	if len(req.Header.Values(sessionHeader)) != 0 {
+		handler.sessionOpenAI(out, req)
+		return
+	}
+
+	handler.router.workers.accounts.refresh()
+	if req.Context().Value(messagesRequestKey{}) != nil {
+		handler.serveMessages(out, req)
+		return
+	}
+
 	handler.router.route(out, req)
 }
 

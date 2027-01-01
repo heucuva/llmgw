@@ -555,7 +555,7 @@ export function cacheDetails(file, summary) {
 }
 
 const costNumber = new Intl.NumberFormat([], {maximumSignificantDigits: 5});
-const costLabels = {input: 'Input', cached_input: 'Cached input', cache_write: 'Cache writes', cache_write_12h: 'Cache writes (12h)', output: 'Output'};
+const costLabels = {input: 'Input', cached_input: 'Cached input', cache_write: 'Cache writes', cache_write_5m: 'Cache writes (5m)', cache_write_1h: 'Cache writes (1h)', cache_write_12h: 'Cache writes (12h)', output: 'Output'};
 
 function renderCosts(report, history, home) {
   if (home) byID('cost-summary').hidden = !report;

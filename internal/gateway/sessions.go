@@ -1,0 +1,270 @@
+package gateway
+
+import (
+	"encoding/json"
+	"errors"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/heucuva/llmgw/internal/apikey"
+	"github.com/heucuva/llmgw/internal/codec"
+	"github.com/heucuva/llmgw/internal/units"
+)
+
+const sessionFormat = 1
+
+type SessionPolicy struct {
+	WebChat               *WebChatPolicy    `json:"webchat,omitempty"`
+	MaxControlConnections int               `json:"max_control_connections,omitempty"`
+	Memory                *MemoryPolicy     `json:"memory,omitempty"`
+	Reminders             *ReminderPolicy   `json:"reminders,omitempty"`
+	Attachments           *AttachmentPolicy `json:"attachments,omitempty"`
+	MaxChildren           int               `json:"max_children,omitempty"`
+	MaxDetached           int               `json:"max_detached,omitempty"`
+	IdleTTL               units.Duration    `json:"idle_ttl"`
+	QuotaBytes            units.ByteSize    `json:"quota_bytes"`
+	Sharing               *SnapshotPolicy   `json:"sharing,omitempty"`
+}
+
+type sessionIndex struct {
+	Version     int                         `json:"version"`
+	Sessions    map[string]*storedSession   `json:"sessions"`
+	Notes       map[string]storedNote       `json:"notes,omitempty"`
+	Reminders   map[string]storedReminder   `json:"reminders,omitempty"`
+	Attachments map[string]storedAttachment `json:"attachments,omitempty"`
+}
+
+type storedSession struct {
+	Receipt      *sessionReceipt `json:"receipt,omitempty"`
+	ResponseID   string          `json:"response_id,omitempty"`
+	Draft        *sessionDraft   `json:"draft,omitempty"`
+	Owner        string          `json:"owner"`
+	Username     string          `json:"username"`
+	Conversation conversation    `json:"conversation"`
+}
+
+type conversation struct {
+	Parent        string        `json:"parent,omitempty"`
+	Project       string        `json:"project,omitempty"`
+	Agent         string        `json:"agent,omitempty"`
+	AgentRevision string        `json:"agent_revision,omitempty"`
+	ID            string        `json:"id"`
+	Title         string        `json:"title"`
+	Revision      string        `json:"revision"`
+	Created       time.Time     `json:"created_at"`
+	Updated       time.Time     `json:"updated_at"`
+	Expires       time.Time     `json:"expires_at"`
+	Pinned        bool          `json:"pinned"`
+	Archived      bool          `json:"archived"`
+	Turns         []sessionTurn `json:"turns,omitempty"`
+}
+
+type sessionTurn struct {
+	Cursor    string `json:"cursor,omitempty"`
+	ID        string `json:"id"`
+	User      string `json:"user"`
+	Assistant string `json:"assistant"`
+}
+
+func (policy SessionPolicy) validate() error {
+	if policy.MaxControlConnections < 0 {
+		return errors.New("sessions.max_control_connections must be nonnegative")
+	}
+
+	if memory := policy.Memory; memory != nil && (memory.MaxNotes < 1 || memory.MaxBytes < 1 || memory.MaxBytes > policy.QuotaBytes) {
+		return errors.New("sessions.memory requires positive max_notes and max_bytes within the assistant quota")
+	}
+
+	if reminders := policy.Reminders; reminders != nil && (reminders.MaxReminders < 1 || reminders.MaxBytes < 1 || reminders.MaxBytes > policy.QuotaBytes) {
+		return errors.New("sessions.reminders requires positive max_reminders and max_bytes within the assistant quota")
+	}
+
+	if files := policy.Attachments; files != nil && (files.MaxFiles < 1 || files.MaxFileBytes < 1 || files.MaxFileBytes > files.MaxBytes || files.MaxBytes > policy.QuotaBytes) {
+		return errors.New("sessions.attachments requires positive max_files and max_file_bytes <= max_bytes within the assistant quota")
+	}
+
+	if policy.MaxChildren < 0 || policy.MaxChildren > 0 && policy.MaxDetached == 0 {
+		return errors.New("sessions.max_children must be nonnegative and requires positive max_detached when enabled")
+	}
+
+	const minimumSnapshot = 128
+	if policy.MaxDetached < 0 {
+		return errors.New("sessions.max_detached must be nonnegative")
+	}
+
+	if policy.IdleTTL <= 0 || policy.QuotaBytes < minimumSnapshot || policy.QuotaBytes >= math.MaxInt {
+		return errors.New("sessions requires positive idle_ttl and quota_bytes of at least 128 bytes within the address space")
+	}
+
+	return nil
+}
+
+func (policy SessionPolicy) Initialize(store *apikey.AssistantStore) error {
+	data, err := json.Marshal(sessionIndex{Version: sessionFormat, Sessions: make(map[string]*storedSession)})
+	if err != nil {
+		return err
+	}
+
+	return store.CreateState(int64(policy.QuotaBytes), data)
+}
+
+func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bool, error) {
+	var index sessionIndex
+	if codec.Decode(data, &index) != nil || index.Version != sessionFormat || index.Sessions == nil {
+		return sessionIndex{}, false, errors.New("invalid or unsupported assistant state version")
+	}
+
+	if index.Notes == nil {
+		index.Notes = make(map[string]storedNote)
+	}
+
+	for id, note := range index.Notes {
+		if !note.valid(id) {
+			return sessionIndex{}, false, errors.New("invalid assistant memory note")
+		}
+	}
+
+	if index.Reminders == nil {
+		index.Reminders = make(map[string]storedReminder)
+	}
+
+	for id, item := range index.Reminders {
+		if !item.valid(id) {
+			return sessionIndex{}, false, errors.New("invalid assistant reminder")
+		}
+	}
+
+	if index.Attachments == nil {
+		index.Attachments = make(map[string]storedAttachment)
+	}
+
+	if !index.validAttachments() {
+		return sessionIndex{}, false, errors.New("invalid assistant attachment")
+	}
+
+	changed := false
+	for id, session := range index.Sessions {
+		if session == nil || !apikey.ValidName(session.Owner) || !apikey.ValidName(session.Username) {
+			return sessionIndex{}, false, errors.New("invalid assistant session owner")
+		}
+
+		chat := &session.Conversation
+		if chat.Project != "" && (chat.Agent == "" || !routeName.MatchString(chat.Project)) {
+			return sessionIndex{}, false, errors.New("invalid assistant session project binding")
+		}
+
+		if chat.Agent != "" || chat.AgentRevision != "" {
+			if !routeName.MatchString(chat.Agent) || !apikey.ValidName(chat.AgentRevision) {
+				return sessionIndex{}, false, errors.New("invalid assistant session agent binding")
+			}
+		}
+
+		if previous := session.ResponseID; previous != "" && (!strings.HasPrefix(previous, sessionResponsePrefix) || !apikey.ValidName(previous) || len(chat.Turns) == 0) {
+			return sessionIndex{}, false, errors.New("invalid session response ID")
+		}
+
+		if draft := session.Draft; draft != nil && (!apikey.ValidName(draft.Revision) || strings.TrimSpace(draft.User) == "") {
+			return sessionIndex{}, false, errors.New("invalid assistant session draft")
+		}
+
+		if chat.ID != id || !apikey.ValidName(id) || !apikey.ValidName(chat.Revision) || chat.Created.IsZero() ||
+			chat.Updated.Before(chat.Created) || !chat.Expires.After(chat.Updated) {
+			return sessionIndex{}, false, errors.New("invalid assistant session metadata")
+		}
+
+		seen := make(map[string]bool)
+		cursors := make(map[string]bool)
+		for _, turn := range chat.Turns {
+			if turn.Cursor != "" && (!apikey.ValidName(turn.Cursor) || cursors[turn.Cursor]) {
+				return sessionIndex{}, false, errors.New("invalid assistant turn cursor")
+			}
+
+			cursors[turn.Cursor] = true
+			if !apikey.ValidName(turn.ID) || seen[turn.ID] || strings.TrimSpace(turn.User) == "" || strings.TrimSpace(turn.Assistant) == "" {
+				return sessionIndex{}, false, errors.New("invalid assistant session turn")
+			}
+
+			seen[turn.ID] = true
+		}
+
+		if receipt := session.Receipt; receipt != nil && !receipt.valid(seen) {
+			return sessionIndex{}, false, errors.New("invalid detached session receipt")
+		}
+
+		if expires := chat.Updated.Add(time.Duration(policy.IdleTTL)); expires.Before(chat.Expires) {
+			chat.Expires = expires
+			changed = true
+		}
+
+	}
+
+	for _, session := range index.Sessions {
+		chat := &session.Conversation
+		if chat.Parent == "" {
+			continue
+		}
+
+		parent := index.Sessions[chat.Parent]
+		if parent == nil || parent.Owner != session.Owner || parent.Username != session.Username || parent.Conversation.Parent != "" ||
+			chat.Agent == "" || chat.Project != "" || session.Receipt == nil || session.Draft != nil || session.ResponseID != "" ||
+			len(chat.Turns) > 1 || len(chat.Turns) == 1 && session.Receipt.State != taskCompleted {
+			return sessionIndex{}, false, errors.New("invalid child session")
+		}
+
+		if expiry := parent.Conversation.Expires; expiry.Before(chat.Expires) {
+			chat.Expires = expiry
+			changed = true
+		}
+	}
+
+	for id, session := range index.Sessions {
+		if !session.Conversation.Expires.After(now) {
+			delete(index.Sessions, id)
+			changed = true
+		}
+	}
+
+	return index, changed, nil
+}
+
+func (policy SessionPolicy) access(store *apikey.AssistantStore, visit func(sessionIndex, time.Time) (bool, error)) error {
+	return store.State(int64(policy.QuotaBytes), true, func(data []byte) ([]byte, error) {
+		now := time.Now().UTC()
+		index, expired, err := policy.decode(data, now)
+		if err != nil {
+			return nil, err
+		}
+
+		changed, err := visit(index, now)
+		if err != nil || !changed && !expired {
+			return nil, err
+		}
+
+		return json.Marshal(index)
+	})
+}
+
+func (policy SessionPolicy) Check(store *apikey.AssistantStore) error {
+	return policy.access(store, func(sessionIndex, time.Time) (bool, error) { return false, nil })
+}
+
+func (policy SessionPolicy) Backup(store *apikey.AssistantStore, destination string) error {
+	if err := policy.Check(store); err != nil {
+		return err
+	}
+
+	return store.Backup(int64(policy.QuotaBytes), destination, func(data []byte) error {
+		_, expired, err := policy.decode(data, time.Now())
+		if expired {
+			return errors.New("session expired during backup; retry")
+		}
+
+		return err
+	})
+}
+
+func (policy SessionPolicy) Restore(store *apikey.AssistantStore, source, revision, rollback string) (string, bool, int, error) {
+	result, err := policy.RestoreState(store, source, revision, rollback)
+	return result.Revision, result.Replacing, result.Sessions, err
+}

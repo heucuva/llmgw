@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -68,9 +69,9 @@ func personalDefinition(data []byte, maxSteps int) (string, personalWorkflow, er
 
 func withPersonalCatalog(keys *apikey.Store, write bool, visit func(personalCatalog) error) error {
 	return keys.WorkflowDefinitions(write, func(data []byte) ([]byte, error) {
-		catalog := make(personalCatalog)
-		if data != nil && (codec.Decode(data, &catalog) != nil || catalog == nil) {
-			return nil, errors.New("invalid personal workflow catalog")
+		catalog, err := decodePersonalCatalog(data)
+		if err != nil {
+			return nil, err
 		}
 
 		if err := visit(catalog); err != nil || !write {
@@ -78,6 +79,21 @@ func withPersonalCatalog(keys *apikey.Store, write bool, visit func(personalCata
 		}
 
 		return planJSON(catalog), nil
+	})
+}
+
+func decodePersonalCatalog(data []byte) (personalCatalog, error) {
+	catalog := make(personalCatalog)
+	if data != nil && (codec.Decode(data, &catalog) != nil || catalog == nil) {
+		return nil, errors.New("invalid personal workflow catalog")
+	}
+
+	return catalog, nil
+}
+
+func activeWorkflowKey(entries []apikey.Entry, owner apikey.Entry, now time.Time) bool {
+	return slices.ContainsFunc(entries, func(current apikey.Entry) bool {
+		return current.ID == owner.ID && current.Username == owner.Username && !current.Expired(now)
 	})
 }
 
@@ -108,6 +124,14 @@ func (handler *Handler) updatePersonalWorkflow(out http.ResponseWriter, req *htt
 	entry, _ := req.Context().Value(identityKey{}).(apikey.Entry)
 	name := req.PathValue("name")
 	handler.mu.Lock()
+	if handler.drained != nil {
+		handler.mu.Unlock()
+		writeError(out, http.StatusServiceUnavailable, "gateway is draining")
+		return
+	}
+
+	handler.active++
+	defer handler.finishRequest()
 	keys := handler.router.options.Keys
 	enabled := *handler.router.registry.Enabled && *handler.router.registry.Personal
 	limit := handler.router.workers.runtime.RequestBytes
@@ -117,25 +141,35 @@ func (handler *Handler) updatePersonalWorkflow(out http.ResponseWriter, req *htt
 		return
 	}
 
-	var change struct {
-		SharedWith []string `json:"shared_with"`
-		Disabled   *bool    `json:"disabled"`
-	}
+	var change shareChange
 	data, err := io.ReadAll(http.MaxBytesReader(out, req.Body, int64(limit)))
 	if err != nil || codec.Decode(data, &change) != nil || change.SharedWith == nil && change.Disabled == nil {
 		writeError(out, http.StatusBadRequest, "expected shared_with or disabled")
 		return
 	}
 
-	if len(change.SharedWith) > 0 {
-		entries, err := keys.List()
+	var approval shareApproval
+	headers := req.Header.Values(approvalHeader)
+	if handler.shares == nil && len(headers) != 0 {
+		writeError(out, http.StatusForbidden, errApprovalDenied.Error())
+		return
+	}
+
+	invalidRecipient := errors.New("invalid or duplicate sharing recipient")
+	err = keys.EditWorkflowDefinitions(func(data []byte, entries []apikey.Entry) ([]byte, error) {
+		catalog, err := decodePersonalCatalog(data)
 		if err != nil {
-			writeError(out, http.StatusServiceUnavailable, "listener vault unavailable")
-			return
+			return nil, err
+		}
+
+		id := entry.Username + "/" + name
+		flow, ok := catalog[id]
+		now := time.Now()
+		if !ok || !activeWorkflowKey(entries, entry, now) {
+			return nil, errNoWorkflow
 		}
 
 		users := make(map[string]bool)
-		now := time.Now()
 		for _, other := range entries {
 			if other.Username != "" && other.Username != entry.Username && !other.Expired(now) {
 				users[other.Username] = true
@@ -144,19 +178,19 @@ func (handler *Handler) updatePersonalWorkflow(out http.ResponseWriter, req *htt
 
 		for _, username := range change.SharedWith {
 			if !users[username] {
-				writeError(out, http.StatusBadRequest, "invalid or duplicate sharing recipient")
-				return
+				return nil, invalidRecipient
 			}
 
 			delete(users, username)
 		}
-	}
 
-	err = withPersonalCatalog(keys, true, func(catalog personalCatalog) error {
-		id := entry.Username + "/" + name
-		flow, ok := catalog[id]
-		if !ok {
-			return errNoWorkflow
+		if handler.shares != nil {
+			approval, err = handler.shares.authorize(entry, id, flow, change, headers, entries)
+			if err != nil {
+				return nil, err
+			}
+
+			handler.shares.invalidate(id)
 		}
 
 		if change.SharedWith != nil {
@@ -168,9 +202,19 @@ func (handler *Handler) updatePersonalWorkflow(out http.ResponseWriter, req *htt
 		}
 
 		catalog[id] = flow
-		return nil
+		return planJSON(catalog), nil
 	})
 	switch {
+	case errors.Is(err, errApprovalPending):
+		out.Header().Set("Content-Type", "application/json")
+		out.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(out).Encode(approval)
+	case errors.Is(err, errApprovalDenied):
+		writeError(out, http.StatusForbidden, errApprovalDenied.Error())
+	case errors.Is(err, errApprovalFull):
+		writeError(out, http.StatusTooManyRequests, errApprovalFull.Error())
+	case errors.Is(err, invalidRecipient):
+		writeError(out, http.StatusBadRequest, invalidRecipient.Error())
 	case errors.Is(err, errNoWorkflow):
 		writeError(out, http.StatusNotFound, errNoWorkflow.Error())
 	case err != nil:

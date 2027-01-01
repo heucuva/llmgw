@@ -31,6 +31,7 @@ type message struct {
 }
 
 type conversation struct {
+	session   *cliSession
 	settings  gateway.Runtime
 	baseURL   string
 	client    *http.Client
@@ -47,10 +48,21 @@ type conversation struct {
 
 func (application *app) cli() *cobra.Command {
 	var responses, showRoute bool
+	var session sessionCLIOptions
 	cmd := &cobra.Command{
 		Use:   "cli [prompt...]",
 		Short: "Chat interactively, send a prompt or read one from stdin",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("session") {
+				return session.run(cmd, args)
+			}
+
+			for _, name := range []string{"listen", "session-timeout", "session-request-bytes", "session-reply-bytes"} {
+				if cmd.Flags().Changed(name) {
+					return fmt.Errorf("--%s requires --session", name)
+				}
+			}
+
 			return application.run(cmd, func(chat *conversation) error {
 				chat.api = gateway.ChatAPI
 				chat.out = cmd.OutOrStdout()
@@ -80,6 +92,7 @@ func (application *app) cli() *cobra.Command {
 	}
 	classifierFlags(cmd)
 	clientTokenFlags(cmd)
+	session.flags(cmd)
 	cmd.Flags().Bool("passphrase", false, "Prompt for the vault passphrase when hosting a gateway")
 	cmd.Flags().BoolVar(&responses, "responses", false, "use the stateless Responses API instead of Chat Completions")
 	cmd.Flags().BoolVar(&showRoute, "show-route", false, "print classification, category, pool and selected worker to stderr")
@@ -161,6 +174,10 @@ func (chat *conversation) send(req *http.Request) (*http.Response, error) {
 }
 
 func (chat *conversation) writeHelp(width int) error {
+	if chat.session != nil {
+		return chat.writeHelpTable(width, "Session commands:", sessionCommands)
+	}
+
 	return chat.writeHelpTable(width, "", [][]string{
 		{"/new", "clear conversation"},
 		{"/help", "commands"},
@@ -272,9 +289,17 @@ func (chat *conversation) interactive(cmd *cobra.Command, input *os.File) error 
 	chat.ui = newTerminalUI(input, chat.status)
 	chat.showRoute = true
 	commands := []string{"/help", "/new", "/exit"}
-	for _, command := range cmd.Root().Commands() {
-		if command.IsAvailableCommand() && chatManagementCommand(command.Name()) {
-			commands = append(commands, "/"+command.Name())
+	if chat.session != nil {
+		commands = nil
+		for _, command := range sessionCommands {
+			name, _, _ := strings.Cut(command[0], " ")
+			commands = append(commands, name)
+		}
+	} else {
+		for _, command := range cmd.Root().Commands() {
+			if command.IsAvailableCommand() && chatManagementCommand(command.Name()) {
+				commands = append(commands, "/"+command.Name())
+			}
 		}
 	}
 
@@ -324,6 +349,10 @@ func (chat *conversation) interactive(cmd *cobra.Command, input *os.File) error 
 
 func (chat *conversation) handleLine(cmd *cobra.Command, line string, width int) (bool, error) {
 	text := strings.TrimSpace(line)
+	if chat.session != nil && strings.HasPrefix(text, "/") {
+		return chat.sessionCommand(cmd.Context(), text, width)
+	}
+
 	switch text {
 	case "":
 		return false, nil
@@ -419,6 +448,10 @@ func (chat *conversation) ask(ctx context.Context, prompt string) error {
 
 	if strings.HasPrefix(text, "/") {
 		return errors.New("slash commands require interactive chat")
+	}
+
+	if chat.session != nil {
+		return chat.sendSessionTurn(ctx, prompt, "")
 	}
 
 	messages := append(chat.history, message{Role: "user", Content: prompt})

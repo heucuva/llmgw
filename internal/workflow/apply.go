@@ -128,6 +128,10 @@ func (change *change) replace(root *os.Root, before, after []byte) error {
 }
 
 func (plan *Plan) apply(step Step, text string, verify func() (string, error)) (string, error) {
+	return plan.applyChecked(step, text, nil, verify)
+}
+
+func (plan *Plan) applyChecked(step Step, text string, review func([]*change) error, verify func() (string, error)) (string, error) {
 	edits, err := parseEdits(text)
 	if err != nil {
 		return "", err
@@ -199,6 +203,16 @@ func (plan *Plan) apply(step Step, text string, verify func() (string, error)) (
 
 		if !utf8.Valid(file.after) || bytes.IndexByte(file.after, 0) >= 0 {
 			return "", errors.New("edit result must be UTF-8 text")
+		}
+	}
+
+	if step.ApprovalTTL > 0 {
+		if review == nil {
+			return "", errors.New("apply requires operator review")
+		}
+
+		if err := review(changes); err != nil {
+			return "", err
 		}
 	}
 

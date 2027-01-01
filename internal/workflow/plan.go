@@ -31,10 +31,11 @@ type Preview struct {
 
 type Plan struct {
 	Request
-	Directory   string    `json:"directory"`
-	Team        string    `json:"team,omitempty"`
-	Steps       []Preview `json:"steps"`
-	Digest      string    `json:"digest"`
+	Directory   string       `json:"directory"`
+	Team        string       `json:"team,omitempty"`
+	Steps       []Preview    `json:"steps"`
+	Digest      string       `json:"digest"`
+	Approval    *ApplyReview `json:"approval,omitempty"`
 	definition  []Step
 	runner      *Runner
 	environment map[string]string
@@ -100,6 +101,18 @@ func (runner *Runner) Plan(request Request, validateOnly bool) (*Plan, error) {
 
 func (runner *Runner) Resume(prior *Run) (*Plan, error) {
 	return runner.prepare(prior.Request, false, prior)
+}
+
+func (plan *Plan) checkResume(prior *Run) error {
+	if prior.State == applying || prior.State == denied {
+		return errors.New("cannot replay an uncertain or denied apply; inspect the project before a new run")
+	}
+
+	if prior.State == "completed" || prior.Directory != plan.Directory || prior.Definition != plan.signature() {
+		return errors.New("cannot resume completed or changed workflow")
+	}
+
+	return nil
 }
 
 func (runner *Runner) prepare(request Request, validateOnly bool, prior *Run) (*Plan, error) {
@@ -174,8 +187,12 @@ func (runner *Runner) prepare(request Request, validateOnly bool, prior *Run) (*
 		plan.Steps = append(plan.Steps, view)
 	}
 
-	if prior != nil && (prior.State == "completed" || prior.Directory != plan.Directory || prior.Definition != plan.signature()) {
-		return nil, errors.New("cannot resume completed or changed workflow")
+	if prior != nil {
+		if err := plan.checkResume(prior); err != nil {
+			return nil, err
+		}
+
+		plan.Approval = prior.Approval
 	}
 
 	data, err := json.Marshal([]any{plan, plan.definition, runner.Settings, runner.profileID, plan.environment, runner.Profile, prior})

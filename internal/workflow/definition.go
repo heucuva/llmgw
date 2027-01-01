@@ -39,6 +39,7 @@ type Step struct {
 	Source            string         `json:"source,omitempty"`
 	Verify            string         `json:"verify,omitempty"`
 	RollbackOnFailure *bool          `json:"rollback_on_failure,omitempty"`
+	ApprovalTTL       units.Duration `json:"approval_ttl,omitempty"`
 	Timeout           units.Duration `json:"timeout,omitempty"`
 }
 
@@ -51,14 +52,14 @@ func (step Step) Node() (string, []string) {
 }
 
 func (step Step) Validate() error {
-	if !identifier.MatchString(step.Name) || step.Timeout < 0 || !validMode(step.Execution) {
+	if !identifier.MatchString(step.Name) || step.Timeout < 0 || step.ApprovalTTL < 0 || !validMode(step.Execution) {
 		return errors.New("invalid name, timeout or execution mode")
 	}
 
 	if step.Type != "query" && (step.Role != "" || step.Execution != "") ||
 		step.Type != "shell" && step.Run != "" ||
 		step.Type != "query" && step.Type != "store" && step.Prompt != "" ||
-		step.Type != "apply" && (step.Source != "" || step.Verify != "" || step.RollbackOnFailure != nil) {
+		step.Type != "apply" && (step.Source != "" || step.Verify != "" || step.RollbackOnFailure != nil || step.ApprovalTTL != 0) {
 		return errors.New("fields do not match the step type")
 	}
 

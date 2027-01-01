@@ -75,6 +75,48 @@ reassigning a username to someone else. Unassigned and unkeyed callers cannot
 create, run or share personal definitions. `router.personal: false` disables
 personal workflows, including creation, without deleting stored definitions.
 
+### Independent sharing approval
+
+To require a second person before **adding recipients**, enable the following
+gate under [listener permissions](security.md#listener-permissions). The named
+users need active listener keys. `ttl` and `max_pending` are required and
+positive. Without `share_approval` the existing owner-only update is immediate.
+
+```yaml
+listener_access:
+  users:
+   alice: [chat, workflows:run, workflows:write]
+   bob: [chat, workflows:run]
+   reviewer: [approvals:decide]
+  share_approval:
+   ttl: 5m
+   max_pending: 32
+```
+
+1. The owner sends the normal `PATCH /v1/workflows/minutes` with
+  `{"shared_with":["bob"]}`. HTTP 202 returns a receipt with `id`,
+  `action`, `requester`, `target`, `change`, `state` and `expires_at`.
+  No change has been applied. Send the ID to the reviewer, never the key.
+2. A different verified username with `approvals:decide` reviews
+  `GET /v1/approvals/ID`. Verify the owner, workflow and **full replacement**
+  recipient list, plus any `disabled` change. The review omits workflow
+  prompts. A different key for the owner's username is not independent.
+3. The reviewer sends `POST /v1/approvals/ID` with `{"decision":"approve"}`
+  or `{"decision":"deny"}`. A decision receipt names the approver. Approval
+  never applies the change itself. Denial discards the proposal.
+4. The owner repeats the exact PATCH with the **original key** and header
+  `X-LLMGW-Approval: ID`. HTTP 204 confirms the update. The approval is
+  single-use, including when a final storage write fails.
+
+The approval expires relative to the original request, not the decision.
+Changing the target, recipient order or activation argument cannot reuse it.
+The listener rechecks active owner, reviewer and recipient credentials at
+commit. Rotating either participating key, changing the workflow, applying a
+profile reload or restarting invalidates the grant. Pending requests are in
+memory only. An identical pending proposal returns the same receipt; a full
+queue returns 429. A removal-only change, including `{"shared_with":[]}`,
+does not need approval. Send it without an approval header.
+
 ## Inference workflow administration
 
 Sign in to the web console and open **Workflows > Inference**. No project
@@ -393,15 +435,67 @@ failure restores the pre-step contents, including uncommitted work, unless
 `rollback_on_failure: false`. Concurrent changes can prevent rollback and are reported.
 Rollback does not undo unrelated verifier side effects or recover from a process crash.
 
+### Local apply approval
+
+Set `approval_ttl` on an individual local `apply` step to require a decision
+before replacing files. Use a positive duration. Omitting it keeps the original
+behavior, including for the built-in repository review. The whole workflow
+requires encrypted history before its first step starts. For example, after
+a `proposal` step that returns a patch:
+
+```yaml
+  - name: update
+    type: apply
+    source: proposal
+    depends_on: [proposal]
+    approval_ttl: 30m
+    verify: git diff --check
+```
+
+The runner checks the proposed edits and pauses without writing or verifying.
+An empty edits list has nothing to approve. A pause returns a nonzero CLI
+status and saves `state: awaiting_approval` under the current run ID. Inspect
+the proposal, project directory, verifier, rollback setting, expiry, paths,
+permission modes and SHA-256 hashes of the original and proposed contents:
+
+```sh
+llmgw runs show RUN_ID
+llmgw runs resume RUN_ID --dry-run --output json
+```
+
+Use `approval.digest`, **not** the plan's top-level `digest`. Choose one:
+
+```sh
+llmgw runs resume RUN_ID --approve REVIEW_DIGEST
+llmgw runs resume RUN_ID --deny REVIEW_DIGEST
+```
+
+Only the local operator CLI can decide. The digest identifies a review, not
+an identity or credential; normal administrative authorization and listener
+vault unlock still apply. The management console's preview token cannot
+approve a patch. There is no new listener, WebChat, shell or WASI authority.
+Earlier steps and the verifier still require trusted local workflow definitions.
+
+Approving reopens the same encrypted run, rechecks the definition, verifier
+and all target versions, then records `applying` **before** the first write.
+Without a matching, unexpired digest no write starts. Each subsequent gated
+step needs its own decision. Denial is final; expired reviews require a new
+run. If a verifier fails, existing rollback rules apply and retry needs a fresh
+review. After an interruption in `applying`, inspect the project manually:
+the runner refuses to replay a write whose outcome is uncertain. Protect the
+history directory against deletion or replacement with older copies.
+
 ## History and resume
 
 With [listener keys](security.md#listener-api-keys) configured, the unlocked listener
 vault supplies a dedicated encryption key. Use `--passphrase` for interactive unlock.
 Records under `<profile>.runs/` contain the original directory, arguments, rendered
-inputs, findings, results, attempts, usage and errors. The run ID is visible in the
-filename. Protect and back up the vault and records together. No automatic pruning
-is performed. Without a listener vault, execution stays in memory and `store` is
-rejected before starting. A failed vault unlock never falls back to plaintext.
+inputs, findings, results, attempts, usage and errors. Run IDs appear in record
+filenames and persistent `.lock` files. The latter coordinate concurrent commands;
+their presence does not mean a run is active. Protect and back up the vault and
+records together. No automatic pruning is performed. Without a listener vault,
+execution stays in memory and `store` or gated `apply` is rejected before starting.
+A failed vault unlock never falls back to plaintext.
 
 ```sh
 llmgw runs list
@@ -410,7 +504,8 @@ llmgw runs resume RUN_ID --dry-run
 llmgw runs resume RUN_ID
 ```
 
-Each completed step is checkpointed. Resume creates a new ID, reuses successful
+Each completed step is checkpointed. Except for [pending local approvals](#local-apply-approval),
+resume creates a new ID, reuses successful
 steps, and repeats the unfinished step and its successors. It requires the original
 directory, matching definition, profile, settings and allowlisted environment. It does
 not snapshot project files. Review changes before resuming: a failed or interrupted

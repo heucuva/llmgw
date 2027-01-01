@@ -101,6 +101,10 @@ type Endpoint struct {
 	latency                 *responseTimes
 	modelCooldown           *cooldown
 	reservedAt              *time.Time
+	messagesCache           *messagesReplay
+	messagesTurn            *messagesTurn
+	messagesMetadata        *messagesMetadata
+	accounts                *providerAccounts
 }
 
 type contextRetry struct {
@@ -113,6 +117,7 @@ type quotaRetry struct {
 }
 
 type requirements struct {
+	messages          messagesRequirements
 	choices           *workflowChoices
 	privateDelegation bool
 	workflow          string
@@ -125,6 +130,7 @@ type requirements struct {
 	category          string
 	route             *RoutePreference
 	identity          string
+	username          string
 	match             historyKey
 	contextRetry      *contextRetry
 	quotaRetry        *quotaRetry
@@ -154,6 +160,24 @@ func (worker Endpoint) mappedEffort(requested string) string {
 }
 
 func (worker Endpoint) supports(needs requirements) bool {
+	if worker.Protocol == GeminiGenerateContent && (!needs.messages.geminiCompatible() || needs.messages.document && !worker.Vision) {
+		return false
+	}
+
+	if worker.Protocol == AnthropicMessages {
+		options := worker.Anthropic.withDefaults()
+		if !options.supports(needs.messages) || needs.messages.document && !worker.Vision {
+			return false
+		}
+
+		effort := cmp.Or(worker.mappedEffort(needs.effort), worker.ReasoningEffort)
+		if effort != "none" && effort != "off" && worker.FixedReasoningEffort == "" {
+			if effort == "minimal" || effort != "" && !options.AdaptiveThinking || options.AdaptiveThinking && (needs.messages.forced || needs.messages.sampling) {
+				return false
+			}
+		}
+	}
+
 	if needs.localOnly && worker.Remote {
 		return false
 	}
@@ -296,12 +320,14 @@ type slot struct {
 }
 
 type modelState struct {
-	active     int
-	capacity   units.Slots
-	groups     []*workerGroup
-	cooldown   *cooldown
-	quotaUntil time.Time
-	prefill    prefill
+	*providerQuota
+	messagesCache *messagesReplay
+	protocol      string
+	active        int
+	capacity      units.Slots
+	groups        []*workerGroup
+	cooldown      *cooldown
+	prefill       prefill
 }
 
 func (workers *pool) coolQuota(name string) {
@@ -350,16 +376,18 @@ func (cached prefill) compare(other prefill, needs requirements) int {
 
 type workerGroup struct {
 	PoolConfig
-	slots    []slot
-	byName   map[string]int
-	disabled []Member
-	waiters  []chan struct{}
-	next     int
-	active   int
+	embedding bool
+	slots     []slot
+	byName    map[string]int
+	disabled  []Member
+	waiters   []chan struct{}
+	next      int
+	active    int
 }
 
 type pool struct {
 	mu          sync.Mutex
+	accounts    *providerAccounts
 	stats       *statistics
 	runtime     Runtime
 	watchdog    ReasoningWatchdog
@@ -367,6 +395,7 @@ type pool struct {
 	tick        uint64
 	classifiers *workerGroup
 	planner     *workerGroup
+	embeddings  map[string]embeddingGroup
 	ordinary    []*workerGroup
 	inactive    []*workerGroup
 	retry       *workerGroup
@@ -393,20 +422,31 @@ func newPool(config Config) *pool {
 	policy, _ := config.Rules.withDefaults().compile()
 	workers := &pool{now: time.Now, rules: rules, policy: policy, runtime: config.Runtime.WithDefaults(), stats: &statistics{}}
 	workers.stats.configure(workers.runtime)
+	workers.accounts = config.providerPolicy()
 	workers.watchdog = config.Watchdog.withDefaults()
 	states := make(map[string]*modelState)
 	workers.models = states
 	for _, model := range config.Models {
-		states[model.Name] = &modelState{capacity: model.Capacity, cooldown: workers.newCooldown(model.Settings)}
+		quota := new(providerQuota)
+		if workers.accounts != nil && workers.accounts.quotas[model.Account] != nil {
+			quota = workers.accounts.quotas[model.Account]
+		}
+
+		states[model.Name] = &modelState{providerQuota: quota, capacity: model.Capacity, protocol: model.Protocol, cooldown: workers.newCooldown(model.Settings)}
+		if nativeGeneration(model.Protocol) {
+			states[model.Name].messagesCache = &messagesReplay{}
+		}
 	}
 
 	groups := make(map[string]*workerGroup, len(config.Pools))
-	for _, definition := range config.Pools {
+	workers.embeddings = make(map[string]embeddingGroup, len(config.EmbeddingSpaces))
+	for position, definition := range slices.Concat(config.Pools, config.embeddingPools()) {
 		group := &workerGroup{PoolConfig: definition}
 		shared := workers.newCooldown(definition.Defaults)
 		for _, member := range definition.Members {
 			model := config.Model(member.Model)
 			worker := definition.endpoint(*model, member)
+			worker.accounts = workers.accounts
 			worker.runtime = &workers.runtime
 			worker.watchReasoning = definition.Name != plannerPool && definition.Name != classifierPool && definition.Name != exceptionalPool &&
 				slices.Contains(workers.watchdog.Models, worker.Name)
@@ -424,6 +464,7 @@ func newPool(config Config) *pool {
 			}
 
 			state := states[worker.Name]
+			worker.messagesCache = state.messagesCache
 			state.groups = append(state.groups, group)
 			timer := shared
 			if member.Cooldown != 0 {
@@ -434,6 +475,13 @@ func newPool(config Config) *pool {
 			}
 
 			group.slots = append(group.slots, slot{worker: worker, model: state, cooldown: timer, schedule: worker.Schedule})
+		}
+
+		if position >= len(config.Pools) {
+			alias := definition.Name[len(embeddingPoolPrefix):]
+			group.embedding = true
+			workers.embeddings[alias] = embeddingGroup{EmbeddingSpace: config.EmbeddingSpaces[alias], group: group}
+			continue
 		}
 
 		if len(group.slots) == 0 && len(group.disabled) > 0 && (definition.Name == plannerPool || definition.Name == exceptionalPool) {
@@ -541,6 +589,10 @@ func (workers *pool) resumeComponent(ctx context.Context, groupName, model strin
 
 		mode := reservationMode{pinned: true, retry: needs.planRetry}
 		return workers.waitForSlot(ctx, facts, mode, func(now time.Time) (*workerGroup, int, error) {
+			if !entry.worker.accountReady(needs.username, now) {
+				return group, -1, ErrUnsupported
+			}
+
 			if now.Before(entry.model.quotaUntil) {
 				return group, -1, errInsufficientQuota
 			}
@@ -1073,6 +1125,10 @@ func (group *workerGroup) selectWorker(api string, needs requirements, now time.
 		}
 
 		if ((group.Name != plannerPool || needs.compacting) && !slices.Contains(candidate.APIs, api)) || !candidate.supports(needs) {
+			continue
+		}
+
+		if !candidate.accountReady(needs.username, now) {
 			continue
 		}
 

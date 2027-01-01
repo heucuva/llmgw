@@ -1069,6 +1069,15 @@ func TestPlannerCheckpoint(t *testing.T) {
 
 			turns := []planTurn{textTurn("user", "Review deployment")}
 			post(owner, turns, "unknown", "", false, 400)
+			old := post(sibling, turns, "", "", false, http.StatusOK).Header().Get(ResumeHeader)
+			rotated, err := store.IssueFor("test", "sibling", 0, true)
+			if err != nil || old == "" {
+				t.Fatal("could not rotate a key with a pending checkpoint")
+			}
+
+			post(sibling, turns, "", old, false, http.StatusUnauthorized)
+			sibling = "Bearer " + string(rotated)
+			post(sibling, turns, "", old, false, http.StatusGone)
 			first := post(owner, turns, "", "", false, 200)
 			var reply struct {
 				Choices []struct{ Message planTurn }

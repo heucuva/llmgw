@@ -115,6 +115,76 @@ func TestWorkflowIntent(t *testing.T) {
 	}
 }
 
+func TestListenerAccessWorkflows(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		calls.Add(1)
+		var body struct {
+			Format json.RawMessage `json:"response_format"`
+		}
+		if json.NewDecoder(req.Body).Decode(&body) != nil {
+			t.Error("invalid request")
+		}
+
+		if strings.HasPrefix(req.URL.Path, "/classify/") {
+			if strings.Contains(string(body.Format), "workflow:") {
+				t.Error("workflow offered during chat-only inference")
+			}
+
+			workflowReply(out, `{"workload":"simple"}`)
+			return
+		}
+
+		workflowReply(out, "ordinary chat")
+	}))
+	defer upstream.Close()
+	config := workloadOnlyConfig()
+	store := testVault(t, &config)
+	config.Model("classifier").BaseURL = upstream.URL + "/classify"
+	config.Model(DefaultName).BaseURL = upstream.URL + "/model"
+	config.ListenerAccess = &ListenerAccess{Users: map[string][]string{
+		"reader": {scopeChat}, "runner": {scopeChat, scopeRun}, "author": {scopeChat, scopeRun, scopeWrite},
+	}}
+	handler, err := NewWithOptions(config, Options{Keys: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer handler.Close()
+	issue := func(user string) string {
+		t.Helper()
+		key, err := store.IssueFor(user, "editor", 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return "Bearer " + string(key)
+	}
+	reader := issue("reader")
+	request := map[string]any{"messages": []planTurn{textTurn("user", "request")}, "user": "author"}
+	for _, headers := range []map[string]string{{WorkflowHeader: listWorkflow}, {ResumeHeader: "private"}, {RunHeader: "until-complete"}} {
+		if out := workflowPost(handler, reader, ChatAPI, request, headers); out.Code != http.StatusForbidden {
+			t.Fatalf("restricted workflow returned %d", out.Code)
+		}
+	}
+
+	runner := issue("runner")
+	if out := workflowPost(handler, runner, ChatAPI, request, map[string]string{WorkflowHeader: createWorkflow}); out.Code != http.StatusForbidden || calls.Load() != 0 {
+		t.Fatal("unauthorized workflow reached the upstream")
+	}
+
+	if out := workflowPost(handler, reader, ChatAPI, request, nil); out.Code != http.StatusOK || !strings.Contains(out.Body.String(), "ordinary chat") {
+		t.Fatalf("ordinary inference unavailable: %d", out.Code)
+	}
+
+	for _, auth := range []string{runner, issue("author")} {
+		out := workflowPost(handler, auth, ChatAPI, request, map[string]string{WorkflowHeader: listWorkflow})
+		if out.Code != http.StatusOK || strings.Contains(out.Body.String(), createWorkflow) != (auth != runner) {
+			t.Fatal("workflow catalog did not respect write permission")
+		}
+	}
+}
+
 func TestPersonalWorkflowChat(t *testing.T) {
 	var intent atomic.Value
 	intent.Store(createWorkflow)

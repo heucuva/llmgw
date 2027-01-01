@@ -9,8 +9,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
-	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/documents"
 	"github.com/heucuva/llmgw/internal/npu"
+	"github.com/heucuva/llmgw/internal/openai"
 )
 
 const (
@@ -58,21 +60,63 @@ func (target Endpoint) post(ctx context.Context, api string, payload any) (*http
 		return target.managed.Chat(ctx, data)
 	}
 
-	url := strings.TrimRight(target.BaseURL, "/") + "/" + api
+	key, err := target.providerKey(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	base, path := strings.TrimRight(target.BaseURL, "/"), api
+	if nativeGeneration(target.Protocol) {
+		target.messagesTurn = target.newMessagesTurn(ctx, key)
+	}
+
+	var gemini geminiGeneration
+	var bedrock bedrockGeneration
+	switch {
+	case target.Protocol == BedrockConverse:
+		bedrock.worker = target
+		path, data, err = bedrock.payload(api, data)
+		if err != nil {
+			return nil, err
+		}
+
+	case target.Protocol == GeminiGenerateContent || target.Protocol == VertexGenerateContent:
+		if target.Protocol == GeminiGenerateContent {
+			base = geminiBase(base)
+		}
+
+		gemini.worker = &target
+		path, data, err = gemini.payload(api, data)
+		if err != nil {
+			return nil, err
+		}
+
+	case target.HostedChat():
+		data, err = target.hostedChatPayload(api, data)
+		if err != nil {
+			return nil, err
+		}
+
+	case target.Protocol == AnthropicMessages:
+		data, err = target.messagesPayload(api, data)
+		if err != nil {
+			return nil, err
+		}
+
+		base, path = strings.TrimSuffix(base, "/v1"), "v1/messages"
+		if api == openai.CountAPI {
+			path += "/count_tokens"
+		}
+	}
+
+	url := base + "/" + path
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
 
 	request.Header.Set("Content-Type", "application/json")
-	if target.KeyEnv != "" {
-		key := os.Getenv(target.KeyEnv)
-		if key == "" {
-			return nil, fmt.Errorf("%w %s", errMissingUpstreamKey, target.KeyEnv)
-		}
-
-		request.Header.Set("Authorization", "Bearer "+key)
-	}
+	target.providerHeaders(request.Header, key)
 
 	if err := target.beginRequest(); err != nil {
 		return nil, err
@@ -88,6 +132,28 @@ func (target Endpoint) post(ctx context.Context, api string, payload any) (*http
 		return nil, errUpstreamRedirect
 	}
 
+	if target.Protocol == BedrockConverse {
+		return bedrock.response(api, response)
+	}
+
+	if gemini.worker != nil {
+		return gemini.response(api, response)
+	}
+
+	if target.Protocol == AnthropicMessages {
+		if id := response.Header.Get("Request-Id"); id != "" {
+			response.Header.Set("X-Request-Id", id)
+		}
+
+		if response.StatusCode != http.StatusOK {
+			return target.messagesError(response)
+		}
+
+		if api != openai.CountAPI {
+			return target.messagesResponse(api, response)
+		}
+	}
+
 	return response, nil
 }
 
@@ -96,6 +162,7 @@ type Options struct {
 	RequestUsage bool
 	NPUs         map[string]*npu.Service
 	Keys         *apikey.Store
+	Assistant    *apikey.AssistantStore
 	Fingerprint  string
 }
 
@@ -114,7 +181,7 @@ func authenticated(keys *apikey.Store, next http.Handler) http.Handler {
 				var err error
 				entry, err = keys.Authenticate(token)
 				if err != nil {
-					writeError(out, http.StatusServiceUnavailable, "API key vault unavailable")
+					listenerError(out, req, http.StatusServiceUnavailable, "API key vault unavailable")
 					return
 				}
 
@@ -129,7 +196,7 @@ func authenticated(keys *apikey.Store, next http.Handler) http.Handler {
 
 		if entry.ID == "" {
 			out.Header().Set("WWW-Authenticate", `Bearer realm="llmgw"`)
-			writeError(out, http.StatusUnauthorized, "valid API key required")
+			listenerError(out, req, http.StatusUnauthorized, "valid API key required")
 			return
 		}
 
@@ -143,6 +210,9 @@ func authenticated(keys *apikey.Store, next http.Handler) http.Handler {
 }
 
 type router struct {
+	agentLimits map[string]listenerPermissions
+	agents      map[string]AgentProfile
+	permissions listenerPermissions
 	registry    *workflowRegistry
 	session     string
 	workers     *pool
@@ -161,17 +231,37 @@ type router struct {
 
 type Handler struct {
 	http.Handler
-	mu        sync.Mutex
-	config    Config
-	change    ProfileChange
-	active    int
-	drained   chan struct{}
-	documents *documents.Cache
-	router    *router
+	sessionLock   io.Closer
+	webchat       *webChatAccess
+	tools         *managedRuntime
+	research      *researchFetcher
+	notifications *notificationHub
+	controls      map[chan struct{}]context.CancelFunc
+	turns         map[string]*sessionFlight
+	detached      int
+	closing       bool
+	shares        *shareApprovals
+	mu            sync.Mutex
+	config        Config
+	change        ProfileChange
+	active        int
+	drained       chan struct{}
+	documents     *documents.Cache
+	router        *router
 }
 
 func (handler *Handler) Close() error {
-	return handler.documents.Close()
+	handler.stopSessionTurns()
+	err := handler.documents.Close()
+	if handler.tools != nil {
+		err = errors.Join(err, handler.tools.close())
+	}
+
+	if handler.sessionLock != nil {
+		err = errors.Join(err, handler.sessionLock.Close())
+	}
+
+	return err
 }
 
 func (workers *pool) needsDocuments(policy CompactionPolicy) bool {
@@ -194,7 +284,7 @@ func (gateway *router) openDocuments(config Config) (*documents.Cache, error) {
 
 	bindings := make(map[string]string, len(config.Models))
 	for _, model := range config.Models {
-		bindings[model.Name] = model.plannerBinding()
+		bindings[model.Name] = config.plannerBinding(model)
 	}
 
 	cache, err := documents.OpenPersistent(config.PlannerCache, aead, bindings)
@@ -219,12 +309,28 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 		return nil, errors.New("API key vault has not been unlocked")
 	}
 
+	if config.ProviderVault != nil && !config.providers.Matches(config.ProviderVault) {
+		return nil, errors.New("provider vault has not been unlocked")
+	}
+
+	if config.Sessions != nil {
+		if !options.Assistant.Matches(config.AssistantVault) {
+			return nil, errors.New("assistant vault has not been unlocked for this profile")
+		}
+	}
+
 	workers, err := configuredPool(config, options.NPUs)
 	if err != nil {
 		return nil, err
 	}
 
-	api := &router{workers: workers, options: options, session: rand.Text()[:sessionLength]}
+	api := &router{workers: workers, options: options, session: rand.Text()[:sessionLength], agents: config.Agents}
+	api.agentLimits = config.agentLimits()
+	api.permissions, err = config.listenerPermissions()
+	if err != nil {
+		return nil, err
+	}
+
 	api.registry, err = config.registry()
 	if err != nil {
 		return nil, err
@@ -234,38 +340,226 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 	api.history.capacity = api.workers.runtime.HistoryPrefixes
 	mux := http.NewServeMux()
 	handler := &Handler{Handler: mux, router: api, config: config.WithPools()}
-	mux.HandleFunc("GET /v1/models", func(out http.ResponseWriter, req *http.Request) {
-		api.logLookup(req, "models")
+	serveModels := func(out http.ResponseWriter, req *http.Request) {
+		entry := api.logLookup(req, "models")
+		if req.Context().Value(messagesRequestKey{}) != nil {
+			messagesModels(out, req, config.AnthropicAliases)
+			return
+		}
+
 		handler.mu.Lock()
 		fingerprint := api.options.Fingerprint
+		spaces := api.workers.embeddings
 		handler.mu.Unlock()
 		if fingerprint != "" {
 			out.Header().Set(ConfigHeader, fingerprint)
 		}
 
 		out.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(out).Encode(map[string]any{
-			"object": "list",
-			"data": []map[string]any{{
-				"id":       ModelID,
-				"object":   "model",
-				"created":  0,
-				"owned_by": ModelID,
-			}},
-		})
-	})
-	mux.HandleFunc("POST /v1/"+ChatAPI, handler.generate)
-	mux.HandleFunc("POST /v1/"+ResponsesAPI, handler.generate)
+		models := []map[string]any{{"id": ModelID, "object": "model", "created": 0, "owned_by": ModelID}}
+		for _, name := range slices.Sorted(maps.Keys(api.agents)) {
+			agent := api.agents[name]
+			if !agent.allows(entry.Username) {
+				continue
+			}
+
+			model := map[string]any{"id": agentPrefix + name, "object": "model", "created": 0, "owned_by": ModelID,
+				"apis": []string{ChatAPI, ResponsesAPI}, "agent_revision": agent.revision()}
+			if len(agent.Projects) > 0 {
+				model["projects"] = slices.Sorted(maps.Keys(agent.Projects))
+			}
+
+			if config.Sessions != nil && config.Sessions.MaxChildren > 0 && api.permissions.allows(entry.Username, scopeSessionDelegate) &&
+				api.permissions.allows(entry.Username, scopeSessionDetach) && api.permissions.allows(entry.Username, scopeSessionRead) && api.permissions.allows(entry.Username, scopeSessionWrite) {
+				var delegates []string
+				for _, child := range agent.Delegates {
+					if api.agents[child].allows(entry.Username) {
+						delegates = append(delegates, child)
+					}
+				}
+
+				if len(delegates) > 0 {
+					model["delegates"] = delegates
+				}
+			}
+
+			models = append(models, model)
+		}
+
+		for _, alias := range slices.Sorted(maps.Keys(spaces)) {
+			space := spaces[alias]
+			if api.permissions.allows(entry.Username, scopeEmbeddings) && space.visible(entry.Username) {
+				models = append(models, map[string]any{"id": alias, "object": "model", "created": 0, "owned_by": ModelID,
+					"apis": []string{EmbeddingsAPI}, "dimensions": space.Dimensions, "max_batch": space.MaxBatch})
+			}
+		}
+
+		if id := req.PathValue("model"); id != "" {
+			for _, model := range models {
+				if model["id"] == id {
+					json.NewEncoder(out).Encode(model)
+					return
+				}
+			}
+
+			writeError(out, http.StatusNotFound, "unknown model")
+			return
+		}
+
+		json.NewEncoder(out).Encode(map[string]any{"object": "list", "data": models})
+	}
+	register := func(pattern, scope string, next http.HandlerFunc) {
+		mux.HandleFunc(pattern, api.permissions.require(scope, next))
+	}
+	register("GET /v1/models", scopeModels, serveModels)
+	register("GET /v1/models/{model}", scopeModels, serveModels)
+	register("POST /v1/"+ChatAPI, scopeChat, handler.generate)
+	register("POST /v1/"+ResponsesAPI, scopeChat, handler.generate)
+	register("POST /v1/"+EmbeddingsAPI, scopeEmbeddings, handler.generate)
 	api.workers.stats.start = time.Now()
-	mux.HandleFunc("GET /v1/status", handler.serveStatus)
+	register("GET /v1/status", scopeStatus, handler.serveStatus)
 	if options.Keys != nil {
-		mux.HandleFunc("PATCH /v1/workflows/{name}", handler.updatePersonalWorkflow)
-		mux.HandleFunc("GET "+progressPath, handler.serveProgress)
-		mux.HandleFunc("GET "+progressPath+"/{snapshot}", handler.serveRunSnapshot)
-		mux.HandleFunc("GET /v1/keys", api.listKeys)
-		mux.HandleFunc("GET /v1/cache", handler.serveCache)
-		mux.HandleFunc("GET /v1/cache/{ref}", handler.serveCache)
+		for _, grant := range api.permissions {
+			if grant.scopes[scopeHealth] {
+				register("GET "+livePath, scopeHealth, handler.serveHealth)
+				register("GET "+readyPath, scopeHealth, handler.serveHealth)
+				break
+			}
+		}
+
+		if len(config.AgentCards) != 0 {
+			register("GET /v1/agent-cards", scopeAgentCardsRead, handler.serveAgentCards)
+			register("GET /v1/agent-cards/{name}", scopeAgentCardsRead, handler.serveAgentCards)
+		}
+
+		if config.Research != nil {
+			handler.research = newResearchFetcher(*config.Research, int64(api.workers.runtime.HeaderBytes))
+			register("GET /v1/research/sources", scopeResearchRead, handler.serveResearch)
+			register("POST /v1/research/sources/{name}/fetch", scopeResearchRead, handler.serveResearch)
+		}
+
+		if config.Notifications != nil {
+			handler.notifications = newNotificationHub(*config.Notifications)
+			register("GET /v1/notifications/clients", scopeNotifyPair, handler.serveNotification)
+			register(notificationIssue, scopeNotifyPair, handler.serveNotification)
+			register("DELETE /v1/notifications/clients/{id}", scopeNotifyPair, handler.serveNotification)
+			register(notificationSend, scopeNotifySend, handler.serveNotification)
+		}
+
+		if config.ManagedTools != nil {
+			register("GET /v1/tools", scopeToolsRead, handler.serveManagedTool)
+			register("GET /v1/tools/{name}", scopeToolsRead, handler.serveManagedTool)
+			register("POST /v1/tools/search", scopeToolsRead, handler.serveManagedTool)
+			register("POST /tools/invoke", scopeToolsRead, api.permissions.require(scopeToolsInvoke, handler.serveManagedTool))
+			if config.ManagedTools.MCPResources {
+				register("POST /mcp", scopeMCPRead, api.permissions.require(scopeToolsRead, handler.serveMCPResources))
+			}
+		}
+
+		if config.Sessions != nil {
+			handler.turns = make(map[string]*sessionFlight)
+			if policy := config.Sessions.WebChat; policy != nil {
+				handler.webchat = newWebChatAccess(*policy)
+				register("POST /v1/webchat/code", scopeWebChatLogin, api.permissions.require(scopeSessionRead, handler.issueWebChatCode))
+			}
+
+			write := api.permissions.require(scopeSessionWrite, handler.serveSession)
+			if config.Sessions.Memory != nil {
+				writeNote := api.permissions.require(scopeMemoryWrite, handler.serveMemoryNote)
+				register("GET /v1/memory/notes", scopeMemoryRead, handler.serveMemoryNote)
+				register("GET /v1/memory/notes/{id}", scopeMemoryRead, handler.serveMemoryNote)
+				register("POST /v1/memory/notes/search", scopeMemoryRead, handler.serveMemoryNote)
+				register("POST /v1/memory/notes", scopeMemoryRead, writeNote)
+				register("PUT /v1/memory/notes/{id}", scopeMemoryRead, writeNote)
+				register("DELETE /v1/memory/notes/{id}", scopeMemoryRead, writeNote)
+			}
+
+			if config.Sessions.Attachments != nil {
+				writeAttachment := api.permissions.require(scopeAttachmentWrite, handler.serveAttachment)
+				register("GET /v1/attachments", scopeAttachmentRead, handler.serveAttachment)
+				register("GET /v1/attachments/{id}", scopeAttachmentRead, handler.serveAttachment)
+				register("POST /v1/attachments", scopeAttachmentRead, writeAttachment)
+				register("DELETE /v1/attachments/{id}", scopeAttachmentRead, writeAttachment)
+			}
+
+			if config.Sessions.Reminders != nil {
+				writeReminder := api.permissions.require(scopeReminderWrite, handler.serveReminder)
+				register("GET /v1/reminders", scopeReminderRead, handler.serveReminder)
+				register("GET /v1/reminders/inbox", scopeReminderRead, handler.serveReminder)
+				register("GET /v1/reminders/{id}", scopeReminderRead, handler.serveReminder)
+				register("POST /v1/reminders", scopeReminderRead, writeReminder)
+				register("POST /v1/reminders/{id}/acknowledge", scopeReminderRead, writeReminder)
+				register("DELETE /v1/reminders/{id}", scopeReminderRead, writeReminder)
+			}
+
+			register("GET /v1/sessions", scopeSessionRead, handler.serveSession)
+			register("GET /v1/sessions/{id}", scopeSessionRead, handler.serveSession)
+			register("GET /v1/sessions/{id}/events", scopeSessionRead, handler.sessionEvents)
+			if config.Sessions.MaxControlConnections > 0 {
+				handler.controls = make(map[chan struct{}]context.CancelFunc)
+				register("GET /v1/sessions/{id}/control", scopeSessionRead, api.permissions.require(scopeControlRead, handler.sessionControl))
+			}
+
+			register("GET /v1/sessions/{id}/task", scopeSessionRead, handler.sessionTask)
+			register("POST /v1/sessions/{id}/children/cancel", scopeSessionRead, api.permissions.require(scopeSessionWrite, handler.cancelChildren))
+			if config.Sessions.MaxChildren > 0 {
+				delegate := api.permissions.require(scopeChat, handler.delegateSession)
+				delegate = api.permissions.require(scopeSessionDelegate, delegate)
+				delegate = api.permissions.require(scopeSessionDetach, delegate)
+				register("POST /v1/sessions/{id}/children", scopeSessionRead, api.permissions.require(scopeSessionWrite, delegate))
+			}
+			register("POST /v1/sessions/search", scopeSessionRead, handler.serveSession)
+			register("POST /v1/sessions", scopeSessionRead, write)
+			register("PATCH /v1/sessions/{id}", scopeSessionRead, write)
+			register("DELETE /v1/sessions/{id}", scopeSessionRead, write)
+			register("POST /v1/sessions/{id}/fork", scopeSessionRead, write)
+			transfer := api.permissions.require(scopeSessionTransfer, handler.transferSession)
+			register("POST /v1/sessions/{id}/export", scopeSessionRead, transfer)
+			register("POST /v1/sessions/import", scopeSessionRead, api.permissions.require(scopeSessionWrite, transfer))
+			register("GET /v1/sessions/{id}/draft", scopeSessionRead, handler.sessionDraft)
+			draft := api.permissions.require(scopeSessionWrite, handler.sessionDraft)
+			register("PUT /v1/sessions/{id}/draft", scopeSessionRead, draft)
+			register("DELETE /v1/sessions/{id}/draft", scopeSessionRead, draft)
+			turn := api.permissions.require(scopeChat, handler.serveSessionTurn)
+			register("POST /v1/sessions/{id}/turns", scopeSessionRead, api.permissions.require(scopeSessionWrite, turn))
+			register("GET /v1/sessions/{id}/turns/{turn}", scopeSessionRead, handler.sessionTurnStatus)
+			register("DELETE /v1/sessions/{id}/turns/{turn}", scopeSessionRead, api.permissions.require(scopeSessionWrite, handler.sessionTurnStatus))
+			if config.Sessions.Sharing != nil {
+				share := api.permissions.require(scopeSessionShare, handler.shareSession)
+				register("POST /v1/sessions/{id}/shares/{recipient}", scopeSessionRead, api.permissions.require(scopeSessionWrite, share))
+				register("DELETE /v1/sessions/{id}/shares/{recipient}", scopeSessionRead, api.permissions.require(scopeSessionWrite, handler.shareSession))
+				register("GET /v1/sessions/{id}/shares", scopeSessionRead, handler.shareSession)
+				register("GET /v1/session-shares/{grant}", scopeSessionRead, handler.readSnapshot)
+			}
+		}
+
+		if access := config.ListenerAccess; access != nil && access.ShareApproval != nil {
+			handler.shares = &shareApprovals{policy: *access.ShareApproval, items: make(map[string]shareApproval)}
+			register("GET /v1/approvals/{id}", scopeApprove, handler.reviewShare)
+			register("POST /v1/approvals/{id}", scopeApprove, handler.reviewShare)
+		}
+
+		register("PATCH /v1/workflows/{name}", scopeWrite, handler.updatePersonalWorkflow)
+		register("GET "+progressPath, scopeProgress, handler.serveProgress)
+		register("GET "+progressPath+"/{snapshot}", scopeProgress, handler.serveRunSnapshot)
+		register("GET /v1/keys", scopeKeys, api.listKeys)
+		register("GET /v1/cache", scopeCache, handler.serveCache)
+		register("GET /v1/cache/{ref}", scopeCache, handler.serveCache)
 		handler.Handler = authenticated(options.Keys, mux)
+		if handler.notifications != nil {
+			receive := http.NewServeMux()
+			receive.HandleFunc(notificationRedeem, handler.serveNotification)
+			receive.HandleFunc(notificationInbox, handler.serveNotification)
+			receive.HandleFunc(notificationAck, handler.serveNotification)
+			receive.Handle("/", handler.Handler)
+			handler.Handler = receive
+		}
+	}
+
+	if config.AnthropicListener {
+		register("POST /v1/messages", scopeChat, handler.generate)
+		register("POST /v1/messages/count_tokens", scopeChat, handler.generate)
+		handler.Handler = messagesSurface(handler.Handler)
 	}
 
 	if api.workers.needsDocuments(api.planning.Compaction) {
@@ -275,6 +569,26 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 		}
 
 		api.documents, handler.documents = cache, cache
+	}
+
+	if policy := config.ManagedTools; policy != nil {
+		handler.tools, err = newManagedRuntime(context.Background(), *policy)
+		if err != nil {
+			handler.Close()
+			return nil, err
+		}
+	}
+
+	if config.Sessions != nil {
+		handler.sessionLock, err = options.Assistant.LockSessions()
+		if err == nil {
+			err = config.Sessions.recoverTasks(options.Assistant)
+		}
+
+		if err != nil {
+			handler.Close()
+			return nil, fmt.Errorf("open assistant state: %w", err)
+		}
 	}
 
 	return handler, nil
@@ -347,6 +661,11 @@ func normalizeResponsesEffort(body map[string]json.RawMessage) error {
 
 func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 	api := strings.TrimPrefix(req.URL.Path, "/v1/")
+	countMessages := api == "messages/count_tokens"
+	if countMessages {
+		api = ChatAPI
+	}
+
 	settings := gateway.workers.runtime
 	input := http.MaxBytesReader(out, req.Body, int64(settings.RequestBytes))
 	entry, _ := req.Context().Value(identityKey{}).(apikey.Entry)
@@ -366,10 +685,51 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	if api == EmbeddingsAPI {
+		gateway.serveEmbeddings(&activity, req, data)
+		return
+	}
+
 	var body map[string]json.RawMessage
 	if json.Unmarshal(data, &body) != nil || body == nil {
 		writeError(out, http.StatusBadRequest, "expected a JSON object")
 		return
+	}
+
+	var model string
+	_ = json.Unmarshal(body["model"], &model)
+	if _, found := gateway.workers.embeddings[model]; found {
+		writeError(out, http.StatusBadRequest, "model unavailable for generation")
+		return
+	}
+
+	name, namedAgent := strings.CutPrefix(model, agentPrefix)
+	if namedAgent {
+		agent := gateway.agents[name]
+		if !agent.allows(entry.Username) {
+			writeError(out, http.StatusNotFound, "unknown model")
+			return
+		}
+
+		if !directInferenceHeaders(req.Header) {
+			writeError(out, http.StatusBadRequest, "named agents require direct inference")
+			return
+		}
+
+		if err := agent.apply(req.Context(), api, body); err != nil {
+			writeError(out, http.StatusBadRequest, err.Error())
+			return
+		}
+
+		if int64(len(planJSON(body))) > int64(settings.RequestBytes) {
+			writeError(out, http.StatusRequestEntityTooLarge, "agent request exceeds request byte limit")
+			return
+		}
+
+		if err := gateway.admitAgent(name, entry.Username); err != nil {
+			err.write(out)
+			return
+		}
 	}
 
 	if api == ResponsesAPI {
@@ -400,8 +760,15 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 	}
 
 	needs.identity = entry.ID
+	needs.username = entry.Username
+	canRun := !namedAgent && (entry.ID == "" || gateway.permissions.allows(entry.Username, scopeRun))
+	if !canRun && pendingHandoff(api, body) {
+		writeError(out, http.StatusForbidden, "listener permission denied")
+		return
+	}
+
 	var control planControl
-	if gateway.workers.planner != nil {
+	if canRun && gateway.workers.planner != nil {
 		control, err = gateway.control(api, body, req, entry.ID, task.user)
 		if err != nil {
 			if errors.Is(err, documents.ErrMissing) {
@@ -416,7 +783,7 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	needs.direct = req.Header.Get(RunHeader) == directFlow
+	needs.direct = !canRun || req.Header.Get(RunHeader) == directFlow
 	if err := gateway.selectWorkflow(req, api, body, task, &needs, &control); err != nil {
 		writeError(out, http.StatusBadRequest, err.Error())
 		return
@@ -449,6 +816,37 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 		if control.workflow != "" {
 			out.Header().Set(WorkflowHeader, control.workflow)
 		}
+	}
+
+	if countMessages {
+		if selected.release != nil {
+			defer selected.release()
+		}
+
+		worker := selected.worker
+		if planRequest || selected.release == nil || !nativeGeneration(worker.Protocol) {
+			writeError(out, http.StatusBadRequest, "exact token counting unavailable for this route")
+			return
+		}
+
+		request := generationRequest{api: api, body: body}
+		if err := request.prepareBody(worker, needs.effort, nil); err != nil {
+			writeError(out, http.StatusBadRequest, err.Error())
+			return
+		}
+
+		count, err := worker.countInput(ctx, request.body)
+		if err != nil {
+			if errors.Is(err, errInsufficientQuota) {
+				gateway.workers.coolQuota(worker.Name)
+			}
+
+			gateway.writeRouteError(&activity, http.StatusBadGateway, err)
+			return
+		}
+
+		json.NewEncoder(out).Encode(map[string]int{"input_tokens": count})
+		return
 	}
 
 	if !planRequest && (control.concurrent != 0 || control.queued != nil) {
@@ -642,7 +1040,15 @@ func (settings Runtime) quotaError() map[string]any {
 	}
 }
 
+func providerInputError(err error) bool {
+	return errors.Is(err, errMessagesInput) || errors.Is(err, errGeminiInput) || errors.Is(err, errOpenRouterInput) || errors.Is(err, errHostedChatInput)
+}
+
 func (gateway *router) writeRouteError(out *requestLog, status int, err error) {
+	if providerInputError(err) {
+		status = http.StatusBadRequest
+	}
+
 	if errors.Is(err, errInsufficientQuota) {
 		if out.plannerError == "" {
 			out.plannerError = quotaCode
@@ -782,7 +1188,7 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 			}
 
 			failed.rejected[classifier.Name] = true
-			retry := requirements{retry: !classifier.IsClassifier(), quotaRetry: failed}
+			retry := requirements{retry: !classifier.IsClassifier(), quotaRetry: failed, username: needs.username}
 			next, release, err := gateway.workers.acquireWorker(ctx, Classification, ChatAPI, queueFacts, retry)
 			if err != nil {
 				releaseClassifier = func() {}
@@ -837,7 +1243,7 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 					retryPool)
 			}
 
-			classifier, releaseClassifier, err = gateway.workers.acquireWorker(ctx, Classification, ChatAPI, queueFacts, requirements{retry: true})
+			classifier, releaseClassifier, err = gateway.workers.acquireWorker(ctx, Classification, ChatAPI, queueFacts, requirements{retry: true, username: needs.username})
 			if err != nil && ctx.Err() != nil {
 				return reservation{}, http.StatusRequestTimeout, ctx.Err()
 			}
@@ -1052,6 +1458,14 @@ func (gateway *router) retryQuota(ctx context.Context, selected *reservation, ne
 
 func (gateway *router) forward(ctx context.Context, out http.ResponseWriter, request generationRequest, needs requirements, selected reservation, activity *requestLog) (stall error) {
 	defer selected.release()
+	if writer, ok := activity.ResponseWriter.(*messagesWriter); ok {
+		writer.metadata = nil
+		if selected.worker.Protocol == AnthropicMessages {
+			writer.metadata = new(messagesMetadata)
+			selected.worker.messagesMetadata = writer.metadata
+		}
+	}
+
 	worker := selected.worker
 	api, body := request.api, request.body
 	reads := request.reads
@@ -1064,6 +1478,11 @@ func (gateway *router) forward(ctx context.Context, out http.ResponseWriter, req
 
 	start := time.Now()
 	response, err := gateway.postGeneration(ctx, selected, api, body, request.budget.limit, activity)
+	if providerInputError(err) {
+		gateway.writeRouteError(activity, http.StatusBadRequest, err)
+		return nil
+	}
+
 	if errors.Is(err, ErrBusy) {
 		gateway.writeRouteError(activity, http.StatusServiceUnavailable, err)
 		return nil

@@ -49,7 +49,7 @@ func (sequence *readSequence) advance(policy ReadLoopPolicy, span fileSpan, seco
 
 	sequence.Start, sequence.End = span.Start, span.End
 	sequence.Pages++
-	sequence.Buckets.record(second, "")
+	sequence.Buckets.record(second)
 	return ""
 }
 

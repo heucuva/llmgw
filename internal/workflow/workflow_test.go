@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -126,6 +127,46 @@ steps:
 	if !strings.HasSuffix(preview.Steps[1].Prompt, "\n{{ steps.diff.output }}") ||
 		!strings.HasSuffix(preview.Steps[2].Prompt, "\nDiff: {{ steps.diff.output }}\nFindings: {{ steps.reviews.output }}") {
 		t.Fatal("review preview lost the diff or findings placeholders")
+	}
+}
+
+func TestApplyReviewBoundary(t *testing.T) {
+	runner := testRunner(t, `name: demo
+steps:
+  - {name: patch, type: store, prompt: 'changes'}
+  - {name: write, type: apply, depends_on: [patch], source: patch, approval_ttl: 5m}
+`, gateway.DefaultConfig())
+	plan, err := runner.Plan(Request{Name: "demo"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	step := plan.definition[1]
+	if step.ApprovalTTL <= 0 || (Step{Name: "shell", Type: "shell", Run: "echo", ApprovalTTL: step.ApprovalTTL}).Validate() == nil {
+		t.Fatal("approval_ttl must be exclusive to apply")
+	}
+
+	path := filepath.Join(runner.Directory, "target.txt")
+	if err := os.WriteFile(path, []byte("before"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	const patch = `[{"path":"target.txt","old":"before","new":"after"}]`
+	verify := func() (string, error) {
+		t.Fatal("verification ran before approval")
+		return "", nil
+	}
+	if _, err := plan.apply(step, patch, verify); err == nil {
+		t.Fatal("gated apply ran without a reviewer")
+	}
+
+	var reviewed bool
+	_, err = plan.applyChecked(step, patch, func(changes []*change) error {
+		reviewed = len(changes) == 1 && string(changes[0].before) == "before" && string(changes[0].after) == "after"
+		return context.Canceled
+	}, verify)
+	if data, readErr := os.ReadFile(path); err != context.Canceled || !reviewed || readErr != nil || string(data) != "before" {
+		t.Fatal("review did not stop before the write", err, readErr)
 	}
 }
 

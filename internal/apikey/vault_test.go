@@ -30,6 +30,269 @@ func writeFixture(t *testing.T, config Config, doc document) []byte {
 	return data
 }
 
+func TestAssistantStore(t *testing.T) {
+	config, listener, providers := testConfig(t), testConfig(t), testConfig(t)
+	if err := listener.Init(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := providers.InitProviders(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := config.InitAssistant(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, other := range []Config{listener, providers} {
+		if _, err := other.OpenAssistant(nil); err == nil {
+			t.Fatal("opened unrelated vault as assistant data")
+		}
+	}
+
+	if _, err := config.Open(nil); err == nil {
+		t.Fatal("assistant vault accepted as listener vault")
+	}
+
+	if _, err := config.OpenProviders(nil); err == nil {
+		t.Fatal("assistant vault accepted as provider vault")
+	}
+
+	store, err := config.OpenAssistant(nil)
+	if err != nil || !store.Matches(&config) || store.Matches(&providers) {
+		t.Fatalf("assistant vault binding: %v", err)
+	}
+
+	const limit = 4096
+	const fixture = "assistant fixture"
+	archiveBox, err := store.SessionArchiveCipher()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	archive := archiveBox.Seal(nil, nil, []byte(fixture), []byte("owner"))
+	dataBox, err := store.dataCipher()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := dataBox.Open(nil, nil, archive, []byte("owner")); err == nil {
+		t.Fatal("session archive opened as assistant state")
+	}
+
+	if err := store.CreateState(limit, []byte(fixture)); err != nil {
+		t.Fatal(err)
+	}
+
+	if store.CreateState(limit, nil) == nil {
+		t.Fatal("reinitialized assistant state")
+	}
+
+	if err := store.State(limit, true, func([]byte) ([]byte, error) { return make([]byte, limit), nil }); err == nil {
+		t.Fatal("oversized write accepted")
+	}
+
+	if err := store.Slot(fileSlot, nil, true); err == nil {
+		t.Fatal("removed last assistant slot")
+	}
+
+	passphrase := []byte("synthetic recovery passphrase")
+	if err := store.Slot(passSlot, passphrase, false); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Slot(fileSlot, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := config.OpenAssistant(nil); err == nil {
+		t.Fatal("removed file slot still works")
+	}
+
+	recovered, err := config.OpenAssistant(passphrase)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	archiveBox, err = recovered.SessionArchiveCipher()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if plain, err := archiveBox.Open(nil, nil, archive, []byte("owner")); err != nil || string(plain) != fixture {
+		t.Fatal("recovery slot could not reopen the session archive")
+	}
+
+	check := func(plain []byte) error {
+		if string(plain) != fixture {
+			t.Fatal("recovery slot could not reopen existing assistant data")
+		}
+
+		return nil
+	}
+	backup := filepath.Join(t.TempDir(), "data.enc")
+	if err := recovered.Backup(limit, backup, check); err != nil {
+		t.Fatal(err)
+	}
+
+	if recovered.Backup(limit, backup, check) == nil {
+		t.Fatal("existing backup replaced")
+	}
+
+	data, err := os.ReadFile(backup)
+	if err != nil || bytes.Contains(data, []byte(fixture)) {
+		t.Fatal("backup missing or not encrypted")
+	}
+
+	if live, err := os.ReadFile(config.AssistantStatePath()); err != nil || !bytes.Equal(live, data) {
+		t.Fatal("backup is not a data-only snapshot")
+	}
+}
+
+func TestAssistantRestore(t *testing.T) {
+	const limit = 4096
+	config := testConfig(t)
+	if err := config.InitAssistant(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := config.OpenAssistant(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.CreateState(limit, []byte("version one")); err != nil {
+		t.Fatal(err)
+	}
+
+	validate := func(data []byte) error {
+		if string(data) != "version one" {
+			return os.ErrInvalid
+		}
+
+		return nil
+	}
+	backup := filepath.Join(t.TempDir(), "backup")
+	rollback := backup + ".previous"
+	if err := store.Backup(limit, backup, validate); err != nil {
+		t.Fatal(err)
+	}
+
+	preview := func(replacing bool) string {
+		t.Helper()
+		id, replace, err := store.Restore(limit, backup, "", "", validate)
+		if id == "" || replace != replacing || err != nil {
+			t.Fatalf("restore preview: %v", err)
+		}
+
+		return id
+	}
+	stale := preview(true)
+	if err := store.State(limit, true, func([]byte) ([]byte, error) { return []byte("version two"), nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := store.Restore(limit, backup, stale, rollback, validate); err == nil {
+		t.Fatal("stale preview accepted")
+	}
+
+	id := preview(true)
+	for _, path := range []string{"", backup} {
+		if _, _, err := store.Restore(limit, backup, id, path, validate); err == nil {
+			t.Fatal("overwrote existing data without a fresh rollback file")
+		}
+	}
+
+	if _, _, err := store.Restore(limit, backup, id, rollback, validate); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := store.Restore(limit, rollback, "", "", validate); err == nil {
+		t.Fatal("incompatible snapshot passed validation")
+	}
+
+	if err := store.State(limit, false, func(plain []byte) ([]byte, error) { return nil, validate(plain) }); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Remove(config.AssistantStatePath()); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := store.Restore(limit, backup, preview(false), "", validate); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(backup, []byte("damaged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := store.Restore(limit, backup, "", "", validate); err == nil {
+		t.Fatal("damaged snapshot passed preview")
+	}
+}
+
+func TestProviderStore(t *testing.T) {
+	listener, providers := testConfig(t), testConfig(t)
+	if err := listener.Init(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := providers.InitProviders(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := providers.Open(nil); err == nil {
+		t.Fatal("provider vault accepted as listener vault")
+	}
+
+	if _, err := listener.OpenProviders(nil); err == nil {
+		t.Fatal("listener vault accepted as provider vault")
+	}
+
+	store, err := providers.OpenProviders(nil)
+	if err != nil || !store.Matches(&providers) || store.Matches(&listener) {
+		t.Fatalf("provider store binding: %v", err)
+	}
+
+	const fixture = `["synthetic-provider-value"]`
+	if err := store.Credentials(true, func(current []byte) ([]byte, error) {
+		if string(current) != "[]" {
+			t.Fatal("unexpected nonempty provider store")
+		}
+
+		return []byte(fixture), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Credentials(true, func([]byte) ([]byte, error) { return nil, os.ErrInvalid }); err == nil {
+		t.Fatal("failed update not reported")
+	}
+
+	data, err := os.ReadFile(providers.Vault)
+	if err != nil || bytes.Contains(data, []byte("synthetic-provider-value")) {
+		t.Fatal("provider vault unreadable or not encrypted")
+	}
+
+	reopened, err := providers.OpenProviders(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var decrypted []byte
+	if err := reopened.Credentials(false, func(plain []byte) ([]byte, error) {
+		decrypted = plain
+		if string(plain) != fixture {
+			t.Fatal("stored value changed after failed update")
+		}
+
+		return nil, nil
+	}); err != nil || !bytes.Equal(decrypted, make([]byte, len(fixture))) {
+		t.Fatal("provider read failed or left plaintext behind")
+	}
+}
+
 func TestPlannerCipher(t *testing.T) {
 	config, other := testConfig(t), testConfig(t)
 	for _, settings := range []Config{config, other} {
@@ -459,7 +722,11 @@ func TestKeyLifecycle(t *testing.T) {
 	}
 
 	check(token, Entry{})
-	check(replacement, entries[0])
+	rotated, err := service.Authenticate(string(replacement))
+	if err != nil || rotated.ID == "" || rotated.ID == entries[0].ID || rotated.Metadata(time.Now()) != entries[0].Metadata(time.Now()) {
+		t.Fatal("rotation must replace key identity and retain public metadata")
+	}
+
 	if err := admin.Delete(name); err != nil {
 		t.Fatal(err)
 	}
@@ -482,6 +749,98 @@ func TestKeyLifecycle(t *testing.T) {
 	}
 
 	check(newToken, Entry{})
+}
+
+func TestAssistantOwner(t *testing.T) {
+	config := testConfig(t)
+	if err := config.Init(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := config.Open(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	issue := func(name string, rotate bool) Entry {
+		t.Helper()
+		token, err := store.IssueFor("alice", name, 0, rotate)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		entry, err := store.Authenticate(string(token))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return entry
+	}
+	owner := func(entry Entry) string {
+		t.Helper()
+		var result string
+		if err := store.WithOwner(entry, func(id string) error {
+			result = id
+			return nil
+		}); err != nil || result == "" {
+			t.Fatalf("lookup owner: %v", err)
+		}
+
+		return result
+	}
+	first := issue("desk", false)
+	if _, err := os.Stat(config.OwnerPath()); !os.IsNotExist(err) {
+		t.Fatal("ordinary issuance should not create ownership records")
+	}
+
+	original := owner(first)
+	recipient, err := store.IssueFor("bob", "device", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bob, err := store.Authenticate(string(recipient))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var linked string
+	if err := store.WithSharingOwners(first, "bob", func(actor, target string, entries []Entry) error {
+		if actor != original || target == "" || target == original || len(entries) != 2 {
+			t.Fatal("invalid sharing identities")
+		}
+
+		linked = target
+		return nil
+	}); err != nil || owner(bob) != linked {
+		t.Fatal("recipient ownership changed")
+	}
+
+	second := issue("mobile", false)
+	if owner(second) != original || owner(issue("desk", true)) != original {
+		t.Fatal("sibling or rotated key lost ownership")
+	}
+
+	if err := store.WithOwner(first, func(string) error { return nil }); err == nil {
+		t.Fatal("stale owner key accepted")
+	}
+
+	if err := store.DeleteFor("alice", "desk"); err != nil || owner(second) != original {
+		t.Fatal("deleting one key broke remaining owner")
+	}
+
+	if err := store.DeleteFor("alice", "mobile"); err != nil {
+		t.Fatal(err)
+	}
+
+	if owner(issue("desk", false)) == original {
+		t.Fatal("reissued username inherited old ownership")
+	}
+
+	data, err := os.ReadFile(config.OwnerPath())
+	if err != nil || bytes.Contains(data, []byte("alice")) {
+		t.Fatal("missing or unprotected ownership records")
+	}
 }
 
 func TestKeyNamespaces(t *testing.T) {
@@ -547,8 +906,13 @@ func TestKeyNamespaces(t *testing.T) {
 	}
 
 	replacement, err := store.IssueFor("alice", "vscode", 0, true)
-	if err != nil || check(string(replacement), "alice", "vscode", 2) != after {
-		t.Fatal("namespaced rotation changed metadata")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rotated := check(string(replacement), "alice", "vscode", 2)
+	if rotated.ID == after.ID || rotated.Created != after.Created || rotated.Expires != after.Expires {
+		t.Fatal("namespaced rotation retained private identity or changed public metadata")
 	}
 
 	if store.Delete("vscode") == nil {

@@ -1,0 +1,224 @@
+package gateway
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/heucuva/llmgw/internal/apikey"
+	"github.com/heucuva/llmgw/internal/units"
+)
+
+var errDetachedLimit = errors.New("detached session turn capacity reached")
+
+type sessionFlight struct {
+	parentLimit units.Count
+	owner       string
+	id          string
+	draft       string
+	detached    bool
+	ctx         context.Context
+	cancel      context.CancelFunc
+	done        chan struct{}
+}
+
+func (handler *Handler) claimSessionTurn(ctx context.Context, entry apikey.Entry, chat conversation, turn, draft string, detached bool) (*sessionFlight, error) {
+	if err := handler.router.checkAgent(chat, entry.Username); err != nil {
+		return nil, err
+	}
+
+	handler.mu.Lock()
+	defer handler.mu.Unlock()
+	if handler.closing || handler.turns[chat.ID] != nil || ctx.Err() != nil {
+		return nil, errTurnConflict
+	}
+
+	if detached && handler.detached >= handler.config.Sessions.MaxDetached {
+		return nil, errDetachedLimit
+	}
+
+	if err := handler.router.admitAgent(chat.Agent, entry.Username); err != nil {
+		return nil, err
+	}
+
+	if detached {
+		handler.detached++
+		handler.active++
+		ctx = context.WithValue(context.Background(), identityKey{}, entry)
+	}
+
+	deadline := time.Now().Add(time.Duration(handler.router.workers.runtime.RequestTimeout))
+	if chat.Expires.Before(deadline) {
+		deadline = chat.Expires
+	}
+
+	if !entry.Expires.IsZero() && entry.Expires.Before(deadline) {
+		deadline = entry.Expires
+	}
+
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	flight := &sessionFlight{id: turn, draft: draft, detached: detached, ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	handler.turns[chat.ID] = flight
+	return flight, nil
+}
+
+func (handler *Handler) releaseSessionTurn(id string, flight *sessionFlight) {
+	flight.cancel()
+	handler.mu.Lock()
+	delete(handler.turns, id)
+	if flight.detached {
+		handler.detached--
+	}
+
+	handler.mu.Unlock()
+	if flight.detached {
+		handler.finishRequest()
+	}
+
+	close(flight.done)
+}
+
+func (handler *Handler) stopSessionTurns() {
+	handler.mu.Lock()
+	handler.closing = true
+	if handler.webchat != nil {
+		handler.webchat.reset()
+	}
+
+	if handler.notifications != nil {
+		clear(handler.notifications.clients)
+	}
+
+	var pending []chan struct{}
+	for done, cancel := range handler.controls {
+		cancel()
+		pending = append(pending, done)
+	}
+
+	for _, flight := range handler.turns {
+		flight.cancel()
+		pending = append(pending, flight.done)
+	}
+
+	handler.mu.Unlock()
+	for _, done := range pending {
+		<-done
+	}
+}
+
+func (handler *Handler) completeSessionTurn(flight *sessionFlight, entry apikey.Entry, chat *conversation, turn *sessionTurn) (int, error) {
+	if flight.ctx.Err() != nil {
+		return http.StatusRequestTimeout, nil
+	}
+
+	answer, status := handler.router.sessionAnswer(flight.ctx, *chat, turn.User, flight.parentLimit)
+	if flight.ctx.Err() != nil {
+		return http.StatusRequestTimeout, nil
+	}
+
+	if status != http.StatusOK {
+		return status, nil
+	}
+
+	turn.Assistant = answer
+	return status, handler.commitSessionTurn(flight, entry, chat, turn, "")
+}
+
+func (handler *Handler) commitSessionTurn(flight *sessionFlight, entry apikey.Entry, chat *conversation, turn *sessionTurn, responseID string) error {
+	return handler.withSessionContext(flight.ctx, entry, func(index sessionIndex, owner string, now time.Time, policy SessionPolicy) (bool, error) {
+		session := index.Sessions[chat.ID]
+		if session == nil || session.Owner != owner || session.Username != entry.Username {
+			return false, errSessionMissing
+		}
+
+		if session.Conversation.Revision != chat.Revision || flight.ctx.Err() != nil {
+			return false, errSessionChanged
+		}
+
+		turn.Cursor = rand.Text()
+		chat.Turns = append(chat.Turns, *turn)
+		chat.touch(now, policy)
+		if chat.Parent != "" {
+			chat.Expires = session.Conversation.Expires
+		}
+
+		session.Conversation = *chat
+		session.ResponseID = responseID
+		if flight.detached {
+			if !session.runningTask(flight) {
+				return false, errSessionChanged
+			}
+
+			session.Receipt.finish(taskCompleted, now)
+		}
+
+		if session.Draft != nil && session.Draft.Revision == flight.draft {
+			session.Draft = nil
+		}
+
+		return true, nil
+	})
+}
+
+func writeRunningTurn(out http.ResponseWriter, id string) {
+	out.Header().Set("Content-Type", "application/json")
+	out.WriteHeader(http.StatusAccepted)
+	json.NewEncoder(out).Encode(map[string]string{"id": id, "state": "running"})
+}
+
+func (handler *Handler) sessionTurnStatus(out http.ResponseWriter, req *http.Request) {
+	if !handler.beginRequest(out, req) {
+		return
+	}
+
+	defer handler.finishRequest()
+	entry, _ := req.Context().Value(identityKey{}).(apikey.Entry)
+	id, turn := req.PathValue("id"), req.PathValue("turn")
+	var saved sessionTurn
+	var revision string
+	err := handler.withSessions(entry, func(index sessionIndex, owner string, now time.Time, policy SessionPolicy) (bool, error) {
+		session := index.Sessions[id]
+		if session == nil || session.Owner != owner || session.Username != entry.Username {
+			return false, errSessionMissing
+		}
+
+		for _, item := range session.Conversation.Turns {
+			if item.ID == turn {
+				if req.Method == http.MethodDelete {
+					return false, errTurnConflict
+				}
+
+				saved, revision = item, session.Conversation.Revision
+				return false, nil
+			}
+		}
+
+		handler.mu.Lock()
+		defer handler.mu.Unlock()
+		flight := handler.turns[id]
+		if flight == nil || flight.id != turn || flight.ctx.Err() != nil {
+			return false, errSessionMissing
+		}
+
+		if req.Method == http.MethodDelete {
+			flight.cancel()
+		}
+
+		return false, nil
+	})
+	switch {
+	case errors.Is(err, errTurnConflict):
+		writeError(out, http.StatusConflict, "turn already committed")
+	case err != nil:
+		sessionError(out, err)
+	case req.Method == http.MethodDelete:
+		out.WriteHeader(http.StatusNoContent)
+	case saved.ID != "":
+		writeSessionTurn(out, revision, saved)
+	default:
+		writeRunningTurn(out, turn)
+	}
+}

@@ -143,6 +143,307 @@ in the setup process without displaying their values. Set any missing variables
 in the server's environment before starting it. Use `setup --pull` separately
 for local Ollama downloads.
 
+### Local Chat presets
+
+In `llmgw setup` or `llmgw setup --web`, select the server you run separately.
+Keep the suggested registration name or choose a unique name for the worker.
+Enter the **exact model ID** the server accepts, including any namespace or
+alias. For example, use the alias passed to `llama-server --alias` when set.
+Choose a model with a working chat template.
+
+| Preset | Registration | Suggested base URL |
+| --- | --- | --- |
+| [LM Studio](https://lmstudio.ai/docs/developer/openai-compat) | `lmstudio` | `http://127.0.0.1:1234/v1` |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) | `llamacpp` | `http://127.0.0.1:9931/v1` |
+| [vLLM](https://docs.vllm.ai/en/latest/serving/online_serving/) | `vllm` | `http://127.0.0.1:8000/v1` |
+| [SGLang](https://docs.sglang.io/docs/basic_usage/openai_api_completions) | `sglang` | `http://127.0.0.1:30000/v1` |
+
+Match the URL to your server. Use HTTP or HTTPS, a numeric loopback address
+such as `127.0.0.1` or `[::1]`, an explicit port and the path `/v1`. Do not
+use `localhost`, a query, a fragment or embedded credentials. Some llama.cpp
+deployments use `8080`, also llmgw's default port. Choose distinct ports.
+Keep the worker off the managed Ollama address (`http://127.0.0.1:11434/v1`
+by default). Quick setup keeps the separate Ollama classifier. Full setup
+lets you select a different local classifier with JSON schema support.
+
+Leave the key blank for no authentication. For an authenticated server, enter
+only the **name** of an environment variable containing its bearer token.
+The preset saves an ordinary `chat/completions` registration with one slot,
+no vision and `disable_chat_tools: true`. It adds no price, provider account
+or Responses support. Full setup can set capacity and token limits. Reusing
+a registration name replaces the worker; enter the URL, ID and any key
+reference for the intended server. Use **Custom provider** for other APIs.
+
+Setup does not start these servers, download models, discover IDs or run
+inference. An optional [one-shot check](#one-shot-capability-checks) such as
+`llmgw models --probe lmstudio --capability chat` sends a real request.
+
+### Hosted Chat presets
+
+In `llmgw setup` or `llmgw setup --web`, choose a provider and enter the
+**exact model ID** from that provider, including any prefixes and slashes.
+Setup pins the base URL below. The gateway sends `POST` requests to
+`chat/completions` under that URL and does not follow redirects.
+
+| Preset | Registration | Fixed base URL | Default `key_env` |
+| --- | --- | --- | --- |
+| [Groq](https://console.groq.com/docs/openai) | `groq` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` |
+| [Together AI](https://docs.together.ai/docs/openai-api-compatibility) | `together` | `https://api.together.ai/v1` | `TOGETHER_API_KEY` |
+| [Fireworks AI](https://docs.fireworks.ai/tools-sdks/openai-compatibility) | `fireworks` | `https://api.fireworks.ai/inference/v1` | `FIREWORKS_API_KEY` |
+| [xAI (deprecated Chat)](https://docs.grok.com/developers/model-capabilities/legacy/chat-completions) | `xai` | `https://api.grok.com/v1` | `XAI_API_KEY` |
+| [DeepSeek](https://api-docs.deepseek.com/api/create-chat-completion/) | `deepseek` | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` |
+| [Mistral AI](https://docs.mistral.ai/api/endpoint/chat) | `mistral` | `https://api.mistral.ai/v1` | `MISTRAL_API_KEY` |
+
+Keep the suggested variable name or enter a different one dedicated to that
+provider. Never paste the key. The reference is required; `-` is not allowed.
+Setup can save the profile with a missing variable, but the worker cannot
+authenticate until its server process has the variable. The value is sent
+as a bearer token. Setup does not discover models or send test prompts.
+
+Review the destinations and explicitly choose **Yes** each time you select a
+hosted preset, even when editing a remote-enabled profile. **No** or a blank
+answer cancels setup without saving. Approval enables `allow_remote` for the
+**whole profile**. Requests routed to a paid model can incur charges.
+Callers without a [named provider account](#named-provider-accounts) assignment
+can use shared `key_env` workers. A named assignment cannot fall back to one.
+The preset does not create accounts or replace account-bound registrations.
+
+These are text Chat registrations with JSON and streaming replies,
+one slot by default, `disable_chat_tools: true`, no vision and no Responses.
+Full setup can adjust capacity and limits. Use a separate registration name
+when changing providers to keep routing and model-specific prices distinct.
+
+xAI marks Chat Completions **deprecated**. Its preset uses the documented
+Grok host and never switches to Responses or another host automatically.
+
+DeepSeek and Mistral use `protocol: deepseek-chat` and `protocol: mistral-chat`
+respectively. These protocols require the exact URL above and translate the
+final output cap to `max_tokens` after applying llmgw limits. Supply only one
+of `max_tokens` and `max_completion_tokens`. DeepSeek accepts `stream_options`
+and does not use a `/v1` prefix. Mistral reports usage in its stream without
+`stream_options`; the adapter removes the `include_usage` option and rejects
+unknown stream options. Existing custom models do not gain a protocol from
+their URL. Importing a registration with either protocol requires fresh
+remote approval.
+
+For [cost estimates](#cost-estimates), enable tracking and supply your own
+rates, preferably by registration name in `costs.per_million`. No prices for
+these providers are bundled. Missing rates leave tokens **unpriced**, not
+free. Missing or unusable counts are recorded as missing usage. The gateway
+reads standard `usage`, including on Fireworks' final stream chunk, and
+falls back to `x_groq.usage` for Groq streams. Together's nested and flat
+cached-token counts and DeepSeek's `prompt_cache_hit_tokens` are alternatives
+to the standard cached count, not additional input tokens.
+
+### Azure OpenAI v1
+
+Choose **Azure OpenAI** (`azure`) in terminal or web setup. Select the host
+shown for your resource, enter the resource name without its DNS suffix and
+enter the **deployment name**. This can differ from the underlying model ID.
+The two [Microsoft v1 endpoint formats](https://learn.microsoft.com/en-us/azure/foundry/openai/api-version-lifecycle)
+are `https://RESOURCE.openai.azure.com/openai/v1` and
+`https://RESOURCE.services.ai.azure.com/openai/v1`. There is no default host,
+automatic switch, dated `api-version` or custom endpoint.
+
+Choose **Chat** (the default), **Responses** or **Chat and Responses**.
+The `azure-openai-chat` protocol identifier is shared by all three choices.
+The `apis` list controls which requests can use the deployment. Existing
+Chat registrations stay Chat-only. A dual-API registration shares capacity,
+limits and pricing. Example under `models`:
+
+```yaml
+- name: azure
+  protocol: azure-openai-chat
+  base_url: https://my-resource.openai.azure.com/openai/v1
+  model: Chat-Prod.2
+  key_env: AZURE_OPENAI_API_KEY
+  remote: true
+  apis: [chat/completions, responses]
+  disable_chat_tools: true
+  capacity: 1
+```
+
+Use `apis: [responses]` and omit `disable_chat_tools` for Responses alone.
+For Chat alone use `apis: [chat/completions]` and `disable_chat_tools: true`.
+Neither API accepts tools. Text-only deployments cannot serve as tool planners.
+
+Check the deployment, APIs and URL before approving remote routing. Selecting
+or importing the preset requires a fresh **Yes**. Approval applies to the
+whole profile. Add the registration only to the intended pools; normal llmgw
+failover and [shared access rules](#hosted-chat-presets) still apply.
+
+The gateway posts to `/openai/v1/chat/completions` or `/openai/v1/responses`
+with the deployment in `model`. It sends the referenced key in `api-key`,
+not a bearer token. Use a separate variable for each resource. No Entra login,
+model discovery, provisioning or extra data sources are enabled.
+
+For Responses, send a string `input` or a history of text messages. Message
+content may be a string or `input_text` parts. Optional fields include string
+`instructions`, `max_output_tokens`, `temperature`, `top_p` and `stream`.
+The gateway always sends `store: false` to Azure. Ordinary calls requesting
+storage, `previous_response_id`, `conversation`, `background`, item references,
+files, images or unsupported extensions are rejected. This disables Azure
+Responses storage, not every form of provider logging or retention.
+
+With an explicitly enabled [llmgw session](sessions.md), continuation IDs
+and saved turns belong to llmgw. The gateway sends the assembled text history
+to the selected deployment, not the session ID or previous response ID.
+Ordinary requests do not create local sessions.
+
+JSON and streaming replies use standard token counts. Set
+`costs.per_million` by registration name for your deployment; missing prices
+leave tokens unpriced. The deployment name alone does not identify a rate.
+
+### Amazon Bedrock Converse
+
+Select **Amazon Bedrock** (`bedrock`) in terminal or web setup, choose a
+[source region](https://docs.aws.amazon.com/general/latest/gr/bedrock.html)
+and supply one exact `anthropic.claude-*` or `amazon.nova-*` ID. Choose
+Chat (default), stateless Responses or both. The same deployment capacity
+and output limit apply to both client APIs. Example entry under `models`:
+
+```yaml
+- name: bedrock
+  protocol: bedrock-converse
+  base_url: https://bedrock-runtime.us-east-1.amazonaws.com
+  model: amazon.nova-lite-v1:0
+  key_env: AWS_BEARER_TOKEN_BEDROCK
+  remote: true
+  apis: [chat/completions, responses]
+  disable_chat_tools: true
+  capacity: 1
+```
+
+Only the listed commercial region hosts are accepted. For Responses only,
+use `apis: [responses]` and omit `disable_chat_tools`. Use `max_output_tokens`
+to cap generation. If you set `context_tokens`, also choose a local token
+counter. This adapter does not call a provider token-count endpoint.
+
+**Check the source and destination regions before approving.** A geographic
+profile (`us.`, `eu.` or `apac.` before the model ID) permits AWS to route
+across regions. The source endpoint and prefix alone do not establish the
+destinations. Verify the [profile for your source region](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-support.html)
+and your AWS policies. Setup shows the ID, source URL, selected APIs and a
+cross-region warning for those profiles. Global profiles, ARNs, custom hosts
+and automatic discovery are not supported. Check model availability yourself.
+
+Use a per-model [Bedrock API key](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys-use.html)
+environment reference. The gateway sends a bearer token. It does not load AWS
+profiles, contact the metadata service, sign requests, renew credentials or
+provision models. Selection and import require fresh remote consent; the
+[shared access and profile-wide approval rules](#hosted-chat-presets) apply.
+
+Text requests use [Converse](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html)
+or ConverseStream. Put system or developer instructions first, then send
+user and assistant text ending in a user turn. Basic sampling and output
+caps are translated. Tools, media, reasoning blocks, provider-managed state
+and arbitrary AWS request extensions are rejected. Streaming clients receive
+SSE translated from AWS binary events. An interrupted or invalid stream
+does not receive a successful completion marker.
+
+Set operator rates in `costs.per_million` by registration name. The native
+adapter does not infer a price from the Bedrock catalog. Reported cache reads
+and writes count once toward input; the adapter does not request caching.
+Missing rates leave usage unpriced. AWS retention depends on your account,
+project and model policies.
+
+### Google Vertex AI
+
+Choose **Google Vertex AI** (`vertex`) in terminal or web setup. Enter a
+Google Cloud project ID, select a location and enter an exact published
+`gemini-*` model ID. Choose text Chat (default), stateless Responses or
+both. Example entry under `models`:
+
+```yaml
+- name: vertex
+  protocol: vertex-generate-content
+  base_url: https://us-central1-aiplatform.googleapis.com/v1/projects/test-project/locations/us-central1/publishers/google
+  model: gemini-2.5-flash
+  key_env: GOOGLE_OAUTH_ACCESS_TOKEN
+  remote: true
+  apis: [chat/completions, responses]
+  disable_chat_tools: true
+  capacity: 1
+```
+
+Replace `test-project` and verify the model is available in your chosen
+[location](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/learn/locations).
+The regional hostname and location in the path must match. **Selecting
+`global` permits worldwide routing.** Its base URL is
+`https://aiplatform.googleapis.com/v1/projects/test-project/locations/global/publishers/google`.
+There is no automatic switch to global or another location. A regional
+endpoint alone does not guarantee data residency or in-region processing.
+Setup and import require fresh approval of the URL, model and APIs, with a
+worldwide routing warning for global. The [shared access and remote approval
+rules](#hosted-chat-presets) apply.
+
+Set the referenced environment variable to a Google OAuth access token
+authorized for the project. The gateway sends it as a bearer token, not a
+[Gemini Developer API](#native-gemini-workers) key. **Renew the token yourself**
+and restart the gateway with the updated environment when necessary. Profile
+reload does not update the process environment. This adapter does not use
+application default credentials, metadata services, `gcloud`, login or
+automatic renewal. Keep tokens out of the profile and setup answers.
+
+The adapter sends native [generateContent or streamGenerateContent](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/model-reference/inference)
+requests with text history, leading instructions, basic sampling and output
+caps. JSON and SSE use the same capacity. For Responses only, set
+`apis: [responses]` and omit `disable_chat_tools`. No tools, media, remote
+continuation IDs, provider-managed conversations, discovery or explicit cache
+requests are supported. Stateless generation does not override Google's
+logging or retention policies.
+
+If you set `context_tokens`, choose a local `token_counter`. The adapter
+does not call Vertex `countTokens`. Set `costs.per_million` by registration
+name. Reported cached tokens count within input and reported thinking tokens
+within output. Missing prices leave usage unpriced.
+
+### Pinned OpenRouter Chat
+
+Choose **OpenRouter** in terminal or web setup. Enter an `author/model` ID
+and **one provider slug** from the model's [provider list](https://openrouter.ai/docs/guides/routing/provider-selection).
+Both OpenRouter and the selected provider receive the prompt. Check the
+model, slug and URL at the remote approval prompt. Selecting the preset or
+importing a pinned registration requires a fresh **Yes**, even if the
+profile already allows remote routing.
+
+Example entry under `models` (check availability before use):
+
+```yaml
+- name: openrouter
+  protocol: openrouter-chat
+  base_url: https://openrouter.ai/api/v1
+  model: google/gemma-4-31b-it
+  openrouter_provider: deepinfra/turbo
+  key_env: OPENROUTER_API_KEY
+  remote: true
+  apis: [chat/completions]
+  disable_chat_tools: true
+  capacity: 1
+```
+
+Add the registration to the intended pools. The per-model key, shared access
+and operator rates work as in [hosted Chat presets](#hosted-chat-presets).
+The dedicated protocol sends the configured model and
+`provider: {only: [deepinfra/turbo], allow_fallbacks: false}` in this example.
+There is no `order` list. An unavailable provider cannot trigger a switch
+to another provider **inside OpenRouter**. The gateway's own pool selection,
+account restrictions and failover rules still apply. Review those separately
+if no other worker should receive the request.
+
+OpenRouter matches slugs by prefix. A base slug can cover several regions,
+variants or service tiers. A longer slug narrows the choice but does not
+guarantee data residency, a particular private endpoint or a billing tier.
+Setup validates syntax offline, not availability or the service's handling
+of the pin. Reusing the same URL in a custom registration does **not**
+enable this protocol or alter any existing route.
+
+Use plain text Chat messages or arrays of `text` parts. JSON and streaming
+replies are supported. The preset excludes model routers (`openrouter/*`),
+suffixes such as `:nitro`, presets, tools, images and Responses. Caller
+overrides such as `provider`, `models`, `route`, `plugins` and `transforms`
+are rejected before the OpenRouter request. Explicit probes use the same pin.
+
 ### Importing models
 
 Select **import** and enter a path, or choose a file in the browser. The CLI
@@ -155,7 +456,8 @@ console. Supported formats:
   registration names replace existing models. Import does not copy a source
   profile's admin policy, vaults, routing or remote permission.
 - An OpenClaw `models.json` with `providers`, `baseUrl` and model IDs.
-  Compatible `openai-completions`, `openai-responses` and `ollama` registrations
+  Compatible `openai-completions`, `openai-responses`, `anthropic-messages`,
+  `google-generative-ai` and `ollama` registrations
   are named `provider/id`. Unsupported APIs are skipped. Use environment
   references such as `${OPENAI_API_KEY}`. Inline `apiKey` secrets are not
   copied; supply an environment variable name when prompted.
@@ -163,6 +465,581 @@ console. Supported formats:
 Before you allow remote routing, the browser groups enabled remote models by
 endpoint so you can see which models share a destination. Importing a catalog
 does not contact those endpoints.
+
+### Named provider accounts
+
+`llmgw models` lists registrations offline. `llmgw models --discover NAME`
+contacts just the selected HTTP registration's model catalog with its configured
+credentials and prints validated results without editing the profile. Discovery
+uses the shared administrative context, not a listener user's private account.
+Remote discovery and inference both require `allow_remote: true`.
+
+Existing `key_env` registrations need no changes. To share a credential and a
+quota cooldown across registrations, declare a named account. This example
+shows top-level settings and a model to add to an existing profile with an
+enabled local classifier and generation pools:
+
+```yaml
+provider_accounts:
+  team:
+    base_url: https://api.anthropic.com/v1
+    protocol: anthropic-messages
+    key_env: TEAM_ANTHROPIC_KEY
+default_provider_account: team
+models:
+  - name: team-claude
+    account: team
+    base_url: https://api.anthropic.com/v1
+    protocol: anthropic-messages
+    model: your-claude-model-id
+    remote: true
+    capacity: 1
+    apis: [chat/completions, responses]
+```
+
+Use the same URL and protocol on the registration and account, and omit the
+registration's `key_env`. For OpenAI-compatible models omit `protocol` on both.
+Choose exactly one source on each account: `key_env` for an environment
+variable or `vault: true` with the [provider vault](security.md#provider-vault).
+Vault-backed OpenAI-compatible accounts may use [OAuth device sign-in](security.md#oauth-device-sign-in)
+instead of a static key. Pin the issuer, endpoints, public client ID and
+scopes under `oauth`. Profile changes do not initiate sign-in.
+Both sources are read at use time. `disabled: true` or
+an expired RFC 3339 `expires_at` disables an account without deleting its
+registrations. Startup and profile validation do not require keys or contact
+providers.
+
+With `api_keys`, optional [listener_access](security.md#listener-permissions)
+restricts endpoints and request rates by verified username. Provider selection
+remains independent. Set an account's `owner: alice` and the top-level
+`user_provider_accounts: {alice: personal}` for an account named `personal`.
+Assignments use the verified listener username, never request fields or
+headers. Only a shared account (no owner) can be the default. An assigned
+user cannot switch to an unrelated paid registration. Local, keyless workers
+remain eligible. The administrative workflow catalog excludes private accounts.
+
+Accounts are pinned unless the operator sets the same `fallback_group` on
+explicit alternatives with the same owner, protocol, `organization` and
+`region`. Both organization and region are required for a group. Each backup
+needs a registration in an eligible pool. Missing, expired or disabled primary
+credentials and quota cooldowns permit a backup; priority alone does not.
+The administrative status snapshot reports account readiness and quota expiry,
+plus per-account estimates when costs are enabled. Listener status omits these
+account fields. Estimates are not provider invoices.
+
+### Named agents
+
+Operators can expose named assistants to specific listener users. Add these
+top-level settings to a profile with `api_keys`:
+
+```yaml
+listener_access:
+  users:
+    alice: [models:read, chat, sessions:read, sessions:write]
+    bob: [models:read, chat]
+agents:
+  review:
+    users: [alice]
+    instructions: "Review the proposed changes and identify material risks."
+    max_output_tokens: 1024
+    limit:
+      requests: 12
+      window: 1m
+    projects:
+      release: 'C:\Work\Release'
+  writing:
+    users: [alice, bob]
+    instructions: "Edit technical prose for clarity and precision."
+```
+
+Names start with a lowercase letter followed by lowercase letters, digits,
+`_` or `-`, up to 64 characters total. Each allowlist must be nonempty and
+contain distinct configured users with `chat`. The public IDs are
+`agent:review` and `agent:writing`. Model discovery additionally needs `models:read`.
+Unknown and unavailable agents both return 404 on direct requests. Changes
+to `agents` require a listener restart.
+
+To publish a [native discovery card](clients.md#native-agent-cards), add a
+separate top-level map and grant `agent-cards:read` to selected users in
+the agent's existing allowlist. For example, add that scope to `alice`
+above and publish only `review`:
+
+```yaml
+agent_cards:
+  review: "Reviews proposed changes for material risks."
+```
+
+Each key must name a registered agent. Write a nonblank, printable
+description suitable for disclosure. The gateway never derives it from
+private instructions. Omit the map to disable the routes. Changes require
+a restart, but changing only this map leaves pinned agent sessions valid.
+
+The agent supplies a leading system message for Chat or the initial
+instructions for Responses. It uses direct inference through the existing
+workload router and the caller's account policy, not a named workflow.
+Instructions reach the model: do not put secrets in them. An agent grants
+no file, tool, account or workspace access. Stateless use does not require
+an assistant vault. See [pinned agent sessions](sessions.md#pinned-agents)
+for durable use.
+
+The optional `projects` map assigns project names to absolute roots on the
+gateway host. Use the same naming rules as agents. The listener advertises
+only project names, not paths. Roots are metadata only: the gateway does not
+open or create directories, read project contents, or pass bindings to the
+classifier or model. A change to a root changes the agent revision.
+
+`max_output_tokens` optionally caps a single completion. A lower client or
+worker limit still wins. Omit it or set zero to inherit existing limits.
+The optional `limit` requires a positive request count and rolling window.
+Each verified username gets its own allowance on each agent. Direct Chat,
+Responses and session generation share that counter across keys and rotations.
+Exhaustion returns 429 with `Retry-After` before admitting detached work.
+Ordinary listener limits are checked first; agent limits cannot increase
+those allowances or override provider quotas. Counters are process-local.
+
+`delegates` optionally lists other registered agents that may receive an
+explicit [child task](sessions.md#delegated-tasks) from this agent. Each
+target must be distinct and available to the caller. No delegation is
+enabled by default. Positive `sessions.max_children` (retained per parent)
+requires positive `sessions.max_detached` (running across the listener).
+
+### Private session storage
+
+The optional [sessions configuration](sessions.md#enable-sessions) requires
+an independent `assistant_vault`, authenticated `api_keys`, `listener_access`,
+a positive `sessions.idle_ttl` and an encrypted `sessions.quota_bytes` limit.
+Configuring a vault does not enroll ordinary inference requests in storage.
+
+Optional [private notes](sessions.md#private-notes) require `sessions.memory`
+with positive per-owner `max_notes` and `max_bytes` plus separate listener
+scopes. Session expiry does not apply to notes. Omitting `memory` disables
+access without deleting notes or excluding them from encrypted backups.
+
+Optional [one-time reminders](sessions.md#private-reminders) require
+`sessions.reminders` with positive per-owner `max_reminders` and `max_bytes`
+and separate listener scopes. The due inbox is evaluated on read. Neither
+session expiry nor disabling the routes removes retained reminders.
+
+Optional [private text attachments](sessions.md#private-text-attachments)
+require `sessions.attachments` with positive per-owner `max_files`,
+`max_file_bytes` and `max_bytes` and separate listener scopes. Files are
+immutable and independent of conversations. Changes require a restart.
+
+`sessions.max_control_connections` caps simultaneous [local live control](sessions.md#local-live-control)
+WebSockets. Omit it or set zero to disable this separate read-only endpoint.
+It requires `control:read` and `sessions:read`, even for existing session users.
+
+### Local WebChat
+
+WebChat is off by default. Add `webchat` to the existing
+[session configuration](sessions.md#enable-sessions) and extend the intended
+users' scopes. Merge these settings with existing vault and access definitions:
+
+```yaml
+listen: 127.0.0.1:8080
+sessions:
+  idle_ttl: 30d
+  quota_bytes: 16777216
+  webchat:
+    listen: 127.0.0.1:8081
+    code_ttl: 1m
+    grant_ttl: 1h
+    max_codes: 3
+    max_grants: 4
+listener_access:
+  users:
+    alice: [webchat:login, sessions:read, sessions:write, chat]
+```
+
+All five `webchat` fields are required. Use a canonical numeric loopback
+address with a nonzero port distinct from the primary listener and available
+to this process. Both durations and both capacities must be positive. Limits
+count pending codes and active browser grants across all users. At capacity,
+requests fail with HTTP 429 instead of evicting another sign-in.
+
+Restart `serve` after configuration changes. It binds the configured port
+or fails startup. The [WebChat client](clients.md#webchat) is independent of
+the optional `serve --web` administrator console. A private in-memory CLI
+gateway never starts the browser listener.
+
+### Local notifications
+
+With `api_keys` configured, opt in to [temporary local notification clients](clients.md#notification-pairing)
+independently of sessions and WebChat:
+
+```yaml
+listener_access:
+  users:
+    alice: [notifications:pair, notifications:send]
+notifications:
+  code_ttl: 2m
+  grant_ttl: 1h
+  max_clients: 3
+  max_messages: 10
+  text_bytes: 1024
+```
+
+Set all five positive limits. Each issuing listener key can have up to
+`max_clients` pending and paired clients combined. Each paired client holds
+up to `max_messages` unacknowledged notifications of at most `text_bytes`
+UTF-8 bytes each. `runtime.request_bytes` still limits JSON requests. Code
+and grant lifetimes are capped by the original key's expiry. Omit the
+policy to disable these endpoints. Policy changes require a restart.
+
+### Research sources
+
+With `api_keys` configured, operators can enable [one-page retrieval](clients.md#registered-research-pages)
+by publishing specific URLs to specific users. For example:
+
+```yaml
+listener_access:
+  users:
+    alice: [research:read]
+research:
+  max_concurrent: 2
+  timeout: 10s
+  response_bytes: 1048576
+  text_bytes: 16384
+  sources:
+    guide:
+      url: https://example.org/guide
+      users: [alice]
+```
+
+All four limits must be positive. `max_concurrent` limits in-flight fetches
+across users. `timeout` covers DNS and retrieval. `runtime.header_bytes`
+limits response headers. `response_bytes` rejects larger bodies entirely;
+`text_bytes` shortens extracted text at a UTF-8 boundary. Use valid source
+names as for [agents](#named-agents), with distinct `research:read` users.
+Omit `research` to disable both routes. Changes require a restart.
+
+Register only non-sensitive public HTTPS pages at a DNS hostname on port
+443. No IP literals, user information, query strings or fragments. Startup
+performs no lookups. Each fetch checks all returned IP addresses against
+special-purpose ranges and connects to the first approved address only if
+all pass. TLS still verifies the configured hostname. No proxy, credentials,
+cookies, redirection or compressed responses are used. Only UTF-8
+`text/html` and `text/plain` are accepted. The remote site sees the gateway's
+network address and requested path. Registration is permission to make
+that request, not permission to browse the rest of the site.
+
+### Managed WASI tools
+
+`managed_tools` is absent by default. It enables [explicit native API calls](clients.md#managed-tools)
+on an authenticated loopback gateway. It does not change how clients execute
+model tool calls. Add the following to a profile with `api_keys` configured,
+merging existing `listener_access` entries. Replace the example path with an
+absolute local path and the placeholder with the approved module's SHA-256:
+
+```yaml
+listener_access:
+  users:
+    alice: [tools:read, tools:invoke]
+    reviewer: [tools:read]
+managed_tools:
+  max_concurrent: 2
+  module_bytes: 8388608
+  memory_bytes: 67108864
+  input_bytes: 65536
+  output_bytes: 65536
+  timeout: 5s
+  tools:
+    format:
+      module: 'C:\llmgw\tools\format.wasm'
+      sha256: 'REPLACE_WITH_REVIEWED_64_HEX_DIGITS'
+      description: Format a text fragment
+      users: [alice, reviewer]
+```
+
+Use a reviewed WASI Preview 1 command with a no-argument `_start`, not a
+native executable. Verify its provenance before pinning its exact bytes.
+The gateway does not install, scan for or download tools. `serve` checks each
+listed regular file against `module_bytes` and its SHA-256 before compiling
+the exact bytes in memory. A missing file, mismatched digest, incompatible
+entry point or unsupported function import fails startup. Replacing the file
+does not replace the loaded module. Restart after reviewing configuration or
+module changes. The private CLI fallback does not load managed tools.
+
+All limits are required and positive. `max_concurrent` applies across users
+and tools. `memory_bytes` caps guest linear memory per invocation, in 65536-byte
+pages up to 4294967296 bytes. This is not an OS process memory limit: the
+interpreter, compilation, guest tables and gateway buffers also consume memory.
+`timeout` limits execution wall time. The gateway's normal request body limit
+applies to the JSON envelope in addition to the text input limit.
+
+Each invocation gets a new interpreter guest with no filesystem mounts,
+network connections, host environment, process arguments or gateway secrets.
+Only the supplied text is delivered to stdin. No host command fallback exists.
+Modules must be trusted and operator-reviewed; the interpreter shares the
+gateway process. Do not use this as an arbitrary user-upload execution service.
+
+To offer tool descriptions as [read-only MCP resources](clients.md#mcp-resources),
+set `mcp_resources: true` alongside `max_concurrent` under `managed_tools`.
+Grant `mcp:read` and `tools:read` to each eligible listener username and
+include that username in the intended tools' `users` lists. For example,
+change the `reviewer` scopes above to `[tools:read, mcp:read]`. The option
+defaults to false. Restart to change the catalog or its permissions. No
+MCP client credentials, external URLs or new listening port are required.
+
+### Offline extension inspection
+
+The native `llmgw.extension.v1` contract describes **one WASI text filter**.
+Inspection is optional and separate from enabling [managed tools](#managed-wasi-tools).
+Supply the two local files explicitly, plus the SHA-256 of the exact manifest
+bytes from an independently trusted source:
+
+```sh
+llmgw extensions inspect format.json format.wasm --sha256 MANIFEST_SHA256
+```
+
+The manifest is one UTF-8 JSON object. Replace the example module hash with
+the **module's** 64 hexadecimal digits before publishing the manifest pin:
+
+```json
+{
+  "api_version": "llmgw.extension.v1",
+  "name": "format",
+  "revision": 1,
+  "capability": "wasi-text-filter",
+  "description": "Format a text fragment",
+  "module_sha256": "REPLACE_WITH_REVIEWED_MODULE_SHA256"
+}
+```
+
+All fields are required and case-sensitive. Duplicate and unknown fields,
+including file paths, permissions and users, are rejected. Names match
+`^[a-z][a-z0-9_-]{0,63}$`. Use a positive integer revision and nonblank
+printable description. The revision is descriptive, not an update policy.
+
+The inspector verifies the manifest before parsing it, checks the module
+against `module_sha256`, then performs the same compilation, entry point
+and WASI function import checks as startup. It never starts the guest. It
+does not check runtime behavior, sign the package or establish its publisher's
+identity. Even a whitespace or line-ending change invalidates the manifest pin.
+
+`--manifest-bytes` defaults to 65536, `--module-bytes` to 8388608 and
+`--memory-bytes` to 67108864. Use the intended gateway's module and linear
+memory limits for a matching compatibility check. No profile, credentials,
+discovery, installation or downloads are involved.
+
+On success the JSON preview contains `manifest`, `manifest_sha256` and
+`tools`. Review the named entry under `tools` before manually merging it into
+`managed_tools.tools`. The preview deliberately has `users: []`, which is
+invalid for serving. Choose authorized listener usernames and resource limits
+yourself. The gateway loads only the registered module, not the manifest,
+and rechecks the registered **module** SHA-256 at startup.
+
+### Offline skill inspection
+
+Inspect one explicit [Agent Skills](https://agentskills.io/specification)
+file without a profile, credentials or running gateway:
+
+```sh
+llmgw skills inspect check-data/SKILL.md
+llmgw skills inspect check-data/SKILL.md --sha256 REVIEWED_SHA256 --skill-bytes 131072
+```
+
+Use a local regular file named `SKILL.md`. `--skill-bytes` defaults to
+262144. The optional 64-digit hexadecimal pin is checked before parsing.
+The reported SHA-256 covers the exact file, including line endings and
+instructions. A digest alone does not identify or authenticate the author.
+
+Start the UTF-8 file with a YAML mapping between `---` lines and follow it
+with nonempty Markdown. Use a `name` matching the parent directory (up to
+64 lowercase letters or digits, with single hyphens between words) and a
+`description` of 1 to 1024 characters. Optional fields are `license`,
+`compatibility` (up to 500 characters), `allowed-tools` and `metadata`
+(string keys and values). Quote strings that YAML would read as numbers
+or booleans. Duplicate field names and aliases are rejected.
+
+The JSON report includes `name`, `description`, `bytes`, `sha256` and two
+lists. A successful inspection can still have findings:
+
+- `unsupported_fields` names extra top-level fields and nested vendor data
+  such as `metadata.openclaw`. The inspector does not interpret them.
+- `unchecked_requirements` names any `compatibility` and `allowed-tools`
+  declarations. Inspection does not check installed software or grant access.
+
+The report omits the instruction body and arbitrary metadata values. Treat
+reported names and descriptions as untrusted text. No directories are
+scanned, referenced files opened, software installed or instructions sent
+to a model. This command does not add the skill to a library or activate it.
+
+### One-shot capability checks
+
+`llmgw models` lists registrations offline. `llmgw models --discover NAME`
+reads the selected registration's provider catalog. Neither tests inference.
+To explicitly authorize one **potentially billable** check, name one model
+registration and one capability, for example:
+
+```sh
+llmgw models --probe claude --capability chat-tools --probe-tokens 96
+llmgw models --probe gemini --capability responses-structured
+llmgw models --probe docs-a --capability embeddings
+```
+
+| Capability | Expected observation |
+| --- | --- |
+| `chat`, `responses` | A completed text reply of `OK` |
+| `chat-stream`, `responses-stream` | The same reply through a completed event stream |
+| `chat-tools`, `responses-tools` | One `confirm_check` function call with `{"ok":true}`; nothing is executed |
+| `chat-structured`, `responses-structured` | A schema request returning exactly `{"ok":true}` |
+| `embeddings` | One valid vector of the dimension declared by the registration's space |
+
+The command requires administrative authorization. It targets an enabled
+HTTP registration with the requested API and honors remote permission,
+disabled capabilities and account binding. A named account must be the
+shared default. No classifier, alternate registration, retry or paid-account
+fallback is used. This is a standalone diagnostic, outside the running
+gateway's queue, schedules, quota state and cost ledger. Configured token
+counting and credential renewal may make additional requests.
+
+`runtime.probe_timeout` limits the check. Generation output defaults to 64
+tokens, subject to the registration's tighter limits. `--probe-prompt` can
+replace the synthetic input but does not change the expected result. Use
+only non-sensitive test text: command arguments can appear in shell history.
+Success prints registration, capability and `matched: true` as JSON. Failure
+returns a nonzero exit status without printing provider content. A mismatch
+is not proof that the feature is unsupported. Neither outcome edits the
+profile or changes route selection. Checks never run automatically.
+
+### Embedding spaces
+
+Add dedicated OpenAI-compatible registrations under `models`, then name their
+public spaces at the top level. Keep the existing generation and classifier
+pools. Embedding registrations do not belong in those pools.
+
+```yaml
+models:
+  - name: docs-a
+    base_url: http://127.0.0.1:11434/v1
+    model: nomic-embed-text
+    apis: [embeddings]
+    capacity: 2
+  - name: docs-b
+    base_url: http://127.0.0.1:11435/v1
+    model: nomic-embed-text
+    apis: [embeddings]
+    capacity: 1
+embedding_spaces:
+  docs:
+    dimensions: 768
+    max_batch: 16
+    replicas: [docs-a, docs-b]
+```
+
+The operator must verify that every replica uses the same model revision,
+preprocessing and output space. Equal vector lengths alone do not guarantee
+compatibility. Use a new alias and re-embed stored data when changing spaces.
+`dimensions` and `max_batch` are required positive integers. A single replica
+pins the alias. Replicas are tried in order subject to remote permission,
+verified account policy, scheduling, capacity and cooldown. Account failover
+also requires an approved account group. A quota rejection permits reselection
+inside the same space; malformed results and ordinary rate limits do not.
+Aliases sharing a registration share its capacity and quota. No catalog probe,
+model download or classifier call is needed. See [clients](clients.md#embeddings).
+
+### Native Gemini workers
+
+Choose **Gemini Developer API** in guided setup, enter a model ID available to
+your account and review remote routing. Or add this entry under `models`,
+replace the example ID and reference `gemini` in a generation pool. Keep the
+classifier local and set `allow_remote: true` for Google's public service.
+
+```yaml
+- name: gemini
+  protocol: google-generative-ai
+  base_url: https://generativelanguage.googleapis.com/v1beta
+  model: your-gemini-model-id
+  key_env: GEMINI_API_KEY
+  remote: true
+  capacity: 1
+  apis: [chat/completions, responses]
+  vision: true
+```
+
+The gateway uses `X-Goog-Api-Key` from the process environment or a matching
+[named account](#named-provider-accounts). The `/v1beta` suffix and `models/`
+prefix on the model ID are optional. `llmgw models --discover gemini` lists
+models advertising `generateContent`, including their reported token limits.
+This is the [Developer API](https://aistudio.google.com/api-reference/generate-content),
+not [Vertex AI](#google-vertex-ai), the Interactions API or a Google sign-in flow.
+
+Chat and Responses support JSON and SSE, initial system instructions, text,
+inline base64 images and PDFs with `vision`, JSON schemas, stop sequences,
+function tools and parallel text results. Tool execution stays with the client.
+URL media, hosted tools, multiple candidates and forcing parallel calls off
+are unsupported. Sampling and thinking controls depend on the selected model:
+`none`/`off` requests a zero thinking budget; `minimal`, `low`, `medium`,
+`high` and `xhigh` request the corresponding thinking level. Without an output
+limit the provider default applies. Usage includes cached prompt tokens in input
+and thinking tokens in output.
+
+For signed tool calls, return the full history, including the original call IDs
+and arguments. Private signatures stay in the bounded process-local replay
+cache (`runtime.history_prefixes` and `runtime.reply_bytes`), scoped to the
+listener identity, worker, account, credential and matching history. After a
+restart, credential change or eviction, the provider may reject a continuation.
+
+### Native Claude workers
+
+Choose **Anthropic Claude** in guided setup and enter the provider model ID,
+or add a registration like this to `models` and reference its `name` in a
+generation pool. Replace the example model ID with one your account supports.
+Keep the classifier local. Public Anthropic access also requires the top-level
+`allow_remote: true`. An ordinary OpenAI-compatible registration omits `protocol`.
+
+```yaml
+- name: claude
+  protocol: anthropic-messages
+  base_url: https://api.anthropic.com/v1
+  model: your-claude-model-id
+  key_env: ANTHROPIC_API_KEY
+  remote: true
+  capacity: 1
+  apis: [chat/completions, responses]
+  vision: true
+  anthropic:
+    default_output_tokens: 4096
+    cache_ttl: 5m
+```
+
+The `apis` list names client formats, not upstream paths. Direct, planner,
+delegated and workflow queries use `/v1/messages` with version `2023-06-01`.
+The provider key comes from the gateway process environment, never a client
+header or CLI subscription. A base URL with or without `/v1` works. No beta
+headers or provider-hosted tools are enabled. Use `llmgw models` to list the
+configured registrations offline. `llmgw models --discover claude` queries
+that registration's `/v1/models` and prints the catalog without saving changes.
+Both commands use local admin authorization. A failed lookup leaves the
+configured registrations usable.
+
+`default_output_tokens` applies when neither a request nor a model output
+limit supplies a value. `max_output_tokens` remains the model cap. Enable
+`vision` for image and PDF data URLs or HTTPS references. The adapter maps
+function tools, parallel results, stop sequences and JSON schema output. It
+does not emulate JSON-object mode, multiple choices, or simultaneous
+`temperature` and `top_p`. Set `disable_sampling`, `disable_structured_output`
+or `disable_forced_tools` under `anthropic` for incompatible models. The optional
+`service_tier` is `auto` or `standard_only`.
+
+Set `anthropic.adaptive_thinking: true` only on compatible models and list
+the supported `reasoning_efforts` on the registration. Adaptive thinking cannot
+be combined with forced tools or sampling overrides. Signed thinking from a
+tool turn stays in memory, scoped to the same registration, provider key,
+listener identity and matching conversation. Each model retains at most
+`runtime.history_prefixes` entries and `runtime.reply_bytes` encoded bytes.
+Restarting or rebuilding the pool clears that state. Clients receive only
+visible text and tool calls.
+
+Caching is off unless `anthropic.cache_ttl` is `5m` or `1h`. Provider-side
+cache retention is separate from llmgw's local caches. Native input totals
+include regular input, cache reads and cache writes once. Configure
+`input`, `cached_input`, `cache_write_5m`, `cache_write_1h` and `output` under
+`costs.per_million.<registration>`. Aggregate writes without a TTL breakdown
+use `cache_write`. Unpriced usage stays visible. OpenClaw `cacheRead` and
+`cacheWrite` populate cached input and the base write rate; for Claude the
+base rate also applies to 5-minute writes, not the 1-hour rate.
 
 ### Suggested pool mappings
 
@@ -1062,7 +1939,15 @@ separate check. Leave room for [client-side estimation differences](clients.md#v
 
 ### Choosing a token counter
 
-- `token_counter: provider` (default) requires `POST /v1/responses/input_tokens`,
+- Native `google-generative-ai` workers use `:countTokens` with the prepared
+  `generateContentRequest`, including system instructions and tools. This
+  sends the input to the selected provider under the same routing policy as
+  generation. No OpenAI conversion reserve is added.
+- Native `anthropic-messages` workers use `POST /v1/messages/count_tokens`
+  for provider counting. This sends the converted history to the selected
+  destination under the same remote policy as generation. No OpenAI Chat
+  conversion reserve is added to this native count.
+- On OpenAI-compatible workers, `token_counter: provider` (default) requires `POST /v1/responses/input_tokens`,
   even for a Chat-only model. It sends the full input to that worker for
   counting. A failed or invalid count returns 502 without generation. An
   HTTP 200 error envelope is **not** a count. The gateway never silently

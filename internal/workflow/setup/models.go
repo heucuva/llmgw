@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -18,6 +19,34 @@ import (
 )
 
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+var chatPresets = []struct{ id, name, baseURL, keyEnv, protocol string }{
+	{"lmstudio", "LM Studio", "http://127.0.0.1:1234/v1", "", ""},
+	{"llamacpp", "llama.cpp", "http://127.0.0.1:9931/v1", "", ""},
+	{"vllm", "vLLM", "http://127.0.0.1:8000/v1", "", ""},
+	{"sglang", "SGLang", "http://127.0.0.1:30000/v1", "", ""},
+	{"groq", "Groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", ""},
+	{"together", "Together AI", "https://api.together.ai/v1", "TOGETHER_API_KEY", ""},
+	{"fireworks", "Fireworks AI", "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY", ""},
+	{"openrouter", "OpenRouter", gateway.OpenRouterURL, "OPENROUTER_API_KEY", gateway.OpenRouterChat},
+	{"xai", "xAI (deprecated Chat)", "https://api.grok.com/v1", "XAI_API_KEY", ""},
+	{"deepseek", "DeepSeek", gateway.DeepSeekURL, "DEEPSEEK_API_KEY", gateway.DeepSeekChat},
+	{"mistral", "Mistral AI", gateway.MistralURL, "MISTRAL_API_KEY", gateway.MistralChat},
+	{"azure", "Azure OpenAI", "", "AZURE_OPENAI_API_KEY", gateway.AzureOpenAIChat},
+	{"bedrock", "Amazon Bedrock", "", "AWS_BEARER_TOKEN_BEDROCK", gateway.BedrockConverse},
+	{"vertex", "Google Vertex AI", "", "GOOGLE_OAUTH_ACCESS_TOKEN", gateway.VertexGenerateContent},
+}
+
+func localChatURL(raw string) bool {
+	base, err := url.Parse(raw)
+	if err != nil || base.Scheme != "http" && base.Scheme != "https" || base.User != nil ||
+		base.EscapedPath() != "/v1" || base.RawQuery != "" || base.ForceQuery || strings.Contains(raw, "#") {
+		return false
+	}
+
+	address, err := netip.ParseAddrPort(base.Host)
+	return err == nil && address.Addr().IsLoopback() && address.Addr().Zone() == "" && address.Port() != 0 && base.Port() == fmt.Sprint(address.Port())
+}
 
 func remote(target gateway.Target) bool {
 	base, err := url.Parse(target.BaseURL)
@@ -36,12 +65,37 @@ func (s *session) models() error {
 		names = append(names, model.Name+" ("+model.Model+")")
 	}
 
-	source, err := s.ask("source", "Choose a model provider", "keep",
+	providers := []Choice{
 		choice("keep", "Keep current models", "Use the configured models: "+strings.Join(names, ", ")),
 		choice("import", "Import a model file", "Load an llmgw catalog or an OpenClaw models.json file."),
 		choice("ollama", "Ollama", "Run a model locally with an Ollama server."),
 		choice("openai", "OpenAI", "Use OpenAI with an API key from an environment variable."),
-		choice("custom", "Custom provider", "Connect to another OpenAI-compatible server."))
+		choice("anthropic", "Anthropic Claude", "Use the native Messages API with an environment variable for the API key."),
+		choice("gemini", "Gemini Developer API", "Use Google's native generateContent API with an environment variable for the API key."),
+		choice("custom", "Custom provider", "Connect to another OpenAI-compatible server."),
+	}
+	for _, preset := range chatPresets {
+		switch preset.protocol {
+		case gateway.AzureOpenAIChat:
+			providers = append(providers, choice(preset.id, preset.name, "Azure OpenAI v1 Chat or Responses with an explicit resource and deployment."))
+			continue
+		case gateway.BedrockConverse:
+			providers = append(providers, choice(preset.id, preset.name, "Amazon Bedrock Converse with an explicit source region and Claude or Nova ID."))
+			continue
+		case gateway.VertexGenerateContent:
+			providers = append(providers, choice(preset.id, preset.name, "Google Vertex AI with an explicit project, location, Gemini model and OAuth access token."))
+			continue
+		}
+
+		location := "local"
+		if preset.keyEnv != "" {
+			location = "hosted"
+		}
+
+		providers = append(providers, choice(preset.id, preset.name, preset.name+" "+location+" Chat Completions at "+preset.baseURL))
+	}
+
+	source, err := s.ask("source", "Choose a model provider", "keep", providers...)
 	if err != nil {
 		return err
 	}
@@ -81,16 +135,43 @@ func (s *session) models() error {
 	}
 
 	routing := Prompt{ID: "remote", Title: "Allow remote routing?"}
+	hosted := len(s.hostedChat) > 0
 	for _, model := range s.Config.Models {
-		if model.Remote && !model.Disabled {
-			routing.Destinations = append(routing.Destinations, Destination{Name: model.Name, Endpoint: model.BaseURL})
+		if !model.Remote || model.Disabled && !s.hostedChat[model.Name] {
+			continue
 		}
+
+		name := model.Name
+		switch model.Protocol {
+		case gateway.OpenRouterChat:
+			name += " (" + model.Model + " via " + model.OpenRouterProvider + ")"
+		case gateway.AzureOpenAIChat:
+			name += " (deployment: " + model.Model + "; APIs: " + strings.Join(model.APIs, ", ") + ")"
+		case gateway.BedrockConverse, gateway.VertexGenerateContent:
+			name += " (model: " + model.Model + "; APIs: " + strings.Join(model.APIs, ", ") + ")"
+			if model.Protocol == gateway.VertexGenerateContent {
+				if model.VertexLocation() == "global" {
+					name += " - Global: Google may route worldwide"
+				}
+			} else if geography := model.BedrockGeography(); geography != "" {
+				name += " - " + geography + " profile: AWS may route across regions"
+			}
+		}
+
+		routing.Destinations = append(routing.Destinations, Destination{Name: name, Endpoint: model.BaseURL})
 	}
 
 	if len(routing.Destinations) > 0 || s.mode == "full" {
-		s.Config.AllowRemote, err = s.askYes(routing, s.Config.AllowRemote,
+		s.Config.AllowRemote, err = s.askYes(routing, s.Config.AllowRemote && !hosted,
 			"Allow prompts to leave this machine.",
 			"Send prompts only to local models.")
+		if err != nil {
+			return err
+		}
+
+		if hosted && !s.Config.AllowRemote {
+			return ErrCanceled
+		}
 	}
 
 	if s.mode == "quick" && s.action == "new" {
@@ -108,13 +189,35 @@ func (s *session) models() error {
 
 func (s *session) provider(source string) error {
 	model := gateway.Model{Name: gateway.DefaultName, Capacity: 1, APIs: []string{gateway.ChatAPI}}
+	chatPreset := false
 	switch source {
+	case "anthropic":
+		model.Name, model.BaseURL, model.KeyEnv = "anthropic", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"
+		model.Protocol, model.Vision = gateway.AnthropicMessages, true
+		model.APIs = []string{gateway.ChatAPI, gateway.ResponsesAPI}
+	case "gemini":
+		model.Name, model.BaseURL, model.KeyEnv = "gemini", "https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY"
+		model.Protocol, model.Vision = gateway.GeminiGenerateContent, true
+		model.APIs = []string{gateway.ChatAPI, gateway.ResponsesAPI}
 	case "openai":
 		model.Name, model.Model, model.BaseURL, model.KeyEnv = "openai", "gpt-4.1-mini", "https://api.openai.com/v1", "OPENAI_API_KEY"
 	case "ollama":
 		model.BaseURL, model.Model = gateway.OllamaURL, "qwen2.5:3b"
 	case "custom":
 		model.Name = "custom"
+	default:
+		for _, preset := range chatPresets {
+			if preset.id != source {
+				continue
+			}
+
+			chatPreset = true
+			model.DisableChatTools = true
+			model.Name, model.BaseURL, model.KeyEnv = preset.id, preset.baseURL, preset.keyEnv
+			model.Protocol = preset.protocol
+			model.Remote = preset.keyEnv != ""
+			break
+		}
 	}
 
 	name, err := s.ask("name", "Registration name (same name replaces a model)", model.Name)
@@ -123,21 +226,158 @@ func (s *session) provider(source string) error {
 	}
 
 	model.Name = name
-	if current := s.Config.Model(name); current != nil && s.action == "edit" {
+	if current := s.Config.Model(name); !chatPreset && s.action == "edit" && current != nil && current.Protocol == model.Protocol {
 		model = *current
 	}
 
-	model.BaseURL, err = s.ask("url", "Provider base URL including /v1", model.BaseURL)
+	hosted := chatPreset && model.Remote
+	if !hosted {
+		urlPrompt := "Provider base URL including /v1"
+		if chatPreset {
+			urlPrompt = "Local server URL with numeric loopback address, port and /v1"
+		} else if model.Protocol == gateway.GeminiGenerateContent {
+			urlPrompt = "Gemini Developer API base URL including /v1beta"
+		}
+
+		model.BaseURL, err = s.ask("url", urlPrompt, model.BaseURL)
+		if err != nil {
+			return err
+		}
+	}
+
+	modelPrompt := "Provider model ID"
+	switch model.Protocol {
+	case gateway.OpenRouterChat:
+		modelPrompt = "OpenRouter model ID (author/model, no routing suffix)"
+
+	case gateway.AzureOpenAIChat:
+		host, err := s.ask("azure-host", "Choose the Azure resource host", "cancel",
+			choice("openai.azure.com", "Azure OpenAI", "RESOURCE.openai.azure.com"),
+			choice("services.ai.azure.com", "Microsoft Foundry", "RESOURCE.services.ai.azure.com"),
+			choice("cancel", "Cancel", "Cancel setup without saving."))
+		if err != nil {
+			return err
+		}
+
+		if host == "cancel" {
+			return ErrCanceled
+		}
+
+		resource, err := s.ask("azure-resource", "Azure resource name (without the host suffix)", "")
+		if err != nil {
+			return err
+		}
+
+		model.BaseURL = "https://" + strings.ToLower(resource) + "." + host + "/openai/v1"
+		if !model.ValidHostedChatURL() {
+			return errors.New("enter a single Azure resource name, not a URL")
+		}
+
+		modelPrompt = "Exact Azure deployment name (not the underlying model ID)"
+
+	case gateway.BedrockConverse:
+		var regions []Choice
+		for _, region := range gateway.BedrockRegions() {
+			regions = append(regions, choice(region, region, gateway.BedrockURL(region)))
+		}
+
+		regions = append(regions, choice("cancel", "Cancel", "Cancel setup without saving."))
+		region, err := s.ask("bedrock-region", "Choose the Bedrock source region", "cancel", regions...)
+		if err != nil {
+			return err
+		}
+
+		if region == "cancel" {
+			return ErrCanceled
+		}
+
+		model.BaseURL = gateway.BedrockURL(region)
+		modelPrompt = "Exact Claude or Nova ID (us., eu. and apac. profiles can route across regions)"
+
+	case gateway.VertexGenerateContent:
+		project, err := s.ask("vertex-project", "Google Cloud project ID (not a name or number)", "")
+		if err != nil {
+			return err
+		}
+
+		var locations []Choice
+		for _, location := range gateway.VertexLocations() {
+			base := gateway.VertexURL(project, location)
+			if base == "" {
+				return errors.New("enter a Google Cloud project ID using 6 to 30 lowercase letters, digits or hyphens, starting with a letter and ending with a letter or digit")
+			}
+
+			if location == "global" {
+				base += " - Google may route worldwide"
+			}
+
+			locations = append(locations, choice(location, location, base))
+		}
+
+		locations = append(locations, choice("cancel", "Cancel", "Cancel setup without saving."))
+		location, err := s.ask("vertex-location", "Choose the Vertex AI location (no data residency guarantee)", "cancel", locations...)
+		if err != nil {
+			return err
+		}
+
+		if location == "cancel" {
+			return ErrCanceled
+		}
+
+		model.BaseURL = gateway.VertexURL(project, location)
+		modelPrompt = "Exact Google Gemini model ID (gemini-...)"
+	}
+
+	model.Model, err = s.ask("model", modelPrompt, model.Model)
 	if err != nil {
 		return err
 	}
 
-	model.Model, err = s.ask("model", "Provider model ID", model.Model)
-	if err != nil {
-		return err
+	if chatPreset && model.Model == "" {
+		return errors.New("enter the exact provider model ID")
 	}
 
-	model.KeyEnv, err = s.ask("key", "API key environment variable name only (- for none)", model.KeyEnv)
+	if chatPreset && !hosted && (!localChatURL(model.BaseURL) || remote(model.Target)) {
+		return errors.New("local Chat presets require a numeric loopback URL with a port and /v1 and a local model")
+	}
+
+	if model.HostedDeployment() {
+		apis, err := s.ask(source+"-apis", "Which client APIs should use this model?", "chat",
+			choice("chat", "Chat", "Text Chat Completions only."),
+			choice("responses", "Responses", "Stateless text Responses only (store: false)."),
+			choice("both", "Chat and Responses", "Share capacity across text Chat and stateless Responses."))
+		if err != nil {
+			return err
+		}
+
+		switch apis {
+		case "responses":
+			model.APIs = []string{gateway.ResponsesAPI}
+			model.DisableChatTools = false
+		case "both":
+			model.APIs = []string{gateway.ChatAPI, gateway.ResponsesAPI}
+		}
+	}
+
+	if model.Protocol == gateway.OpenRouterChat {
+		model.OpenRouterProvider, err = s.ask("openrouter-provider", "OpenRouter provider slug (one provider, no fallback)", "")
+		if err != nil {
+			return err
+		}
+
+		if model.OpenRouterProvider == "" {
+			return errors.New("enter an explicit OpenRouter provider slug")
+		}
+	}
+
+	keyPrompt := "API key environment variable name only (- for none)"
+	if model.Protocol == gateway.VertexGenerateContent {
+		keyPrompt = "Required OAuth access token environment variable name only (operator renews the token)"
+	} else if hosted {
+		keyPrompt = "Required API key environment variable name only"
+	}
+
+	model.KeyEnv, err = s.ask("key", keyPrompt, model.KeyEnv)
 	if err != nil {
 		return err
 	}
@@ -146,8 +386,12 @@ func (s *session) provider(source string) error {
 		model.KeyEnv = ""
 	}
 
-	if model.KeyEnv != "" && !envName.MatchString(model.KeyEnv) {
+	if (hosted || model.KeyEnv != "") && !envName.MatchString(model.KeyEnv) {
 		return errors.New("expected a variable name, not an API key")
+	}
+
+	if chatPreset {
+		return s.registerChatPreset(model)
 	}
 
 	model.Remote = remote(model.Target)
@@ -176,6 +420,45 @@ func (s *session) provider(source string) error {
 		if err := s.settings("limits", "Model options: general and task capability ratings, capacity, reasoning and token limits", &model); err != nil {
 			return err
 		}
+	}
+
+	return s.register([]gateway.Model{model})
+}
+
+func (s *session) registerChatPreset(model gateway.Model) error {
+	if group := s.Config.Pool("classification"); slices.ContainsFunc(group.Members, func(member gateway.Member) bool {
+		return member.Model == model.Name
+	}) {
+		return errors.New("Chat registration must be separate from the classifier")
+	}
+
+	if current := s.Config.Model(model.Name); s.action == "edit" && current != nil {
+		if current.Account != "" {
+			return errors.New("choose a different registration name to preserve the named provider account")
+		}
+
+		if current.Remote == model.Remote && current.Target == model.Target {
+			model.Settings, model.Capacity, model.Disabled = current.Settings, current.Capacity, current.Disabled
+			model.Capability, model.TaskCapabilities = current.Capability, current.TaskCapabilities
+		}
+	}
+
+	if s.mode == "full" {
+		limits := struct {
+			gateway.Settings
+			Capacity units.Slots `json:"capacity"`
+		}{model.Settings, model.Capacity}
+		if err := s.settings("limits", "Chat options: capacity, scheduling, reasoning and token limits", &limits); err != nil {
+			return err
+		}
+
+		model.Settings, model.Capacity = limits.Settings, limits.Capacity
+	}
+
+	if model.Remote {
+		s.hostedChat = map[string]bool{model.Name: true}
+	} else {
+		s.localChatModel = model.Name
 	}
 
 	return s.register([]gateway.Model{model})
@@ -263,6 +546,18 @@ func (s *session) importModels(data []byte) error {
 			return fmt.Errorf("model %q: key_env must name an environment variable", model.Name)
 		}
 
+		if model.HostedChat() {
+			if current := s.Config.Model(model.Name); current != nil && current.Account != "" {
+				return errors.New("choose a different registration name to preserve the named provider account")
+			}
+
+			if s.hostedChat == nil {
+				s.hostedChat = make(map[string]bool)
+			}
+
+			s.hostedChat[model.Name] = true
+		}
+
 		if price, ok := imported.Costs.PerMillion[model.Name]; ok {
 			s.price(model.Name, price)
 		} else if price, ok := imported.Costs.PerMillion[model.Model]; ok {
@@ -278,12 +573,16 @@ type provider struct {
 	API     string          `json:"api"`
 	APIKey  json.RawMessage `json:"apiKey"`
 	Models  []struct {
-		ID            string              `json:"id"`
-		API           string              `json:"api"`
-		Input         []string            `json:"input"`
-		ContextWindow units.Count         `json:"contextWindow"`
-		MaxTokens     units.Count         `json:"maxTokens"`
-		Cost          *gateway.TokenRates `json:"cost"`
+		ID            string      `json:"id"`
+		API           string      `json:"api"`
+		Input         []string    `json:"input"`
+		ContextWindow units.Count `json:"contextWindow"`
+		MaxTokens     units.Count `json:"maxTokens"`
+		Cost          *struct {
+			gateway.TokenRates
+			Read  *float64 `json:"cacheRead"`
+			Write *float64 `json:"cacheWrite"`
+		} `json:"cost"`
 	} `json:"models"`
 }
 
@@ -333,7 +632,10 @@ func (s *session) openClaw(providers map[string]provider) error {
 			}
 
 			base := source.BaseURL
+			var protocol string
 			switch api {
+			case gateway.AnthropicMessages, gateway.GeminiGenerateContent:
+				protocol, api = api, gateway.ChatAPI
 			case "openai-completions", "":
 				api = gateway.ChatAPI
 			case "openai-responses":
@@ -348,16 +650,34 @@ func (s *session) openClaw(providers map[string]provider) error {
 
 			model := gateway.Model{
 				Name: name + "/" + item.ID, Capacity: 1, APIs: []string{api},
-				Target: gateway.Target{BaseURL: base, Model: item.ID, KeyEnv: key},
+				Target: gateway.Target{BaseURL: base, Model: item.ID, KeyEnv: key, Protocol: protocol},
 				Vision: slices.Contains(item.Input, "image"),
 			}
+			if protocol != "" {
+				model.APIs = append(model.APIs, gateway.ResponsesAPI)
+				model.MaxOutputTokens = item.MaxTokens
+			}
+
 			model.Remote = remote(model.Target)
 			if item.MaxTokens > 0 && item.ContextWindow > item.MaxTokens {
 				model.ContextTokens, model.MaxOutputTokens = item.ContextWindow, item.MaxTokens
 			}
 
 			if item.Cost != nil {
-				s.price(model.Name, *item.Cost)
+				rates := item.Cost.TokenRates
+				if rates.CachedInput == nil {
+					rates.CachedInput = item.Cost.Read
+				}
+
+				if rates.CacheWrite == nil {
+					rates.CacheWrite = item.Cost.Write
+				}
+
+				if protocol == gateway.AnthropicMessages && rates.CacheWrite5m == nil {
+					rates.CacheWrite5m = item.Cost.Write
+				}
+
+				s.price(model.Name, rates)
 			}
 
 			models = append(models, model)

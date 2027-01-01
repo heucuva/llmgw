@@ -44,6 +44,14 @@ func NewHistory(profile string, keys *apikey.Store) (*History, error) {
 }
 
 func (history *History) acquire(id string) (func(), error) {
+	if history == nil {
+		return nil, errors.New("history requires an unlocked listener vault")
+	}
+
+	if !identifier.MatchString(id) || !filepath.IsLocal(id) {
+		return nil, errors.New("invalid run ID")
+	}
+
 	if err := os.MkdirAll(history.dir, 0700); err != nil {
 		return nil, err
 	}
@@ -59,17 +67,10 @@ func (history *History) acquire(id string) (func(), error) {
 		return nil, errors.New("run is still active")
 	}
 
-	return func() {
-		lock.Unlock()
-		os.Remove(path)
-	}, nil
+	return func() { lock.Unlock() }, nil
 }
 
 func (history *History) RecordInference(result gateway.WorkflowResult) error {
-	if !identifier.MatchString(result.ID) || !filepath.IsLocal(result.ID) {
-		return errors.New("invalid run ID")
-	}
-
 	release, err := history.acquire(result.ID)
 	if err != nil {
 		return err
@@ -128,6 +129,30 @@ func (history *History) Read(id string) (*Run, error) {
 	}
 
 	return &run, nil
+}
+
+func (history *History) Deny(id, digest string) (*Run, error) {
+	release, err := history.acquire(id)
+	if err != nil {
+		return nil, err
+	}
+
+	defer release()
+	run, err := history.Read(id)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := run.checkApproval(digest); err != nil {
+		return nil, err
+	}
+
+	run.State = denied
+	if err := history.save(run); err != nil {
+		return nil, err
+	}
+
+	return run, nil
 }
 
 func (history *History) List(directory string) ([]Summary, error) {

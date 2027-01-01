@@ -53,7 +53,10 @@ func (gateway *router) workflowChoices(entry apikey.Entry, facts workflowFacts) 
 		}
 
 		choices.personal = personal
-		choices.labels[workflowLabel+createWorkflow] = ""
+		if gateway.permissions.allows(entry.Username, scopeWrite) {
+			choices.labels[workflowLabel+createWorkflow] = ""
+		}
+
 		for id, flow := range personal {
 			choices.labels[workflowLabel+id] = flow.Description
 		}

@@ -68,7 +68,7 @@ func (application *app) root() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-			if application.path != "" {
+			if application.path != "" || cmd.Name() == "webchat" || cmd.Name() == "cli" && cmd.Flags().Changed("session") {
 				return nil
 			}
 
@@ -86,7 +86,12 @@ func (application *app) root() *cobra.Command {
 	root.PersistentFlags().Bool("admin-browser", false, "Authorize this command with an enrolled passkey or OpenID Connect in a browser")
 	root.MarkFlagsMutuallyExclusive("admin-key-file", "admin-browser")
 	root.PersistentFlags().Bool("admin-passphrase", false, "Prompt for the separate admin vault passphrase, or add a recovery slot during setup")
+	root.PersistentFlags().Bool("provider-passphrase", false, "Prompt for the separate provider vault passphrase, or add a recovery slot during providers init")
+	root.PersistentFlags().Bool("assistant-passphrase", false, "Prompt for the assistant data vault passphrase, or add a recovery slot during assistant init")
 	root.AddCommand(adminCommand())
+	root.AddCommand(extensionsCommand(), skillsCommand(), browserCommand(), recoveryCommand(), diagnosticsCommand())
+	root.AddCommand(application.models(), application.providers(), application.assistant())
+	root.AddCommand(webChatCommand())
 	root.AddCommand(application.setup(), application.cli(), application.serve(), application.status(), application.cache(), npuCommand())
 	application.workflowCommands(root)
 	rootCommands.addTo(root)

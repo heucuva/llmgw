@@ -26,17 +26,24 @@ import (
 const (
 	ChatAPI                  = openai.ChatAPI
 	ResponsesAPI             = openai.ResponsesAPI
+	EmbeddingsAPI            = "embeddings"
+	AnthropicMessages        = "anthropic-messages"
+	GeminiGenerateContent    = "google-generative-ai"
 	OllamaURL                = "http://127.0.0.1:11434/v1"
 	DefaultName              = "local"
 	maxLegacyCooldownMinutes = 24 * 60
 )
 
 type Target struct {
-	BaseURL string      `json:"base_url,omitempty"`
-	Model   string      `json:"model"`
-	KeyEnv  string      `json:"key_env,omitempty"`
-	NPU     *npu.Config `json:"npu,omitempty"`
-	managed *npu.Service
+	Account            string            `json:"account,omitempty"`
+	Anthropic          *AnthropicOptions `json:"anthropic,omitempty"`
+	BaseURL            string            `json:"base_url,omitempty"`
+	Protocol           string            `json:"protocol,omitempty"`
+	OpenRouterProvider string            `json:"openrouter_provider,omitempty"`
+	Model              string            `json:"model"`
+	KeyEnv             string            `json:"key_env,omitempty"`
+	NPU                *npu.Config       `json:"npu,omitempty"`
+	managed            *npu.Service
 }
 
 const (
@@ -92,25 +99,41 @@ func legacyCooldown(minutes int) (units.Duration, error) {
 }
 
 type Config struct {
-	Listen           string                        `json:"listen"`
-	Admin            *adminauth.Config             `json:"admin,omitempty"`
-	APIKeys          *apikey.Config                `json:"api_keys,omitempty"`
-	PlannerCache     *documents.Config             `json:"planner_cache,omitempty"`
-	Planner          PlannerPolicy                 `json:"planner,omitzero"`
-	Router           WorkflowRouting               `json:"router,omitzero"`
-	Workflows        map[string]WorkflowDefinition `json:"workflows,omitempty"`
-	ReadLoop         ReadLoopPolicy                `json:"read_loop,omitzero"`
-	Watchdog         ReasoningWatchdog             `json:"reasoning_watchdog,omitzero"`
-	Runtime          Runtime                       `json:"runtime,omitzero"`
-	Costs            CostPolicy                    `json:"costs,omitzero"`
-	AllowRemote      bool                          `json:"allow_remote"`
-	ExplicitDefaults bool                          `json:"explicit_defaults,omitempty"`
-	Models           []Model                       `json:"models,omitempty"`
-	Pools            []PoolConfig                  `json:"pools,omitempty"`
-	Classification   ClassificationPolicy          `json:"classification,omitzero"`
-	Rules            RuleSet                       `json:"rules,omitzero"`
-	Escalation       *EscalationPolicy             `json:"escalation,omitempty"`
-	Endpoints        []Endpoint                    `json:"endpoints,omitempty"`
+	Sessions               *SessionPolicy          `json:"sessions,omitempty"`
+	Agents                 map[string]AgentProfile `json:"agents,omitempty"`
+	AgentCards             map[string]string       `json:"agent_cards,omitempty"`
+	AssistantVault         *apikey.Config          `json:"assistant_vault,omitempty"`
+	ProviderVault          *apikey.Config          `json:"provider_vault,omitempty"`
+	providers              *apikey.ProviderStore
+	EmbeddingSpaces        map[string]EmbeddingSpace     `json:"embedding_spaces,omitempty"`
+	ProviderAccounts       map[string]ProviderAccount    `json:"provider_accounts,omitempty"`
+	DefaultProviderAccount string                        `json:"default_provider_account,omitempty"`
+	UserProviderAccounts   map[string]string             `json:"user_provider_accounts,omitempty"`
+	Listen                 string                        `json:"listen"`
+	AnthropicListener      bool                          `json:"anthropic_listener,omitempty"`
+	AnthropicAliases       []string                      `json:"anthropic_aliases,omitempty"`
+	Admin                  *adminauth.Config             `json:"admin,omitempty"`
+	APIKeys                *apikey.Config                `json:"api_keys,omitempty"`
+	ListenerAccess         *ListenerAccess               `json:"listener_access,omitempty"`
+	ManagedTools           *ManagedToolPolicy            `json:"managed_tools,omitempty"`
+	Research               *ResearchPolicy               `json:"research,omitempty"`
+	Notifications          *NotificationPolicy           `json:"notifications,omitempty"`
+	PlannerCache           *documents.Config             `json:"planner_cache,omitempty"`
+	Planner                PlannerPolicy                 `json:"planner,omitzero"`
+	Router                 WorkflowRouting               `json:"router,omitzero"`
+	Workflows              map[string]WorkflowDefinition `json:"workflows,omitempty"`
+	ReadLoop               ReadLoopPolicy                `json:"read_loop,omitzero"`
+	Watchdog               ReasoningWatchdog             `json:"reasoning_watchdog,omitzero"`
+	Runtime                Runtime                       `json:"runtime,omitzero"`
+	Costs                  CostPolicy                    `json:"costs,omitzero"`
+	AllowRemote            bool                          `json:"allow_remote"`
+	ExplicitDefaults       bool                          `json:"explicit_defaults,omitempty"`
+	Models                 []Model                       `json:"models,omitempty"`
+	Pools                  []PoolConfig                  `json:"pools,omitempty"`
+	Classification         ClassificationPolicy          `json:"classification,omitzero"`
+	Rules                  RuleSet                       `json:"rules,omitzero"`
+	Escalation             *EscalationPolicy             `json:"escalation,omitempty"`
+	Endpoints              []Endpoint                    `json:"endpoints,omitempty"`
 
 	templates modelTemplates
 }
@@ -149,6 +172,12 @@ func DefaultConfig() Config {
 }
 
 func (config Config) Validate() error {
+	for index, alias := range config.AnthropicAliases {
+		if alias == ModelID || !routeName.MatchString(alias) || slices.Contains(config.AnthropicAliases[:index], alias) {
+			return errors.New("anthropic_aliases must contain unique gateway aliases")
+		}
+	}
+
 	host, port, err := net.SplitHostPort(config.Listen)
 	if err != nil || !net.ParseIP(host).IsLoopback() || !validPort(port) {
 		return errors.New("listen must be a loopback IP and port, e.g. 127.0.0.1:8080")
@@ -160,9 +189,61 @@ func (config Config) Validate() error {
 		}
 	}
 
+	if _, err := config.listenerPermissions(); err != nil {
+		return err
+	}
+
+	if err := config.validateAgents(); err != nil {
+		return err
+	}
+
+	if config.Research != nil {
+		if err := config.Research.validate(config.ListenerAccess); err != nil {
+			return err
+		}
+	}
+
+	if config.Notifications != nil {
+		if err := config.Notifications.validate(config.ListenerAccess); err != nil {
+			return err
+		}
+	}
+
+	if config.ManagedTools != nil {
+		if err := config.ManagedTools.validate(config.ListenerAccess); err != nil {
+			return err
+		}
+	}
+
 	if config.Admin != nil {
 		if err := config.Admin.Validate(config.APIKeys); err != nil {
 			return err
+		}
+	}
+
+	if err := config.validateIndependentVaults(); err != nil {
+		return err
+	}
+
+	if config.Sessions != nil {
+		if config.AssistantVault == nil || config.APIKeys == nil || config.ListenerAccess == nil {
+			return errors.New("sessions requires assistant_vault, api_keys and listener_access")
+		}
+
+		if err := config.Sessions.validate(); err != nil {
+			return err
+		}
+
+		if web := config.Sessions.WebChat; web != nil {
+			if err := web.validate(config.Listen); err != nil {
+				return err
+			}
+		}
+
+		if sharing := config.Sessions.Sharing; sharing != nil {
+			if config.ListenerAccess.ShareApproval == nil || sharing.TTL <= 0 || sharing.MaxGrants < 1 {
+				return errors.New("sessions.sharing requires listener_access.share_approval, positive ttl and max_grants")
+			}
 		}
 	}
 
@@ -223,6 +304,10 @@ func (config Config) Validate() error {
 	}
 
 	config = config.WithPools()
+	if err := config.validateProviderAccounts(port); err != nil {
+		return err
+	}
+
 	if err := config.Costs.withDefaults().validate(config.Models); err != nil {
 		return err
 	}
@@ -231,6 +316,32 @@ func (config Config) Validate() error {
 }
 
 func (worker Endpoint) validate(port string) error {
+	if worker.Anthropic != nil {
+		if worker.Protocol != AnthropicMessages {
+			return fmt.Errorf("model %q: anthropic settings require protocol %s", worker.Name, AnthropicMessages)
+		}
+
+		if err := worker.Anthropic.withDefaults().validate(); err != nil {
+			return fmt.Errorf("model %q: %w", worker.Name, err)
+		}
+	}
+
+	if worker.OpenRouterProvider != "" && worker.Protocol != OpenRouterChat {
+		return fmt.Errorf("model %q: openrouter_provider requires protocol %s", worker.Name, OpenRouterChat)
+	}
+
+	if worker.HostedChat() {
+		if err := worker.validateHostedChat(); err != nil {
+			return fmt.Errorf("model %q: %w", worker.Name, err)
+		}
+	} else if worker.Protocol != "" && (!nativeGeneration(worker.Protocol) || worker.IsClassifier() || worker.NPU != nil) {
+		return fmt.Errorf("unsupported generation protocol %q for model %q", worker.Protocol, worker.Name)
+	}
+
+	if worker.Protocol == GeminiGenerateContent && !geminiModelID.MatchString(strings.TrimPrefix(worker.Model, "models/")) {
+		return fmt.Errorf("model %q: invalid Gemini model ID", worker.Name)
+	}
+
 	if err := worker.Target.validate(worker.Remote, port); err != nil {
 		return fmt.Errorf("model %q: %w",
 			worker.Name,
@@ -245,8 +356,24 @@ func (worker Endpoint) validate(port string) error {
 		return fmt.Errorf("model %q: apis must list at least one supported API (%s or %s)", worker.Name, ChatAPI, ResponsesAPI)
 	}
 
+	if slices.Contains(worker.APIs, EmbeddingsAPI) {
+		if len(worker.APIs) != 1 || worker.Protocol != "" || worker.NPU != nil || worker.IsClassifier() || worker.Exceptional ||
+			worker.Vision || worker.DisableChatTools || worker.ContextTokens != 0 || worker.MaxInputTokens != 0 || worker.MaxOutputTokens != 0 ||
+			worker.TokenCounter != "" && worker.TokenCounter != openai.ProviderCount || worker.ReasoningEffort != "" || len(worker.ReasoningEfforts) != 0 ||
+			worker.FixedReasoningEffort != "" || worker.ChatToolReasoningEffort != "" {
+			return fmt.Errorf("model %q: embeddings require a dedicated OpenAI-compatible registration without generation controls", worker.Name)
+		}
+
+		return nil
+	}
+
 	if !openai.ValidCounter(worker.TokenCounter) || (worker.IsClassifier() && worker.TokenCounter != "" && worker.TokenCounter != openai.ProviderCount) {
 		return fmt.Errorf("invalid token_counter %q for model %q", worker.TokenCounter, worker.Name)
+	}
+
+	if (worker.Protocol == BedrockConverse || worker.Protocol == VertexGenerateContent) &&
+		worker.ContextTokens > 0 && (worker.TokenCounter == "" || worker.TokenCounter == openai.ProviderCount) {
+		return fmt.Errorf("model %q: %s context limits require a local token_counter", worker.Name, worker.Protocol)
 	}
 
 	if worker.DisableChatTools && (worker.IsClassifier() || !slices.Contains(worker.APIs, ChatAPI) || worker.ChatToolReasoningEffort != "") {
@@ -337,7 +464,7 @@ func validPort(port string) bool {
 
 func (target Target) validate(remote bool, listenPort string) error {
 	if target.NPU != nil {
-		if remote || target.BaseURL != "" || target.KeyEnv != "" || strings.TrimSpace(target.Model) == "" {
+		if remote || target.BaseURL != "" || target.KeyEnv != "" || target.Account != "" || strings.TrimSpace(target.Model) == "" {
 			return errors.New("managed NPU requires a local model without base_url or key_env")
 		}
 
@@ -387,11 +514,19 @@ func decodeConfig(path string, data []byte) (Config, error) {
 		return Config{}, err
 	}
 
-	if err := config.Validate(); err != nil {
+	if err := config.ValidateProfile(path); err != nil {
 		return Config{}, err
 	}
 
 	return config.WithPools(), nil
+}
+
+func (config Config) ValidateProfile(path string) error {
+	if err := config.checkVaultPath(path); err != nil {
+		return err
+	}
+
+	return config.Validate()
 }
 
 // DecodeForSetup permits repair of incomplete profiles. Never serve the
@@ -460,7 +595,7 @@ func (config Config) SaveNew(path string) error {
 }
 
 func (config Config) save(path string, createOnly bool) error {
-	if err := config.Validate(); err != nil {
+	if err := config.ValidateProfile(path); err != nil {
 		return err
 	}
 

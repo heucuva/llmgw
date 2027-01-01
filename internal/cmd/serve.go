@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"sync"
 	"time"
 
 	"github.com/heucuva/llmgw/internal/adminauth"
@@ -61,13 +62,15 @@ var (
 )
 
 type serveSession struct {
-	reload  chan struct{}
-	keys    *apikey.Store
-	vault   apikey.Config
-	admin   *console.Console
-	actions <-chan console.Action
-	webDone chan struct{}
-	webErr  error
+	reload    chan struct{}
+	assistant *apikey.AssistantStore
+	providers *apikey.ProviderStore
+	keys      *apikey.Store
+	vault     apikey.Config
+	admin     *console.Console
+	actions   <-chan console.Action
+	webDone   chan struct{}
+	webErr    error
 }
 
 func (application *app) run(cmd *cobra.Command, startChat func(*conversation) error) error {
@@ -176,6 +179,14 @@ func (application *app) run(cmd *cobra.Command, startChat func(*conversation) er
 
 		if !reflect.DeepEqual(config.Admin, next.Admin) {
 			return errors.New("administration changes require a fresh serve command")
+		}
+
+		if !reflect.DeepEqual(config.ProviderVault, next.ProviderVault) {
+			return errors.New("provider vault changes require a fresh serve command")
+		}
+
+		if !reflect.DeepEqual(config.AssistantVault, next.AssistantVault) || !reflect.DeepEqual(config.Sessions, next.Sessions) {
+			return errors.New("assistant storage changes require a fresh serve command")
 		}
 
 		if workDir != "" && !cmd.Flags().Changed("team") && config.Runtime.WorkflowTeam != next.Runtime.WorkflowTeam {
@@ -349,6 +360,40 @@ func (application *app) runOnce(cmd *cobra.Command, startChat func(*conversation
 		session.keys = nil
 	}
 
+	if config.Sessions != nil {
+		if !session.assistant.Matches(config.AssistantVault) {
+			prompt, _ := cmd.Flags().GetBool("assistant-passphrase")
+			if session.reload != nil && (prompt || config.AssistantVault.UnlockFile == "") {
+				return errors.New("a new assistant passphrase prompt requires a fresh serve command")
+			}
+
+			session.assistant, err = openAssistantVault(cmd, config.AssistantVault, false)
+			if err != nil {
+				return err
+			}
+		}
+
+		options.Assistant = session.assistant
+	}
+
+	if vault := config.ProviderVault; vault != nil {
+		if !session.providers.Matches(vault) {
+			prompt, _ := cmd.Flags().GetBool("provider-passphrase")
+			if session.reload != nil && (prompt || vault.UnlockFile == "") {
+				return errors.New("a new provider passphrase prompt requires a fresh serve command")
+			}
+
+			session.providers, err = openProviderVault(cmd, vault, false)
+			if err != nil {
+				return err
+			}
+		}
+
+		if err := config.BindProviderStore(session.providers); err != nil {
+			return err
+		}
+	}
+
 	lifetime, cancel := context.WithCancel(ctx)
 	defer cancel()
 	managed := &managedWorkers{
@@ -366,6 +411,11 @@ func (application *app) runOnce(cmd *cobra.Command, startChat func(*conversation
 	commit(true)
 	defer managed.close()
 	options.NPUs = services
+
+	if startChat != nil {
+		config.ManagedTools = nil
+		config.Notifications = nil
+	}
 
 	handler, err := gateway.NewWithOptions(config, options)
 	if err != nil {
@@ -394,7 +444,8 @@ func (application *app) runOnce(cmd *cobra.Command, startChat func(*conversation
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 	defer server.Close()
-	done := make(chan error, 1)
+	servers := []*http.Server{server}
+	done := make(chan error, 2)
 	var profiles *gateway.Profiles
 	if startChat == nil {
 		profiles = session.monitorProfile(cmd, application.path, handler)
@@ -414,6 +465,27 @@ func (application *app) runOnce(cmd *cobra.Command, startChat func(*conversation
 		}
 	}
 
+	if startChat == nil && config.Sessions != nil && config.Sessions.WebChat != nil {
+		local, err := net.Listen("tcp", config.Sessions.WebChat.Listen)
+		if err != nil {
+			return fmt.Errorf("listen for WebChat: %w", err)
+		}
+
+		defer local.Close()
+		browser := &http.Server{
+			Handler:           handler.WebChat(console.WebChatAssets()),
+			ReadHeaderTimeout: server.ReadHeaderTimeout,
+			MaxHeaderBytes:    server.MaxHeaderBytes,
+			ReadTimeout:       server.ReadTimeout,
+			IdleTimeout:       server.IdleTimeout,
+			BaseContext:       server.BaseContext,
+		}
+		defer browser.Close()
+		servers = append(servers, browser)
+		go func() { done <- browser.Serve(local) }()
+		fmt.Fprintf(cmd.ErrOrStderr(), "WebChat: http://%s/\n", local.Addr())
+	}
+
 	go func() { done <- server.Serve(listener) }()
 	if startChat != nil {
 		return startChat(chat)
@@ -425,7 +497,7 @@ func (application *app) runOnce(cmd *cobra.Command, startChat func(*conversation
 	for {
 		select {
 		case <-ctx.Done():
-			drainServer(context.WithoutCancel(ctx), time.Duration(handler.Runtime().RequestTimeout), server)
+			drainServer(context.WithoutCancel(ctx), time.Duration(handler.Runtime().RequestTimeout), servers...)
 			return nil
 
 		case <-session.webDone:
@@ -438,7 +510,7 @@ func (application *app) runOnce(cmd *cobra.Command, startChat func(*conversation
 
 		case action := <-session.actions:
 			fmt.Fprintf(cmd.ErrOrStderr(), "Draining gateway for %s.\n", action)
-			drainServer(ctx, time.Duration(handler.Runtime().RequestTimeout), server)
+			drainServer(ctx, time.Duration(handler.Runtime().RequestTimeout), servers...)
 			if action == console.Restart {
 				return errRestart
 			}
@@ -460,12 +532,19 @@ func (application *app) runOnce(cmd *cobra.Command, startChat func(*conversation
 	}
 }
 
-func drainServer(ctx context.Context, timeout time.Duration, server *http.Server) {
+func drainServer(ctx context.Context, timeout time.Duration, servers ...*http.Server) {
 	drain, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if err := server.Shutdown(drain); err != nil {
-		server.Close()
+	var pending sync.WaitGroup
+	for _, server := range servers {
+		pending.Go(func() {
+			if err := server.Shutdown(drain); err != nil {
+				server.Close()
+			}
+		})
 	}
+
+	pending.Wait()
 }
 
 func (chat *conversation) matchingGateway(ctx context.Context, fingerprint string) (bool, error) {

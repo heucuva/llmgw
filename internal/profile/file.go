@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/heucuva/llmgw/internal/codec"
+	"github.com/heucuva/llmgw/internal/fileops"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -178,6 +179,7 @@ type Document struct {
 	Indent        int
 	Settings      any
 	YAMLOverrides any
+	ReplaceRetry  fileops.Retry
 }
 
 func (document Document) Write(path string, createOnly bool) error {
@@ -202,10 +204,10 @@ func (document Document) Write(path string, createOnly bool) error {
 	}
 
 	if createOnly {
-		return os.Link(file.Name(), path)
+		return fileops.PublishNew(file.Name(), path)
 	}
 
-	return os.Rename(file.Name(), path)
+	return document.ReplaceRetry.Rename(file.Name(), path)
 }
 
 func (document Document) encode(out io.Writer, path string) error {

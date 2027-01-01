@@ -387,6 +387,117 @@ of the same lines. Disk size includes all encrypted working documents for
 that key, including history with no visible ranges. Paths are counted once
 per key. Removed keys have no current username or key name.
 
+## Offline policy checks
+
+Check an explicit local JSON or YAML profile before starting the gateway:
+
+```powershell
+.\llmgw.exe diagnostics check D:\LLMGW\config.yaml
+.\llmgw.exe diagnostics check D:\LLMGW\config.yaml --strict
+```
+
+The command validates the profile using the same rules as loading it. It
+does not look for a default profile, open vaults, start workers, contact
+providers or edit settings. Global configuration and authentication flags
+are not accepted. The input limit defaults to 4 MiB (`--profile-bytes`).
+
+The JSON report contains `checks` and the totals `passed`, `warnings`,
+`skipped` and `errors`. It omits paths, names, limits, profile contents and
+raw validation errors. A `missing`, `unavailable` or `invalid` profile is
+the only finding when validation cannot complete. These results exit nonzero.
+
+| Check | When it warns |
+| --- | --- |
+| `listener_authentication` | No listener key vault is configured. |
+| `listener_scopes` | Listener keys are configured without [explicit permissions](security.md). |
+| `inference_limits` | At least one username with `chat` or `embeddings` lacks a per-user request limit. |
+| `persistent_admin` | Administration uses the default ephemeral mode rather than RSA or an administrator vault. |
+
+Warnings flag valid policy choices for review. Only `--strict` makes them
+fail the command. The report marks scope checks `not_applicable` without
+listener keys, and limit checks `not_applicable` without scoped inference
+users. Skipped checks never fail strict mode. A `pass` describes configured
+policy, not operational readiness. Use the [recovery inventory](#recovery-inventory)
+to check file presence or [local health probes](#local-health-probes) to check
+whether the running gateway is admitting requests.
+
+## Recovery inventory
+
+Run this offline against one explicit local JSON or YAML profile:
+
+```powershell
+.\llmgw.exe recovery inventory D:\LLMGW\config.yaml
+```
+
+The command reads the profile and checks file metadata. It does not search
+for profiles, contact a gateway, unlock vaults, copy files or change data.
+Global configuration and authentication flags are rejected. The default
+profile limit is 4 MiB; set `--profile-bytes` to change it. Use a trusted
+local filesystem, not a mapped share or network mount. Direct network paths,
+symlinks, empty files and directories are not counted as present.
+
+For example, a profile with just a passphrase-only listener vault and no
+owner records can report:
+
+```json
+{"components":{"listener_passphrase":"external","listener_vault":"present","profile":"present"},"present":2,"external":1,"gaps":0}
+```
+
+- `present` means a nonempty regular file was found. Only the profile is
+  parsed. Vault contents, unlock methods and ownership links are not verified.
+- `external` means recovery needs separate material or access, such as a
+  passphrase for a vault with no configured unlock file, an administrator's
+  private key or access to an identity provider. Verify these separately.
+- `missing`, `unavailable` and `invalid` count as gaps. The command still
+  prints the report and exits nonzero. An invalid profile stops the inventory.
+
+The report covers configured listener, provider, assistant and administrator
+vaults and their configured unlock files, assistant state, and configured
+administrator public key, passkeys and console settings. It includes existing
+listener owner records and flags their absence when both listener and
+assistant vaults are configured. A new installation may not have created
+these records yet. Disabling sessions does not remove assistant storage.
+
+**Zero gaps does not mean you have a working backup.** Keep unlock material
+separate from the data and review [assistant backup and restore](sessions.md#backup-and-restore)
+and [owner recovery](sessions.md#recover-an-owner). This inventory excludes
+workspace files, workflows, caches, tools and live grants. It does not
+prepare an archive, inspect recovery slots or test a restore.
+
+## Local health probes
+
+To enable probes, configure `api_keys` and grant `health:read` to a
+dedicated supervisor username in [listener access](security.md). Merge
+this entry with existing users. Introducing `listener_access` makes the
+listener deny other operations unless explicitly granted.
+
+```yaml
+listener_access:
+  users:
+    supervisor: [health:read]
+```
+
+Restart the listener after changing permissions. Neither route is registered
+unless at least one user has this scope. Use `Authorization: Bearer KEY` on
+the configured numeric loopback address with an empty GET request. Browser
+origins, forwarding headers and query strings are not accepted. No separate
+port, anonymous access or `status:read` permission is needed.
+
+| Listener state | `GET /livez` | `GET /readyz` |
+| --- | --- | --- |
+| Accepting requests, including a pending profile edit | 200 | 200 |
+| Draining for a reload | 200 | 503 |
+| Admitting work again after a successful or failed reload | 200 | 200 |
+| Handler closing, if still reachable | 503 | 503 |
+
+Responses have an empty body and `Cache-Control: no-store`. Treat a 401 or
+403 as an access problem. An unavailable listener key vault can cause both
+probes to return 503. A stopped service may refuse the connection entirely.
+Use readiness to pause new work during a drain, not to trigger a restart.
+Probes do not contact a provider, check route availability, reserve capacity
+or spend an inference allowance. A ready gateway can still reject a request
+because of a busy queue, a user limit or a provider failure.
+
 ## Reloading profiles
 
 `serve` checks the YAML or JSON file every second by default, including edits
@@ -408,7 +519,7 @@ a reload. Invalid or missing files leave the working configuration active.
 - **Relaunch `serve`:** Changes to `admin` require a new foreground process.
   This also applies to `runtime.workflow_team` if console workflows use the
   profile team. An inference restart does not recreate the console.
-- **Restart the gateway:** Changes to `listen`, `api_keys`, `runtime.ollama_binary`,
+- **Restart the gateway:** Changes to `listen`, `api_keys`, `listener_access`, `runtime.ollama_binary`,
   `runtime.quiet`, `runtime.request_usage`, `runtime.workflow_team`
   and the HTTP server's `header_bytes`, `header_timeout`, `read_timeout` or
   `idle_timeout` require restarting the server. Changes to an active persistent

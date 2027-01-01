@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -217,67 +216,55 @@ func (policy ReadLoopPolicy) validate() error {
 }
 
 type readWindow struct {
-	Total            int            `json:"total,omitempty"`
-	Seen             map[string]int `json:"seen,omitempty"`
-	Buckets          readBuckets    `json:"buckets,omitempty"`
-	Edits            actionHistory  `json:"edits,omitempty"`
-	Commands         actionHistory  `json:"commands,omitempty"`
-	BackgroundStarts int            `json:"background_starts,omitempty"`
-	Corrections      int            `json:"corrections,omitempty"`
-	Paging           readSequence   `json:"paging,omitzero"`
+	Total            int           `json:"total,omitempty"`
+	LastReadKey      string        `json:"last_read_key,omitempty"`
+	Streak           int           `json:"streak,omitempty"`
+	Buckets          readBuckets   `json:"buckets,omitempty"`
+	Edits            actionHistory `json:"edits,omitempty"`
+	Commands         actionHistory `json:"commands,omitempty"`
+	BackgroundStarts int           `json:"background_starts,omitempty"`
+	Corrections      int           `json:"corrections,omitempty"`
+	Paging           readSequence  `json:"paging,omitzero"`
 }
 
 type readBucket struct {
-	Second int64          `json:"second"`
-	Count  int            `json:"count"`
-	Seen   map[string]int `json:"seen,omitempty"`
+	Second int64 `json:"second"`
+	Count  int   `json:"count"`
 }
 
 type readBuckets []readBucket
 
-func (buckets *readBuckets) record(second int64, key string) {
+func (buckets *readBuckets) record(second int64) {
 	last := len(*buckets) - 1
 	if last < 0 || (*buckets)[last].Second < second {
 		*buckets = append(*buckets, readBucket{Second: second})
 		last++
 	}
 
-	bucket := &(*buckets)[last]
-	bucket.Count++
-	if key == "" {
-		return
-	}
-
-	if bucket.Seen == nil {
-		bucket.Seen = make(map[string]int)
-	}
-
-	bucket.Seen[key]++
+	(*buckets)[last].Count++
 }
 
-func (buckets *readBuckets) expire(cutoff, second int64, total *int, seen map[string]int) {
+func (buckets *readBuckets) expire(cutoff, second int64, total *int) {
 	if *total > 0 && len(*buckets) == 0 {
-		*buckets = readBuckets{{Second: second, Count: *total, Seen: maps.Clone(seen)}}
+		*buckets = readBuckets{{Second: second, Count: *total}}
 	}
 
 	for len(*buckets) > 0 && (*buckets)[0].Second <= cutoff {
-		expired := (*buckets)[0]
-		(*buckets)[0] = readBucket{}
+		*total -= (*buckets)[0].Count
 		*buckets = (*buckets)[1:]
-		*total -= expired.Count
-		for key, count := range expired.Seen {
-			seen[key] -= count
-			if seen[key] == 0 {
-				delete(seen, key)
-			}
-		}
 	}
 }
 
 func (window *readWindow) expire(policy ReadLoopPolicy, second int64, paging *readSequence) {
 	cutoff := second - int64(time.Duration(policy.ReadTTL)/time.Second)
-	window.Buckets.expire(cutoff, second, &window.Total, window.Seen)
-	paging.Buckets.expire(cutoff, second, &paging.Pages, nil)
+	window.Buckets.expire(cutoff, second, &window.Total)
+	// The streak is the suffix of admitted reads; expiry removes the oldest first.
+	window.Streak = min(window.Streak, window.Total)
+	if window.Streak == 0 {
+		window.LastReadKey = ""
+	}
+
+	paging.Buckets.expire(cutoff, second, &paging.Pages)
 	if paging.Pages == 0 {
 		*paging = readSequence{}
 	}
@@ -311,6 +298,44 @@ type toolDenial struct {
 	message string
 	rule    string
 	limit   int
+	matches string
+}
+
+func (window *readWindow) matchDetails(policy ReadLoopPolicy, tool string, span fileSpan) string {
+	const maxTimes = 4
+	var times []string
+	skip := window.Total - window.Streak
+	for _, bucket := range window.Buckets {
+		if skip >= bucket.Count {
+			skip -= bucket.Count
+			continue
+		}
+
+		if len(times) == maxTimes {
+			times = append(times, "(more omitted)")
+			break
+		}
+
+		count := bucket.Count - skip
+		skip = 0
+		at := time.Unix(bucket.Second, 0).UTC().Format(time.RFC3339)
+		if count > 1 {
+			at += " (x" + strconv.Itoa(count) + ")"
+		}
+
+		times = append(times, at)
+	}
+
+	if span.Path != "" {
+		tool += " (lines " + strconv.Itoa(span.Start) + "-" + strconv.Itoa(span.End) + ")"
+	}
+
+	ttl, _ := policy.ReadTTL.MarshalText()
+	return strings.NewReplacer(
+		"{tool}", tool,
+		"{ttl}", string(ttl),
+		"{times}", strings.Join(times, ", "),
+	).Replace(defaultMessages.ReadMatches)
 }
 
 func (window *readWindow) check(policy ReadLoopPolicy, call functionCall) string {
@@ -343,21 +368,27 @@ func (window *readWindow) screen(policy ReadLoopPolicy, call functionCall, pagin
 	}
 
 	key := readFingerprint(call)
-	if window.Seen[key] >= policy.MaxIdentical {
-		return toolDenial{message: policy.notice(false), rule: "max_identical", limit: policy.MaxIdentical}
+	if key == window.LastReadKey && window.Streak >= policy.MaxIdentical {
+		return toolDenial{
+			message: policy.notice(false),
+			rule:    "max_identical",
+			limit:   policy.MaxIdentical,
+			matches: window.matchDetails(policy, call.Function.Name, span),
+		}
 	}
 
 	if reason := paging.advance(policy, span, second); reason != "" {
 		return toolDenial{message: reason, rule: "max_sequential", limit: *policy.MaxSequential}
 	}
 
-	if window.Seen == nil {
-		window.Seen = make(map[string]int)
+	if key != window.LastReadKey {
+		window.LastReadKey = key
+		window.Streak = 0
 	}
 
+	window.Streak++
 	window.Total++
-	window.Seen[key]++
-	window.Buckets.record(second, key)
+	window.Buckets.record(second)
 	return toolDenial{}
 }
 
@@ -371,17 +402,7 @@ func (policy ReadLoopPolicy) notice(total bool) string {
 }
 
 func (window readWindow) exhausted(policy ReadLoopPolicy) bool {
-	if window.Total >= policy.MaxReads {
-		return true
-	}
-
-	for _, count := range window.Seen {
-		if count >= policy.MaxIdentical {
-			return true
-		}
-	}
-
-	return false
+	return window.Total >= policy.MaxReads || window.Streak >= policy.MaxIdentical
 }
 
 func (policy ReadLoopPolicy) history(turns []planTurn, timeline *readTimeline) readWindow {

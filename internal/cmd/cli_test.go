@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -565,6 +566,217 @@ func TestSlashCommandsStayLocal(t *testing.T) {
 
 	if len(chat.history) != 0 {
 		t.Error("slash commands entered chat history")
+	}
+}
+
+func TestSessionCLI(t *testing.T) {
+	var calls atomic.Int32
+	started, canceled := make(chan struct{}), make(chan struct{})
+	worker := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		if strings.HasPrefix(req.URL.Path, "/classify/") {
+			io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
+			return
+		}
+
+		var request struct{ Messages []message }
+		if json.NewDecoder(req.Body).Decode(&request) != nil || req.Header.Get("Authorization") != "" {
+			t.Error("unexpected session worker request")
+		}
+
+		if calls.Add(1) == 2 && (len(request.Messages) != 3 || request.Messages[0].Content != "first message" ||
+			request.Messages[1].Content != "answer" || request.Messages[2].Content != "second message") {
+			t.Error("session history missing or duplicated")
+		}
+
+		if len(request.Messages) > 0 && request.Messages[len(request.Messages)-1].Content == "background" {
+			close(started)
+			<-req.Context().Done()
+			close(canceled)
+			return
+		}
+
+		io.WriteString(out, `{"choices":[{"message":{"role":"assistant","content":"answer"},"finish_reason":"stop"}]}`)
+	}))
+	defer worker.Close()
+	config, options, key := sessionClientFixture(t, worker.URL)
+	handler, err := gateway.NewWithOptions(config, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer handler.Close()
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	config.Listen = server.Listener.Addr().String()
+	const variable = "LLMGW_TEST_SESSION_CLI"
+	t.Setenv(variable, string(key))
+	invoke := func(id, input string, args ...string) string {
+		t.Helper()
+		application := new(app)
+		root := application.root()
+		root.SetArgs(append([]string{"cli", "--listen", config.Listen, "--session", id, "--api-key-env", variable}, args...))
+		var out, status strings.Builder
+		root.SetIn(strings.NewReader(input))
+		root.SetOut(&out)
+		root.SetErr(&status)
+		if err := root.ExecuteContext(t.Context()); err != nil || out.String() != "answer\n" || application.path != "" {
+			t.Fatalf("session CLI did not run independently: %v", err)
+		}
+
+		selected := strings.TrimPrefix(strings.TrimSpace(status.String()), "session ")
+		if !apikey.ValidName(selected) || id != "new" && id != selected {
+			t.Fatal("missing or changed session ID on stderr")
+		}
+
+		return selected
+	}
+	id := invoke("new", "", "first", "message")
+	chat := newConversation(config)
+	chat.token = memguard.NewEnclave([]byte(string(key)))
+	var out, status strings.Builder
+	chat.status, chat.out = &status, &out
+	if err := chat.selectSession(t.Context(), id); err != nil {
+		t.Fatal(err)
+	}
+
+	invoke(id, "second message", "--session-timeout", "10s", "--session-request-bytes", "4096", "--session-reply-bytes", "8192")
+	root := newRoot()
+	root.SetContext(t.Context())
+	if _, err := chat.handleLine(root, "stale", 80); err == nil || !strings.Contains(err.Error(), "/refresh") || calls.Load() != 2 || out.Len() != 0 {
+		t.Fatal("stale interactive client sent or retried work")
+	}
+
+	run := func(line string) string {
+		t.Helper()
+		status.Reset()
+		if exit, err := chat.handleLine(root, line, 80); err != nil || exit {
+			t.Fatalf("%s: %v",
+				line,
+				err)
+		}
+
+		return status.String()
+	}
+	run("/refresh")
+	if !strings.Contains(run("/history"), "second message") || len(chat.history) != 2 || !strings.Contains(run("/sessions"), id) {
+		t.Fatal("refresh or owned session list did not match saved history")
+	}
+
+	run("/new")
+	if chat.session.ID == id || len(chat.history) != 0 || run("/history") != "" {
+		t.Fatal("new session inherited earlier messages")
+	}
+
+	run("/switch " + id)
+	if chat.session.ID != id || len(chat.history) != 2 || strings.Contains(run("/help"), "/setup") {
+		t.Fatal("session switch or command filtering failed")
+	}
+
+	for _, line := range []string{"/setup", "/keys list", "/status", "/cache", "/workflows list", "/switch ../keys", "/switch missing"} {
+		if _, err := chat.handleLine(root, line, 80); err == nil || chat.session.ID != id || calls.Load() != 2 {
+			t.Fatalf("unexpected session command effect: %s", line)
+		}
+	}
+
+	if !strings.Contains(run("/search second"), id) || run("/search absent") != "" {
+		t.Fatal("session search did not filter committed history")
+	}
+
+	run("/draft-save original")
+	other := newConversation(config)
+	other.token, other.status, other.out = chat.token, io.Discard, io.Discard
+	if err := other.selectSession(t.Context(), id); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, line := range []string{"/draft-send", "/draft-delete", "/draft-save unreviewed"} {
+		if _, err := other.handleLine(root, line, 80); err == nil {
+			t.Fatalf("accepted %s without reviewing the existing draft", line)
+		}
+	}
+
+	for _, line := range []string{"/draft", "/draft-save newer"} {
+		if _, err := other.handleLine(root, line, 80); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := chat.handleLine(root, "/draft-send", 80); err == nil || calls.Load() != 2 || !strings.Contains(run("/draft"), "newer") {
+		t.Fatal("stale draft sent or concurrent draft lost")
+	}
+
+	run("/draft-send")
+	if calls.Load() != 3 || !strings.Contains(run("/history"), "newer") || chat.session.draft != nil {
+		t.Fatal("reviewed draft not submitted exactly once")
+	}
+
+	run("/draft-save discard")
+	run("/draft-delete")
+	if _, err := chat.handleLine(root, "/draft", 80); err == nil || calls.Load() != 3 {
+		t.Fatal("deleted draft remained or triggered inference")
+	}
+
+	receipt := strings.Fields(run("/detach background"))
+	if len(receipt) != 3 || receipt[0] != "task" || receipt[2] != "running" {
+		t.Fatal("missing detached receipt")
+	}
+
+	<-started
+	if err := other.selectSession(t.Context(), id); err != nil {
+		t.Fatal(err)
+	}
+
+	var resumed strings.Builder
+	other.status = &resumed
+	if _, err := other.handleLine(root, "/task", 80); err != nil || !strings.Contains(resumed.String(), receipt[1]) {
+		t.Fatal("second terminal could not find the detached turn")
+	}
+
+	if _, err := other.handleLine(root, "/cancel "+receipt[1], 80); err != nil {
+		t.Fatal(err)
+	}
+
+	<-canceled
+	run("/refresh")
+	if strings.Contains(run("/history"), "background") || calls.Load() != 4 {
+		t.Fatal("canceled terminal turn committed or was retried")
+	}
+}
+
+func TestSessionCLIConnection(t *testing.T) {
+	const variable = "LLMGW_TEST_SESSION_ENDPOINT"
+	t.Setenv(variable, "synthetic-listener-key")
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		requests.Add(1)
+		if req.URL.Path != "/v1/sessions/owned" {
+			t.Error("unexpected probe, command or redirect")
+		}
+
+		http.Redirect(out, req, "/private", http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	address := server.Listener.Addr().String()
+	for _, args := range [][]string{
+		{"--listen", "192.0.2.1:443", "--session", "new"}, {"--listen", "localhost:8080", "--session", "new"},
+		{"--listen", address, "--session", "new", "--session-timeout", "0s"},
+		{"--listen", address, "--session", "new", "--session-request-bytes", "-1"},
+		{"--listen", address, "--session", "new", "--session-reply-bytes", "0"},
+		{"--listen", address, "--session", "../keys"}, {"--listen", address, "--session", "new", "--config", "unused"},
+		{"--listen", address, "--session", "new", "--passphrase"}, {"--listen", address}, {"--listen", address, "--session", "owned"},
+	} {
+		root := newRoot()
+		root.SetArgs(append([]string{"cli", "--api-key-env", variable, "test"}, args...))
+		root.SetIn(strings.NewReader(""))
+		root.SetOut(io.Discard)
+		root.SetErr(io.Discard)
+		if err := root.ExecuteContext(t.Context()); err == nil || strings.Contains(err.Error(), "synthetic-listener-key") {
+			t.Fatalf("unexpected connection result for %v", args)
+		}
+	}
+
+	if requests.Load() != 1 {
+		t.Fatal("unexpected listener request count")
 	}
 }
 

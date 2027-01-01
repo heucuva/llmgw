@@ -1,0 +1,169 @@
+package gateway
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/heucuva/llmgw/internal/apikey"
+)
+
+const (
+	scopeChat            = "chat"
+	scopeEmbeddings      = "embeddings"
+	scopeModels          = "models:read"
+	scopeAgentCardsRead  = "agent-cards:read"
+	scopeStatus          = "status:read"
+	scopeHealth          = "health:read"
+	scopeProgress        = "progress:read"
+	scopeCache           = "cache:read"
+	scopeKeys            = "keys:read"
+	scopeRun             = "workflows:run"
+	scopeWrite           = "workflows:write"
+	scopeApprove         = "approvals:decide"
+	scopeSessionRead     = "sessions:read"
+	scopeSessionWrite    = "sessions:write"
+	scopeSessionShare    = "sessions:share"
+	scopeSessionDetach   = "sessions:detach"
+	scopeSessionTransfer = "sessions:transfer"
+	scopeSessionDelegate = "sessions:delegate"
+	scopeMemoryRead      = "memory:read"
+	scopeMemoryWrite     = "memory:write"
+	scopeReminderRead    = "reminders:read"
+	scopeReminderWrite   = "reminders:write"
+	scopeAttachmentRead  = "attachments:read"
+	scopeAttachmentWrite = "attachments:write"
+	scopeControlRead     = "control:read"
+	scopeWebChatLogin    = "webchat:login"
+	scopeToolsRead       = "tools:read"
+	scopeToolsInvoke     = "tools:invoke"
+	scopeMCPRead         = "mcp:read"
+	scopeResearchRead    = "research:read"
+	scopeNotifyPair      = "notifications:pair"
+	scopeNotifySend      = "notifications:send"
+)
+
+type ListenerAccess struct {
+	ShareApproval *ShareApprovalPolicy     `json:"share_approval,omitempty"`
+	Users         map[string][]string      `json:"users"`
+	Limits        map[string]ListenerLimit `json:"limits,omitempty"`
+}
+
+type listenerPermissions map[string]*listenerGrant
+
+func (access ListenerAccess) InferenceLimitCoverage() (limited, total int) {
+	for username, scopes := range access.Users {
+		for _, scope := range scopes {
+			if scope == scopeChat || scope == scopeEmbeddings {
+				total++
+				if _, ok := access.Limits[username]; ok {
+					limited++
+				}
+
+				break
+			}
+		}
+	}
+
+	return limited, total
+}
+
+func (config Config) listenerPermissions() (listenerPermissions, error) {
+	if config.ListenerAccess == nil {
+		return nil, nil
+	}
+
+	if config.APIKeys == nil {
+		return nil, errors.New("listener_access requires api_keys")
+	}
+
+	permissions := make(listenerPermissions, len(config.ListenerAccess.Users))
+	for username, scopes := range config.ListenerAccess.Users {
+		if !apikey.ValidName(username) {
+			return nil, errors.New("listener_access.users requires valid listener usernames")
+		}
+
+		grants := make(map[string]bool, len(scopes))
+		for _, scope := range scopes {
+			switch scope {
+			case scopeChat, scopeEmbeddings, scopeModels, scopeStatus, scopeProgress, scopeCache, scopeKeys, scopeRun, scopeWrite, scopeApprove,
+				scopeSessionRead, scopeSessionWrite, scopeSessionShare, scopeSessionDetach, scopeSessionTransfer, scopeSessionDelegate,
+				scopeMemoryRead, scopeMemoryWrite, scopeReminderRead, scopeReminderWrite, scopeAttachmentRead, scopeAttachmentWrite,
+				scopeControlRead, scopeWebChatLogin, scopeToolsRead, scopeToolsInvoke, scopeMCPRead, scopeAgentCardsRead, scopeResearchRead,
+				scopeNotifyPair, scopeNotifySend, scopeHealth:
+			default:
+				return nil, fmt.Errorf("listener_access.users.%s: unknown scope %q", username, scope)
+			}
+
+			if grants[scope] {
+				return nil, fmt.Errorf("listener_access.users.%s: duplicate scope %q", username, scope)
+			}
+
+			grants[scope] = true
+		}
+
+		permissions[username] = &listenerGrant{scopes: grants}
+	}
+
+	for username, limit := range config.ListenerAccess.Limits {
+		grant := permissions[username]
+		if grant == nil || !grant.scopes[scopeChat] && !grant.scopes[scopeEmbeddings] || limit.Requests < 1 || limit.Window <= 0 {
+			return nil, errors.New("listener_access.limits requires an inference user with positive requests and window")
+		}
+
+		grant.limit = limit
+	}
+
+	if policy := config.ListenerAccess.ShareApproval; policy != nil {
+		if policy.TTL <= 0 || policy.MaxPending < 1 {
+			return nil, errors.New("listener_access.share_approval requires positive ttl and max_pending")
+		}
+
+		for _, grant := range permissions {
+			if grant.scopes[scopeApprove] {
+				return permissions, nil
+			}
+		}
+
+		return nil, errors.New("listener_access.share_approval requires an approvals:decide user")
+	}
+
+	return permissions, nil
+}
+
+func (permissions listenerPermissions) allows(username, scope string) bool {
+	return permissions == nil || permissions[username] != nil && permissions[username].scopes[scope]
+}
+
+func (permissions listenerPermissions) permitsChat(username string, headers http.Header) bool {
+	if !permissions.allows(username, scopeRun) {
+		return directInferenceHeaders(headers)
+	}
+
+	return headers.Get(WorkflowHeader) != createWorkflow || permissions.allows(username, scopeWrite)
+}
+
+func (permissions listenerPermissions) require(scope string, next http.HandlerFunc) http.HandlerFunc {
+	if permissions == nil {
+		return next
+	}
+
+	return func(out http.ResponseWriter, req *http.Request) {
+		entry, _ := req.Context().Value(identityKey{}).(apikey.Entry)
+		if entry.ID == "" || !permissions.allows(entry.Username, scope) || scope == scopeChat && !permissions.permitsChat(entry.Username, req.Header) {
+			listenerError(out, req, http.StatusForbidden, "listener permission denied")
+			return
+		}
+
+		if scope == scopeChat || scope == scopeEmbeddings {
+			if delay := permissions[entry.Username].admit(time.Now()); delay > 0 {
+				retryAfterLimit(out, delay)
+				listenerError(out, req, http.StatusTooManyRequests, "listener request limit reached")
+				return
+			}
+		}
+
+		next(out, req)
+	}
+}

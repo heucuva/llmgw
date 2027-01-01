@@ -96,13 +96,139 @@ func TestSetupWorkflow(t *testing.T) {
 	}
 
 	answers = []map[string]string{{"id": "action", "value": "edit"}, {"id": "mode", "value": "full"}}
-	if models := readPrompt(request(key, version, http.StatusOK)); models.Stage != "models" {
+	models := readPrompt(request(key, version, http.StatusOK))
+	if models.Stage != "models" {
 		t.Fatal("full setup should begin with the model stage")
 	}
 
+	choices := make(map[string]string)
+	for _, option := range models.ChoiceButtons {
+		choices[option.Value] = option.Label
+	}
+
+	for source, name := range map[string]string{
+		"lmstudio": "LM Studio", "llamacpp": "llama.cpp", "vllm": "vLLM", "sglang": "SGLang",
+		"groq": "Groq", "together": "Together AI", "fireworks": "Fireworks AI", "openrouter": "OpenRouter",
+		"xai": "xAI (deprecated Chat)", "deepseek": "DeepSeek", "mistral": "Mistral AI", "azure": "Azure OpenAI",
+		"bedrock": "Amazon Bedrock", "vertex": "Google Vertex AI",
+	} {
+		if choices[source] != name {
+			t.Fatalf("missing web preset %s", name)
+		}
+	}
+
+	answers = append(answers, map[string]string{"id": "source", "value": "vllm"}, map[string]string{"id": "name", "value": "local-chat"})
+	if prompt := request(key, version, http.StatusOK); !strings.Contains(prompt.Body.String(), "http://127.0.0.1:8000/v1") {
+		t.Fatal("web setup did not offer the vLLM endpoint")
+	}
+
+	answers = answers[:2]
 	answers = append(answers, map[string]string{"id": "source", "value": "custom"}, map[string]string{"id": "name", "value": "other"})
 	if settings := request(key, version, http.StatusOK); !strings.Contains(settings.Body.String(), `"stage":"models"`) {
 		t.Fatal("conditional provider questions should stay in the model stage")
+	}
+
+	t.Setenv("TOGETHER_API_KEY", "fixture-not-for-display")
+	answers = []map[string]string{
+		{"id": "action", "value": "new"}, {"id": "mode", "value": "quick"},
+		{"id": "source", "value": "together"}, {"id": "name", "value": "hosted"}, {"id": "model", "value": "org/example"},
+	}
+	if prompt := request(key, version, http.StatusOK); !strings.Contains(prompt.Body.String(), "TOGETHER_API_KEY") || strings.Contains(prompt.Body.String(), "fixture-not-for-display") {
+		t.Fatal("expected only the Together key environment name")
+	}
+
+	answers = append(answers, map[string]string{"id": "key", "value": "TOGETHER_API_KEY"})
+	approval := readPrompt(request(key, version, http.StatusOK))
+	if approval.ID != "remote" || approval.Default != "no" || len(approval.Destinations) != 1 ||
+		approval.Destinations[0].Name != "hosted" || approval.Destinations[0].Endpoint != "https://api.together.ai/v1" {
+		t.Fatalf("unexpected hosted remote prompt: %+v", approval)
+	}
+
+	answers = []map[string]string{
+		{"id": "action", "value": "new"}, {"id": "mode", "value": "quick"},
+		{"id": "source", "value": "openrouter"}, {"id": "name", "value": "routed"}, {"id": "model", "value": "org/example"},
+		{"id": "openrouter-provider", "value": "deepinfra/turbo"}, {"id": "key", "value": "OPENROUTER_API_KEY"},
+	}
+	approval = readPrompt(request(key, version, http.StatusOK))
+	if approval.ID != "remote" || approval.Default != "no" || len(approval.Destinations) != 1 ||
+		approval.Destinations[0].Name != "routed (org/example via deepinfra/turbo)" || approval.Destinations[0].Endpoint != "https://openrouter.ai/api/v1" {
+		t.Fatalf("unexpected OpenRouter approval prompt: %+v", approval)
+	}
+
+	answers = []map[string]string{
+		{"id": "action", "value": "new"}, {"id": "mode", "value": "quick"},
+		{"id": "source", "value": "azure"}, {"id": "name", "value": "azure"},
+	}
+	hosts := readPrompt(request(key, version, http.StatusOK))
+	if hosts.ID != "azure-host" || hosts.Default != "cancel" || len(hosts.ChoiceButtons) != 3 ||
+		hosts.ChoiceButtons[0].Value != "openai.azure.com" || hosts.ChoiceButtons[1].Value != "services.ai.azure.com" {
+		t.Fatalf("unexpected Azure hosts: %+v", hosts)
+	}
+
+	answers = append(answers,
+		map[string]string{"id": "azure-host", "value": "services.ai.azure.com"},
+		map[string]string{"id": "azure-resource", "value": "my-resource"},
+		map[string]string{"id": "model", "value": "Chat-Prod.2"})
+	apis := readPrompt(request(key, version, http.StatusOK))
+	if apis.ID != "azure-apis" || apis.Default != "chat" || len(apis.ChoiceButtons) != 3 {
+		t.Fatalf("unexpected Azure API choices: %+v", apis)
+	}
+
+	answers = append(answers,
+		map[string]string{"id": "azure-apis", "value": "both"},
+		map[string]string{"id": "key", "value": "AZURE_OPENAI_API_KEY"})
+	approval = readPrompt(request(key, version, http.StatusOK))
+	if approval.ID != "remote" || approval.Default != "no" || len(approval.Destinations) != 1 ||
+		approval.Destinations[0].Name != "azure (deployment: Chat-Prod.2; APIs: chat/completions, responses)" ||
+		approval.Destinations[0].Endpoint != "https://my-resource.services.ai.azure.com/openai/v1" {
+		t.Fatalf("unexpected Azure approval: %+v", approval)
+	}
+
+	answers = []map[string]string{
+		{"id": "action", "value": "new"}, {"id": "mode", "value": "quick"},
+		{"id": "source", "value": "bedrock"}, {"id": "name", "value": "bedrock"},
+	}
+	regions := readPrompt(request(key, version, http.StatusOK))
+	if regions.ID != "bedrock-region" || regions.Default != "cancel" {
+		t.Fatal("expected explicit Bedrock source region selection")
+	}
+
+	answers = append(answers,
+		map[string]string{"id": "bedrock-region", "value": "eu-west-1"},
+		map[string]string{"id": "model", "value": "eu.amazon.nova-pro-v1:0"},
+		map[string]string{"id": "bedrock-apis", "value": "responses"},
+		map[string]string{"id": "key", "value": "AWS_BEARER_TOKEN_BEDROCK"})
+	approval = readPrompt(request(key, version, http.StatusOK))
+	if approval.ID != "remote" || approval.Default != "no" || len(approval.Destinations) != 1 ||
+		approval.Destinations[0].Endpoint != "https://bedrock-runtime.eu-west-1.amazonaws.com" ||
+		approval.Destinations[0].Name != "bedrock (model: eu.amazon.nova-pro-v1:0; APIs: responses) - EU profile: AWS may route across regions" {
+		t.Fatalf("unexpected Bedrock approval: %+v", approval)
+	}
+
+	t.Setenv("GOOGLE_OAUTH_ACCESS_TOKEN", "fixture-not-for-display")
+	answers = []map[string]string{
+		{"id": "action", "value": "new"}, {"id": "mode", "value": "quick"},
+		{"id": "source", "value": "vertex"}, {"id": "name", "value": "vertex"}, {"id": "vertex-project", "value": "test-project"},
+	}
+	locations := readPrompt(request(key, version, http.StatusOK))
+	if locations.ID != "vertex-location" || locations.Default != "cancel" {
+		t.Fatal("expected explicit Vertex location selection")
+	}
+
+	answers = append(answers,
+		map[string]string{"id": "vertex-location", "value": "global"},
+		map[string]string{"id": "model", "value": "gemini-2.5-flash"},
+		map[string]string{"id": "vertex-apis", "value": "chat"})
+	if prompt := request(key, version, http.StatusOK); !strings.Contains(prompt.Body.String(), "GOOGLE_OAUTH_ACCESS_TOKEN") || strings.Contains(prompt.Body.String(), "fixture-not-for-display") {
+		t.Fatal("expected only the Vertex access token environment name")
+	}
+
+	answers = append(answers, map[string]string{"id": "key", "value": "GOOGLE_OAUTH_ACCESS_TOKEN"})
+	approval = readPrompt(request(key, version, http.StatusOK))
+	if approval.ID != "remote" || approval.Default != "no" || len(approval.Destinations) != 1 ||
+		approval.Destinations[0].Endpoint != "https://aiplatform.googleapis.com/v1/projects/test-project/locations/global/publishers/google" ||
+		approval.Destinations[0].Name != "vertex (model: gemini-2.5-flash; APIs: chat/completions) - Global: Google may route worldwide" {
+		t.Fatalf("unexpected Vertex approval: %+v", approval)
 	}
 
 	answers = []map[string]string{

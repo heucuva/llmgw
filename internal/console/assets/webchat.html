@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>llmgw | WebChat</title>
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/webchat.css">
+  <script type="module" src="/webchat.js"></script>
+</head>
+<body>
+  <header>
+    <button id="toggle" class="mobile" aria-label="Conversations" aria-expanded="false" aria-controls="sidebar" title="Conversations" hidden><i data-lucide="layers"></i></button>
+    <div class="brand"><span class="mark" aria-hidden="true"><b></b><b></b><b></b></span>llmgw<span>WebChat</span></div>
+    <div id="theme" role="radiogroup" aria-label="Theme">
+      <label title="System"><input type="radio" name="theme" value="system" aria-label="System" checked><i data-lucide="monitor" aria-hidden="true"></i></label>
+      <label title="Light"><input type="radio" name="theme" value="light" aria-label="Light"><i data-lucide="sun" aria-hidden="true"></i></label>
+      <label title="Dark"><input type="radio" name="theme" value="dark" aria-label="Dark"><i data-lucide="moon" aria-hidden="true"></i></label>
+    </div>
+    <button id="logout" title="Sign out" aria-label="Sign out" hidden><i data-lucide="log-out"></i></button>
+  </header>
+  <main id="entry">
+    <form id="login" autocomplete="off">
+      <i data-lucide="key-round"></i>
+      <h1>Sign in to WebChat</h1>
+      <p id="address"></p>
+      <label for="code">One-time code</label>
+      <input id="code" type="password" required autocomplete="off" spellcheck="false" autocapitalize="none">
+      <button class="primary" type="submit">Sign in <i data-lucide="arrow-right"></i></button>
+      <p id="login-error" role="alert"></p>
+    </form>
+  </main>
+  <main id="workspace" hidden>
+    <aside id="sidebar" aria-label="Conversation navigation">
+      <button class="primary" id="new"><i data-lucide="plus"></i>New conversation</button>
+      <form id="find" role="search">
+        <input type="search" aria-label="Search conversations" id="query" placeholder="Search conversations" autocomplete="off">
+        <button aria-label="Search" title="Search"><i data-lucide="search"></i></button>
+      </form>
+      <h2>Conversations</h2>
+      <nav id="list" aria-label="Conversations"></nav>
+      <p id="list-error" class="error" role="alert"></p>
+    </aside>
+    <section id="chat" aria-label="Selected conversation">
+      <div class="toolbar">
+        <div><h1 id="title">Private chat</h1><p id="detail"></p></div>
+        <button id="refresh" aria-label="Refresh" title="Refresh"><i data-lucide="refresh-cw"></i></button>
+      </div>
+      <div id="messages" role="log" tabindex="0" aria-label="Messages"></div>
+      <div id="empty"><i data-lucide="message-square"></i><h2 id="empty-title">No conversation selected</h2>
+        <button id="start"><i data-lucide="plus"></i>New conversation</button>
+      </div>
+      <footer>
+        <p id="notice" role="status"></p>
+        <form id="composer" hidden>
+          <textarea id="prompt" rows="3" aria-label="Message" placeholder="Message" required></textarea>
+          <div class="actions">
+            <button id="save" type="button" title="Save draft" aria-label="Save draft"><i data-lucide="save"></i></button>
+            <button id="restore" type="button" title="Load saved draft" aria-label="Load saved draft"><i data-lucide="rotate-cw"></i></button>
+            <button id="discard" type="button" title="Delete saved draft" aria-label="Delete saved draft" hidden><i data-lucide="trash-2"></i></button>
+            <span id="draft-state"></span>
+            <button id="stop" type="button" aria-label="Stop waiting" title="Stop waiting" hidden><i data-lucide="square"></i></button>
+            <button id="send" class="primary" aria-label="Send" title="Send"><i data-lucide="arrow-up"></i></button>
+          </div>
+        </form>
+      </footer>
+    </section>
+  </main>
+  <dialog id="create" aria-labelledby="new-title">
+    <form id="new-form">
+      <h2 id="new-title">New conversation</h2>
+      <label for="name">Title (optional)</label>
+      <input id="name" autocomplete="off" autofocus>
+      <div class="actions"><button type="button" id="back">Cancel</button><button class="primary">Create</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

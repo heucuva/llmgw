@@ -223,5 +223,14 @@ func (activity *requestLog) stopReply(policy ReadLoopPolicy) string {
 		return policy.ActionStopReply
 	}
 
-	return strings.NewReplacer("{rule}", denial.rule, "{limit}", strconv.Itoa(denial.limit)).Replace(policy.StopReply)
+	matches := denial.matches
+	if matches != "" {
+		matches = " " + matches
+	}
+
+	return strings.NewReplacer(
+		"{rule}", denial.rule,
+		"{limit}", strconv.Itoa(denial.limit),
+		"{matches}", matches,
+	).Replace(policy.StopReply)
 }

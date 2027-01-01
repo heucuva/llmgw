@@ -658,7 +658,8 @@ func TestCustomClassificationRoute(t *testing.T) {
 
 		calls.Add(1)
 		if body.ResponseFormat != nil {
-			if !strings.Contains(string(body.ResponseFormat), `"coding"`) || body.Messages[0].Content != "Choose a label." {
+			if !strings.Contains(string(body.ResponseFormat), `"coding"`) || !strings.HasPrefix(body.Messages[0].Content, "Choose a label.\n") ||
+				!strings.Contains(body.Messages[0].Content, workflowLabel+listWorkflow) {
 				t.Error("primary and retry classifiers need the same custom instructions and schema")
 			}
 

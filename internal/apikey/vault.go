@@ -409,6 +409,38 @@ func (store *Store) WorkflowCipher() (cipher.AEAD, error) {
 	return store.deriveCipher("llmgw/workflow-history/v1")
 }
 
+func (store *Store) WorkflowDefinitions(write bool, visit func([]byte) ([]byte, error)) error {
+	const purpose = "llmgw/workflow-definitions/v1"
+	return store.config.locked(write, func() error {
+		box, err := store.deriveCipher(purpose)
+		if err != nil {
+			return err
+		}
+
+		path := store.config.Vault + ".workflows"
+		sealed, err := os.ReadFile(path)
+		var plain []byte
+		if err == nil {
+			plain, err = box.Open(nil, nil, sealed, []byte(purpose))
+			if err != nil {
+				return errors.New("cannot authenticate workflow definitions")
+			}
+
+			defer clear(plain)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+
+		next, err := visit(plain)
+		if err != nil || !write {
+			return err
+		}
+
+		defer clear(next)
+		return store.config.atomicWrite(path, box.Seal(nil, nil, next, []byte(purpose)), true)
+	})
+}
+
 func (store *Store) deriveCipher(purpose string) (cipher.AEAD, error) {
 	key, err := store.key.Open()
 	if err != nil {

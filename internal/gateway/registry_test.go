@@ -777,6 +777,7 @@ func TestWorkflowSelectionAndCache(t *testing.T) {
 		}
 	}, func(config *Config) {
 		config.Router = WorkflowRouting{
+			Default:        legacyRouting,
 			CacheWorkloads: new(true), MaxActivePerKey: 1, Selectable: []string{"summary"},
 			Rules: []decision.Rule[string]{{When: `text startsWith "summarize"`, Then: "summary"}},
 		}

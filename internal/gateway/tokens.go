@@ -102,7 +102,7 @@ func (gateway *router) preflight(ctx context.Context, selected *reservation, nee
 		taskProgress(ctx).report(progressStage{Stage: "checking_input", Pool: selected.worker.Pool})
 		request := generationRequest{api: selected.facts.API, body: maps.Clone(body)}
 		if history == nil {
-			request.reads = gateway.readLoop.direct(request.api, request.body)
+			request.reads = gateway.directReads(request.api, needs.identity, request.body)
 		}
 
 		status, err := request.prepare(ctx, selected.worker, needs.effort, history)

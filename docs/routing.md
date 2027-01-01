@@ -11,7 +11,9 @@ rules. With no concrete pool, llmgw makes three decisions:
 
 1. **Classify the work.** Unless a fixed route, rule or enabled replay cache
   supplies the workload, a local classifier reads a [text sample](#classifier-input)
-  and returns an enabled workload label. Built-in Chat's **Automatic** option
+  and returns an enabled workload label or an active [workflow handoff](workflows.md#workflows-in-chat).
+  A workload normally stays in `chat`; a named handoff runs the selected workflow.
+  Built-in Chat's **Automatic** option
   requests `route: classifier`, so a workload rule or a cached label cannot
   replace that decision. By default, a separate decision identifies the
   [task category](#task-categories). Neither decision can name a provider.

@@ -20,17 +20,18 @@ type fileSpan struct {
 }
 
 type readSequence struct {
-	File  string `json:"file"`
-	Start int    `json:"start"`
-	End   int    `json:"end"`
-	Pages int    `json:"pages"`
+	File    string      `json:"file"`
+	Start   int         `json:"start"`
+	End     int         `json:"end"`
+	Pages   int         `json:"pages"`
+	Buckets readBuckets `json:"buckets,omitempty"`
 }
 
 func (policy ReadLoopPolicy) pageNotice() string {
 	return strings.ReplaceAll(policy.PageMessage, "{limit}", strconv.Itoa(*policy.MaxSequential))
 }
 
-func (sequence *readSequence) advance(policy ReadLoopPolicy, span fileSpan) string {
+func (sequence *readSequence) advance(policy ReadLoopPolicy, span fileSpan, second int64) string {
 	if *policy.MaxSequential == 0 || span.Path == "" || span.End-span.Start >= policy.PageLines {
 		*sequence = readSequence{}
 		return ""
@@ -38,16 +39,17 @@ func (sequence *readSequence) advance(policy ReadLoopPolicy, span fileSpan) stri
 
 	digest := sha256.Sum256([]byte(span.Path))
 	file := hex.EncodeToString(digest[:])
-	pages := 1
 	if file == sequence.File && span.Start > sequence.Start && span.Start-1 <= sequence.End && span.End > sequence.End {
 		if sequence.Pages >= *policy.MaxSequential {
 			return policy.pageNotice()
 		}
-
-		pages += sequence.Pages
+	} else {
+		*sequence = readSequence{File: file}
 	}
 
-	*sequence = readSequence{File: file, Start: span.Start, End: span.End, Pages: pages}
+	sequence.Start, sequence.End = span.Start, span.End
+	sequence.Pages++
+	sequence.Buckets.record(second, "")
 	return ""
 }
 

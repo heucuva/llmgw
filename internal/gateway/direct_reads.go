@@ -2,17 +2,20 @@ package gateway
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
 	"slices"
 	"strings"
+	"time"
 )
 
 type directReads struct {
 	policy   ReadLoopPolicy
 	reader   fileReader
 	window   readWindow
+	timeline *readTimeline
 	api      string
 	limit    int
 	held     bytes.Buffer
@@ -28,7 +31,61 @@ type callParts struct {
 	args strings.Builder
 }
 
-func (policy ReadLoopPolicy) direct(api string, body map[string]json.RawMessage) *directReads {
+type readTimeline struct {
+	history *classificationHistory
+	prefix  historyKey
+}
+
+func (gateway *router) readTimeline(api, identity string) *readTimeline {
+	return &readTimeline{history: gateway.historyFor(identity), prefix: sha256.Sum256([]byte(api))}
+}
+
+func (timeline *readTimeline) batch(calls []functionCall) historyKey {
+	digest := sha256.New()
+	digest.Write(timeline.prefix[:])
+	for _, call := range calls {
+		io.WriteString(digest, call.ID)
+		io.WriteString(digest, readFingerprint(call))
+	}
+
+	digest.Sum(timeline.prefix[:0])
+	return timeline.prefix
+}
+
+func (timeline *readTimeline) seconds(turns []planTurn, start int, now int64) []int64 {
+	if start > 0 {
+		timeline.prefix = sha256.Sum256(planJSON([]any{timeline.prefix, userRequest(turnText(turns[start-1]))}))
+	}
+
+	keys := make([]historyKey, len(turns)-start)
+	last := -1
+	for index, turn := range turns[start:] {
+		if turn.Role == "assistant" && len(turn.ToolCalls) != 0 {
+			keys[index] = timeline.batch(turn.ToolCalls)
+			last = index
+		}
+	}
+
+	if last < 0 {
+		return nil
+	}
+
+	return timeline.history.readSeconds(keys[:last+1], now)
+}
+
+func (timeline *readTimeline) issued(calls []functionCall, second int64) {
+	if timeline == nil || len(calls) == 0 {
+		return
+	}
+
+	key := timeline.batch(calls)
+	timeline.history.mu.Lock()
+	defer timeline.history.mu.Unlock()
+	timeline.history.rememberReadLocked(key, second)
+}
+
+func (gateway *router) directReads(api, identity string, body map[string]json.RawMessage) *directReads {
+	policy := gateway.readLoop
 	names := policy.activeTools()
 	if len(names) == 0 || string(body["tool_choice"]) == `"none"` {
 		return nil
@@ -47,8 +104,9 @@ func (policy ReadLoopPolicy) direct(api string, body map[string]json.RawMessage)
 	}
 
 	turns, _ := plannerTurns(api, body)
-	window := policy.history(turns)
-	guard := &directReads{policy: policy, api: api, window: window}
+	timeline := gateway.readTimeline(api, identity)
+	window := policy.history(turns, timeline)
+	guard := &directReads{policy: policy, api: api, window: window, timeline: timeline}
 	if definitions, err := plannerTools(api, body["tools"]); err == nil && (body["n"] == nil || string(body["n"]) == "1") {
 		guard.reader = policy.reader(definitions, body["tool_choice"])
 	}
@@ -91,9 +149,10 @@ func (guard *directReads) filter(calls []functionCall, activity *requestLog) *pl
 	}
 
 	var allowed []functionCall
+	second := time.Now().Unix()
 	for _, item := range pending {
 		call := item.Call
-		if denial := guard.window.screen(guard.policy, call, &guard.window.Paging); denial.message != "" {
+		if denial := guard.window.screen(guard.policy, call, &guard.window.Paging, second); denial.message != "" {
 			activity.denyTool(guard.policy, call, denial)
 			continue
 		}
@@ -102,6 +161,10 @@ func (guard *directReads) filter(calls []functionCall, activity *requestLog) *pl
 	}
 
 	if !changed && len(allowed) == len(calls) {
+		if guard.complete {
+			guard.timeline.issued(allowed, second)
+		}
+
 		return nil
 	}
 
@@ -112,6 +175,7 @@ func (guard *directReads) filter(calls []functionCall, activity *requestLog) *pl
 		reply = textTurn("assistant", activity.stopReply(guard.policy))
 	}
 
+	guard.timeline.issued(reply.ToolCalls, second)
 	return &reply
 }
 

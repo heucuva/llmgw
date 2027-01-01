@@ -42,6 +42,7 @@ type conversation struct {
 	status    io.Writer
 	showRoute bool
 	showSetup bool
+	ui        *terminalUI
 }
 
 func (application *app) cli() *cobra.Command {
@@ -268,43 +269,38 @@ func (chat *conversation) writeHelpTable(width int, heading string, entries [][]
 
 func (chat *conversation) interactive(cmd *cobra.Command, input *os.File) error {
 	ctx := cmd.Context()
-	output := input
-	if status, ok := chat.status.(*os.File); ok {
-		output = status
-	}
-
-	terminalWidth := func() int {
-		width, _, _ := term.GetSize(int(output.Fd()))
-		return width
-	}
-
+	chat.ui = newTerminalUI(input, chat.status)
 	chat.showRoute = true
-	fmt.Fprintln(chat.status, "llmgw  | ", chat.baseURL, " | ", chat.api)
-	if err := chat.writeHelp(terminalWidth()); err != nil {
-		return err
+	commands := []string{"/help", "/new", "/exit"}
+	for _, command := range cmd.Root().Commands() {
+		if command.IsAvailableCommand() && chatManagementCommand(command.Name()) {
+			commands = append(commands, "/"+command.Name())
+		}
 	}
 
-	terminal := term.NewTerminal(struct {
-		io.Reader
-		io.Writer
-	}{input, chat.status}, "you > ")
-	fd := int(input.Fd())
-	readLine := func() (string, error) {
-		state, err := term.MakeRaw(fd)
-		if err != nil {
-			return "", err
+	plain := bufio.NewReader(input)
+	if chat.ui == nil {
+		fmt.Fprintln(chat.status, "llmgw  | ", chat.baseURL, " | ", chat.api)
+		if err := chat.writeHelp(0); err != nil {
+			return err
 		}
-
-		defer term.Restore(fd, state)
-		if width, height, err := term.GetSize(int(output.Fd())); err == nil {
-			terminal.SetSize(width, height)
-		}
-
-		return terminal.ReadLine()
 	}
+
 	for ctx.Err() == nil {
 		fmt.Fprintln(chat.status)
-		line, err := readLine()
+		var line string
+		var err error
+		var width int
+		if chat.ui != nil {
+			prompt := chat.prompt(commands)
+			line, err = chat.ui.read(ctx, prompt)
+			width = prompt.width
+		} else {
+			fmt.Fprint(chat.status, "you > ")
+			line, err = plain.ReadString('\n')
+			line = strings.TrimRight(line, "\r\n")
+		}
+
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
@@ -313,13 +309,13 @@ func (chat *conversation) interactive(cmd *cobra.Command, input *os.File) error 
 			return err
 		}
 
-		exit, err := chat.handleLine(cmd, line, terminalWidth())
+		exit, err := chat.handleLine(cmd, line, width)
 		if exit {
 			return nil
 		}
 
 		if err != nil {
-			fmt.Fprintln(chat.status, "error:", err)
+			fmt.Fprintln(chat.status, "error:", cleanText(err.Error()))
 		}
 	}
 
@@ -442,7 +438,9 @@ func (chat *conversation) ask(ctx context.Context, prompt string) error {
 	}
 
 	req.Header.Set("Content-Type", "application/json")
+	clearStatus := chat.waiting()
 	response, err := chat.send(req)
+	clearStatus()
 	if err != nil {
 		return err
 	}
@@ -459,21 +457,22 @@ func (chat *conversation) ask(ctx context.Context, prompt string) error {
 	if chat.showRoute {
 		workload := cleanText(response.Header.Get(gateway.WorkloadHeader))
 		route := workload
-		if category := cleanText(response.Header.Get(gateway.CategoryHeader)); category != "" {
-			if workflow := cleanText(response.Header.Get(gateway.WorkflowHeader)); workflow != "" {
-				category += ", " + workflow
-			}
-
-			route += " (" + category + ")"
+		category := cleanText(response.Header.Get(gateway.CategoryHeader))
+		workflow := cleanText(response.Header.Get(gateway.WorkflowHeader))
+		switch {
+		case workload == "":
+			route = workflow
+		case category != "" && workflow != "":
+			route += " (" + category + ", " + workflow + ")"
+		case category != "" || workflow != "":
+			route += " (" + category + workflow + ")"
 		}
 
 		if pool := cleanText(response.Header.Get(gateway.PoolHeader)); pool != "" && pool != workload {
 			route += " -> " + pool
 		}
 
-		fmt.Fprintf(chat.status, "assistant [%s -> %s]\n",
-			route,
-			cleanText(response.Header.Get(gateway.EndpointHeader)))
+		chat.writeRoute(route, cleanText(response.Header.Get(gateway.EndpointHeader)))
 	}
 
 	var answer strings.Builder

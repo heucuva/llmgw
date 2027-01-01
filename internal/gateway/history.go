@@ -65,6 +65,49 @@ type classificationHistory struct {
 	recent   []historyKey
 	capacity int
 	next     int
+	readAt   map[historyKey]int64
+	readKeys []historyKey
+}
+
+func (history *classificationHistory) readSeconds(keys []historyKey, now int64) []int64 {
+	seconds := make([]int64, len(keys))
+	history.mu.Lock()
+	defer history.mu.Unlock()
+	second := now
+	for index := len(keys) - 1; index >= 0; index-- {
+		if at, known := history.readAt[keys[index]]; known {
+			second = min(second, at)
+		}
+
+		seconds[index] = second
+	}
+
+	last := keys[len(keys)-1]
+	if _, known := history.readAt[last]; !known {
+		history.rememberReadLocked(last, now)
+	}
+
+	return seconds
+}
+
+func (history *classificationHistory) rememberReadLocked(key historyKey, second int64) {
+	if history.readAt == nil {
+		history.readAt = make(map[historyKey]int64)
+		if history.capacity == 0 {
+			history.capacity = maxClassificationPrefixes
+		}
+	}
+
+	if _, known := history.readAt[key]; !known {
+		if len(history.readKeys) >= history.capacity {
+			delete(history.readAt, history.readKeys[0])
+			history.readKeys = history.readKeys[1:]
+		}
+
+		history.readKeys = append(history.readKeys, key)
+	}
+
+	history.readAt[key] = second
 }
 
 type classificationRecord struct {
@@ -75,10 +118,11 @@ type classificationRecord struct {
 
 type classificationInput struct {
 	classificationRecord
-	key   historyKey
-	match historyKey
-	mode  string
-	text  string
+	choices *workflowChoices
+	key     historyKey
+	match   historyKey
+	mode    string
+	text    string
 }
 
 func (history *classificationHistory) lookup(key historyKey) (classificationRecord, bool) {

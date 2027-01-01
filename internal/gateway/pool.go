@@ -113,6 +113,7 @@ type quotaRetry struct {
 }
 
 type requirements struct {
+	choices           *workflowChoices
 	privateDelegation bool
 	workflow          string
 	workload          Workload

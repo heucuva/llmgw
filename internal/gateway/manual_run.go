@@ -16,6 +16,7 @@ import (
 )
 
 type manualRunKey struct{}
+type consoleChatKey struct{}
 type workflowInputsKey struct{}
 
 func WithWorkflowInputs(ctx context.Context, inputs map[string]string) context.Context {
@@ -45,7 +46,7 @@ func (handler *Handler) ServeConsoleChat(out http.ResponseWriter, req *http.Requ
 		return
 	}
 
-	ctx := context.WithValue(req.Context(), manualRunKey{}, &WorkflowResult{Name: chatWorkflow})
+	ctx := context.WithValue(req.Context(), consoleChatKey{}, true)
 	req.Header.Set(WorkflowHeader, chatWorkflow)
 	handler.generate(out, req.WithContext(ctx))
 }

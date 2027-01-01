@@ -179,7 +179,7 @@ func (gateway *router) startPlan(api string, body map[string]json.RawMessage, ow
 			Tools:      tools,
 			Options:    options,
 			Goal:       gateway.planning.preview(control.goal),
-			Reads:      gateway.readLoop.history(turns),
+			Reads:      gateway.readLoop.history(turns, gateway.readTimeline(api, owner)),
 			transcript: turns,
 		}
 	}

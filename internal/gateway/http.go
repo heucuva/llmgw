@@ -259,6 +259,7 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 	api.workers.stats.start = time.Now()
 	mux.HandleFunc("GET /v1/status", handler.serveStatus)
 	if options.Keys != nil {
+		mux.HandleFunc("PATCH /v1/workflows/{name}", handler.updatePersonalWorkflow)
 		mux.HandleFunc("GET "+progressPath, handler.serveProgress)
 		mux.HandleFunc("GET "+progressPath+"/{snapshot}", handler.serveRunSnapshot)
 		mux.HandleFunc("GET /v1/keys", api.listKeys)
@@ -415,12 +416,12 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	needs.direct = control.mode == directFlow
+	needs.direct = req.Header.Get(RunHeader) == directFlow
 	if err := gateway.selectWorkflow(req, api, body, task, &needs, &control); err != nil {
 		writeError(out, http.StatusBadRequest, err.Error())
 		return
 	}
-	planRequest := gateway.workers.planner != nil && !needs.direct && (control.workflow != "" || control.resumeID != "" ||
+	planRequest := control.workflow != "" || gateway.workers.planner != nil && needs.choices == nil && !needs.direct && (control.resumeID != "" ||
 		(gateway.planning.Mode == toolsMode && planningRequest(api, body)) ||
 		(gateway.planning.Mode == adaptiveMode && pendingHandoff(api, body)))
 	var selected reservation
@@ -463,6 +464,19 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 			return
 		}
 		defer release()
+		if needs.choices != nil && catalogWorkflow(control.workflow) {
+			activity.stage = "workflow"
+			turn, status, err := gateway.runCatalogWorkflow(ctx, entry, needs.choices, control.workflow, task, &activity)
+			if err != nil {
+				gateway.writeRouteError(&activity, status, err)
+				return
+			}
+
+			sendPlan(out, api, string(body["stream"]) == "true", turn)
+			return
+		}
+
+		needs.choices = nil
 		activity.stage = plannerPool
 		turn, status, err := gateway.plan(ctx, api, body, needs, &activity, control)
 		if status == http.StatusGone && control.resumeID == "" && *gateway.planning.RedeliverInterrupted && pendingHandoff(api, body) {
@@ -701,6 +715,10 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 
 	history := gateway.historyFor(needs.identity)
 	classifierInput := history.prepare(api, task)
+	if !activity.component && !needs.direct {
+		classifierInput.choices = needs.choices
+	}
+
 	needs.match = classifierInput.match
 	selected := reservation{facts: facts, queueAPI: queueFacts.API, prefix: classifierInput.key, workflow: needs.workflow}
 	if needs.targetPool != "" {
@@ -726,7 +744,7 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 	var classifier Endpoint
 	releaseClassifier := func() {}
 	activity.classifyInput = "rule"
-	cache := needs.identity != "" && gateway.registry != nil && *gateway.registry.CacheWorkloads
+	cache := needs.identity != "" && gateway.registry != nil && *gateway.registry.CacheWorkloads && classifierInput.choices == nil
 	if work == "" && !needs.classifierRoute && cache && classifierInput.mode == "replay" && classifierInput.facts == queueFacts && classifierInput.work != "" {
 		work = classifierInput.work
 		activity.classifyInput = "cached"
@@ -840,6 +858,25 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 		}
 	}
 
+	if choices := classifierInput.choices; err == nil && choices != nil && choices.selected != "" {
+		releaseClassifier()
+		name := choices.selected
+		if flow := gateway.registry.definitions[name]; flow != nil && flow.Steps[0].Type == directFlow {
+			selection, err := flow.resolveInputs(nil)
+			if err != nil {
+				return reservation{}, http.StatusInternalServerError, err
+			}
+
+			step := flow.Steps[0]
+			needs.choices = nil
+			needs.direct, needs.workflow, needs.workload = true, name, step.Workload
+			needs.targetPool, needs.classifierRoute = step.TargetPool(selection.pools), selection.classify
+			return gateway.assign(ctx, api, body, task, needs, activity)
+		}
+
+		return reservation{workflow: name}, 0, nil
+	}
+
 	var preference RoutePreference
 	if err == nil && routeTask {
 		input.Label = string(work)
@@ -883,15 +920,24 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 		if needs.workflow != "" {
 			workflow = needs.workflow
 		}
-	} else if !activity.component && gateway.workers.planner != nil && (gateway.planning.Mode == adaptiveMode || preference.Workflow != "") {
+	} else if !activity.component && (needs.choices != nil || gateway.workers.planner != nil && (gateway.planning.Mode == adaptiveMode || preference.Workflow != "")) {
+		if needs.choices != nil && preference.Workflow == "" {
+			preference.Workflow = needs.choices.chat
+		}
+
 		workflow = gateway.planning.workflow(work, task, body, preference.Workflow)
 		var definition *compiledWorkflow
 		if gateway.registry != nil {
-			if gateway.registry.disabled[workflow] {
+			if gateway.registry.disabled[workflow] || gateway.workers.planner == nil && gateway.registry.definitions[workflow] == nil {
 				workflow = directFlow
 			}
 
-			definition = gateway.registry.definitions[workflow]
+			if gateway.registry.definitions[workflow] != nil {
+				definition = gateway.activeWorkflow(workflow, gateway.clues(api, task, body, needs, false))
+				if definition == nil {
+					workflow = directFlow
+				}
+			}
 		}
 		if definition != nil && definition.Steps[0].Type == directFlow {
 			step := definition.Steps[0]

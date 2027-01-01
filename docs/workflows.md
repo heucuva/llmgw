@@ -20,6 +20,61 @@ enable it. Run `/setup` directly even when hidden, or use **Run setup**
 under **Workflows** after unhiding it. Browser commands can also be entered
 in an available Chat composer. These commands are handled locally.
 
+## Workflows in chat
+
+In VS Code, the CLI, or the console's Automatic chat, use the same conversation
+for questions and work. With [classifier routing](planning.md#workflow-selection),
+the gateway considers the latest user turn, not just the tools the client
+advertises. A question can stay in `chat` and a follow-up can start `agent`
+or a matching active workflow. Tool replies resume their original run.
+
+Ask which workflows you can run. The `list-workflows` workflow answers from
+the current catalog without asking an answering model to invent a list.
+It shows active, compatible global definitions in `router.selectable`, the
+available catalog operations, your own workflows and those shared with you.
+Automatic agent dispatch does not by itself grant explicit selection of `agent`.
+Local administrative workflows are never included.
+
+With a **named listener key**, describe a reusable workflow, then ask to save
+it. For example, describe how to turn meeting notes into decisions and action
+items, then ask the gateway to save that process as `minutes`. The
+`create-workflow` workflow uses user messages from this chat, not system
+instructions, assistant history or tool results. It asks a model for a name,
+description and sequential text steps. The gateway validates the result
+against `planner.max_components`, never overwrites an existing name, and
+returns the saved ID, for example `alice/minutes`. It is active and private.
+
+Ask for the workflow by its returned ID or send `X-LLMGW-Workflow: alice/minutes`
+on a fresh request. Each step gets the current user input and, after the first
+step, the previous result. Only the last result is returned. No client tools,
+shell access, model selection or permission changes are granted to the steps.
+Personal workflows use ordinary model pools and do not need a planner pool.
+Creation and execution can incur provider charges under your routing policy.
+
+### Sharing and activation
+
+Only the owner can change sharing or activation. Send a listener-authenticated
+`PATCH /v1/workflows/NAME` using the **unqualified** name. For example, in
+PowerShell with `$headers` containing the owner's listener authorization:
+
+```powershell
+$uri = 'http://127.0.0.1:8080/v1/workflows/minutes'
+Invoke-RestMethod -Method Patch -Uri $uri -Headers $headers -ContentType 'application/json' -Body '{"shared_with":["bob"]}'
+```
+
+`shared_with` replaces the recipient list. Use named users with an active key;
+`[]` revokes all shares. Recipients can run `alice/minutes` but cannot edit it
+or share it onward. Send `{"disabled":true}` to hide and stop new runs for
+everyone, including the owner, or `{"disabled":false}` to reactivate it.
+Omitted fields are unchanged. Sharing is never decided by a model.
+
+Definitions are encrypted in `<listener-vault>.workflows`, separate from the
+profile. Back up the file with its vault. Ownership and grants follow the exact
+listener **username** across keys, not the client-supplied `user` field. Avoid
+reassigning a username to someone else. Unassigned and unkeyed callers cannot
+create, run or share personal definitions. `router.personal: false` disables
+personal workflows, including creation, without deleting stored definitions.
+
 ## Inference workflow administration
 
 Sign in to the web console and open **Workflows > Inference**. No project
@@ -30,7 +85,7 @@ browser tab. Browser chats are not saved as manual runs.
 
 Built-in Chat shows an **Intelligence** selector with Automatic and the
 [tiers enrolled in the profile](planning.md#workflow-pools-and-inputs).
-Automatic classifies each message and routes by workload. A fixed tier
+Automatic classifies each message for workflow intent and workload. A fixed tier
 selects its pool directly, without a classifier call.
 Changing the tier affects the next message without dropping earlier turns.
 **New chat** resets it to Automatic. Custom workflows can also define select

@@ -19,11 +19,21 @@ additional charges. Check [status and logs](operations.md) when tuning them.
 
 The default guard checks client function calls in Chat Completions and
 Responses, including streams. It blocks the **third identical read or search**
-or the **41st read or search** since the last user prompt or apparent edit
-success. The total can be reached entirely by distinct calls. Only calls
+or the **41st read or search** in a rolling five-minute window by default.
+The total can be reached entirely by distinct calls. Only calls
 admitted for the client count. A merged read counts once. Blocked requests,
 cache hits and gateway-local `llmgw_search` and `llmgw_read` calls do not
 consume the client's read allowance or advance the paging sequence.
+
+`read_ttl` sets the window for `max_reads`, `max_identical` and each worker's
+`max_sequential`. Use a positive whole number of seconds, such as `30s` or
+`2m`. Reads are grouped by wall-clock second. With `read_ttl: 3s`, all reads
+in the `12:00:00` bucket stop counting at `12:00:03`, while those in
+`12:00:01` still count. New calls do not extend earlier buckets. A new user
+prompt or apparent edit success resets the read counts immediately.
+
+`read_ttl` is independent of `cache_ttl`, which controls file reuse. It does
+not replenish edit, command, background launch or correction allowances.
 
 ### Edits and commands
 
@@ -116,6 +126,7 @@ read_loop:
   enabled: true
   max_identical: 2
   max_reads: 40
+  read_ttl: 5m
   max_corrections: 1
   max_identical_edits: 1
   max_identical_commands: 1
@@ -141,8 +152,9 @@ least as large as each identical-action limit. Set `max_identical_edits: 0`
 to disable duplicate and unchanged edit checks, or `max_identical_commands: 0`
 to disable duplicate command checks. The background limit is independent.
 
-- **Planner enabled:** the planner and delegated workers share counters
-  stored with the encrypted handoff. A blocked call gets a local tool result
+- **Planner enabled:** the planner and delegated workers share total and
+  identical read counts. The encrypted handoff preserves bucket timestamps,
+  so time spent waiting for tool results counts toward expiry. A blocked call gets a local tool result
   telling the requesting model why it did not run. Only allowed calls reach the
   client. A local lookup or cache hit gives the model a result to use even
   when another call was blocked. Queued calls are screened before stopping.
@@ -151,11 +163,14 @@ to disable duplicate command checks. The background limit is independent.
   can involve multiple model calls and incur charges. Set `max_corrections: 0`
   to stop immediately on a fully blocked batch.
 - **Direct routing:** send the conversation's tool calls and results on each
-  request. The gateway reconstructs counts from that history, includes a
-  reminder when a limit is reached and screens the reply without an extra
-  generation. A fully blocked batch returns a normal stop reply. Omitted
-  history cannot be counted. Only requests declaring a monitored function
-  are inspected. `runtime.reply_bytes` bounds JSON and buffered tool events.
+  request. The gateway matches replayed tool batches to their original issue
+  times using bounded, in-memory history per listener key and API. Unknown
+  history, including after restart or eviction, is timed from first observation
+  or the next known batch, whichever is earlier. Omitted history cannot be
+  counted. The gateway includes a reminder when a limit is reached and screens
+  the reply without an extra generation. A fully blocked batch returns a normal
+  stop reply. Only requests declaring a monitored function are inspected.
+  `runtime.reply_bytes` bounds JSON and buffered tool events.
 
 `setup --read-loop JSON` updates the policy. `prefer_native: false` disables
 reader guidance, conversion, merging and reuse. `max_sequential: 0` disables only

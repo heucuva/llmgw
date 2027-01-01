@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/decision"
 	"github.com/heucuva/llmgw/internal/units"
 	"github.com/heucuva/llmgw/internal/workflow/inference"
@@ -24,6 +25,9 @@ const (
 	RunIDHeader         = "X-LLMGW-Run-ID"
 	agentWorkflow       = "agent"
 	chatWorkflow        = "chat"
+	classifyRouting     = "classify"
+	listWorkflow        = "list-workflows"
+	createWorkflow      = "create-workflow"
 	legacyRouting       = "legacy"
 	queryStage          = inference.Query
 	defaultQueuedTasks  = 100
@@ -34,6 +38,9 @@ type WorkflowRouting struct {
 	CacheWorkloads  *bool                     `json:"cache_workloads,omitempty"`
 	Enabled         *bool                     `json:"enabled,omitempty"`
 	Default         string                    `json:"default,omitempty"`
+	WorkflowPrompt  string                    `json:"workflow_prompt,omitempty"`
+	CreatePrompt    string                    `json:"create_prompt,omitempty"`
+	Personal        *bool                     `json:"personal,omitempty"`
 	Rules           []decision.Rule[string]   `json:"rules,omitzero"`
 	Workloads       []decision.Rule[Workload] `json:"workloads,omitzero"`
 	Selectable      []string                  `json:"selectable,omitzero"`
@@ -42,6 +49,7 @@ type WorkflowRouting struct {
 }
 
 type WorkflowDefinition struct {
+	Description        string                     `json:"description,omitempty"`
 	Inputs             map[string]inference.Input `json:"inputs,omitempty"`
 	Roles              []string                   `json:"roles,omitzero"`
 	ClientDelegation   *bool                      `json:"client_delegation,omitempty"`
@@ -105,7 +113,17 @@ func (config Config) workflowDefaults() (WorkflowRouting, map[string]WorkflowDef
 	if routing.CacheWorkloads == nil {
 		routing.CacheWorkloads = new(false)
 	}
-	routing.Default = cmp.Or(routing.Default, legacyRouting)
+	if routing.Personal == nil {
+		routing.Personal = new(true)
+	}
+
+	routing.WorkflowPrompt = cmp.Or(routing.WorkflowPrompt, defaultMessages.Router.WorkflowPrompt)
+	routing.CreatePrompt = cmp.Or(routing.CreatePrompt, defaultMessages.Router.CreatePrompt)
+	routing.Default = cmp.Or(routing.Default, classifyRouting)
+	if routing.Rules == nil && routing.Default == classifyRouting {
+		routing.Rules = []decision.Rule[string]{}
+	}
+
 	if routing.Rules == nil {
 		routing.Rules = []decision.Rule[string]{
 			{
@@ -290,6 +308,10 @@ func (definition WorkflowDefinition) compile(name string, policy PlannerPolicy) 
 
 func (config Config) registry() (*workflowRegistry, error) {
 	routing, definitions := config.workflowDefaults()
+	if !strings.Contains(routing.WorkflowPrompt, "{workflows}") || strings.TrimSpace(routing.CreatePrompt) == "" {
+		return nil, errors.New("router.workflow_prompt must include {workflows} and create_prompt must be nonblank")
+	}
+
 	if routing.MaxActivePerKey < 0 {
 		return nil, errors.New("router.max_active_per_key must be nonnegative")
 	}
@@ -301,7 +323,7 @@ func (config Config) registry() (*workflowRegistry, error) {
 	}
 	policy := config.Planner.withDefaults()
 	for name, definition := range definitions {
-		if !routeName.MatchString(name) || slices.Contains([]string{legacyRouting, directFlow, delegateFlow, parallelFlow, reviewFlow}, name) {
+		if !routeName.MatchString(name) || slices.Contains([]string{classifyRouting, listWorkflow, createWorkflow, legacyRouting, directFlow, delegateFlow, parallelFlow, reviewFlow}, name) {
 			return nil, fmt.Errorf("invalid or reserved workflow name %q", name)
 		}
 		if _, builtin := builtins[name]; definition.Deleted && (!builtin || !definition.Disabled || len(definition.Steps) != 0) {
@@ -318,7 +340,7 @@ func (config Config) registry() (*workflowRegistry, error) {
 		registry.definitions[name] = flow
 	}
 	validate := func(name string) error {
-		if _, known := definitions[name]; !known && name != directFlow && name != legacyRouting {
+		if _, known := definitions[name]; !known && name != directFlow && name != legacyRouting && name != classifyRouting {
 			return fmt.Errorf("unknown workflow %q", name)
 		}
 		return nil
@@ -338,6 +360,24 @@ func (config Config) registry() (*workflowRegistry, error) {
 		return nil, err
 	}
 	return registry, nil
+}
+
+func (gateway *router) activeWorkflow(name string, facts workflowFacts) *compiledWorkflow {
+	registry := gateway.registry
+	if registry == nil || !*registry.Enabled {
+		return nil
+	}
+
+	flow := registry.definitions[name]
+	if flow == nil || flow.ClientContract == "todo" && !slices.Contains(facts.Tools, flow.TodoTool) {
+		return nil
+	}
+
+	if flow.Steps[0].Type != directFlow && gateway.workers.planner == nil {
+		return nil
+	}
+
+	return flow
 }
 
 func (registry *workflowRegistry) admit(owner string) (func(), bool) {
@@ -394,15 +434,38 @@ func (gateway *router) selectWorkflow(req *http.Request, api string, body map[st
 
 	requested := req.Header.Values(WorkflowHeader)
 	continuation := control.resumeID != "" || pendingHandoff(api, body)
+	console, _ := req.Context().Value(consoleChatKey{}).(bool)
+	entry, _ := req.Context().Value(identityKey{}).(apikey.Entry)
+	facts := gateway.clues(api, task, body, needs, false)
+	unavailable := errors.New("workflow selection is unavailable or not permitted")
 	if len(requested) > 1 {
-		return errors.New("workflow selection is unavailable or not permitted")
+		return unavailable
 	}
 	if len(requested) == 1 {
 		name := requested[0]
 		run, _ := req.Context().Value(manualRunKey{}).(*WorkflowResult)
-		managed := run != nil && run.Name == name
-		if !*registry.Enabled || continuation || needs.direct || registry.definitions[name] == nil || !managed && !slices.Contains(registry.Selectable, name) {
-			return errors.New("workflow selection is unavailable or not permitted")
+		managed := run != nil && run.Name == name || console && name == chatWorkflow
+		if !*registry.Enabled || continuation || needs.direct {
+			return unavailable
+		}
+
+		if catalogWorkflow(name) {
+			if !workflowTurn(task, body) {
+				return unavailable
+			}
+
+			choices, err := gateway.workflowChoices(entry, facts)
+			if err != nil {
+				return unavailable
+			}
+
+			if _, ok := choices.labels[workflowLabel+name]; !ok {
+				return unavailable
+			}
+
+			needs.choices, control.workflow = choices, name
+		} else if registry.definitions[name] == nil || !managed && !slices.Contains(registry.Selectable, name) {
+			return unavailable
 		}
 	}
 
@@ -427,13 +490,13 @@ func (gateway *router) selectWorkflow(req *http.Request, api string, body map[st
 		}
 		needs.direct = true
 	}
-	if continuation || needs.direct {
+	if continuation || needs.direct || control.workflow != "" {
 		return nil
 	}
 
 	name := req.Header.Get(WorkflowHeader)
 	if name == "" {
-		matched, err := registry.route.Decide(gateway.clues(api, task, body, needs, false))
+		matched, err := registry.route.Decide(facts)
 		if err != nil {
 			return errors.New("workflow selection rule failed")
 		}
@@ -442,6 +505,21 @@ func (gateway *router) selectWorkflow(req *http.Request, api string, body map[st
 	if name == legacyRouting {
 		return nil
 	}
+	if name == classifyRouting {
+		if !workflowTurn(task, body) {
+			needs.direct = true
+			return nil
+		}
+
+		choices, err := gateway.workflowChoices(entry, facts)
+		if err != nil {
+			return errors.New("workflow catalog unavailable")
+		}
+
+		needs.choices = choices
+		return nil
+	}
+
 	definition := registry.definitions[name]
 	if definition == nil {
 		needs.direct = true
@@ -454,6 +532,17 @@ func (gateway *router) selectWorkflow(req *http.Request, api string, body map[st
 	}
 
 	control.pools = selection.pools
+	if console && selection.classify && registry.Default == classifyRouting && workflowTurn(task, body) {
+		choices, err := gateway.workflowChoices(entry, facts)
+		if err != nil {
+			return errors.New("workflow catalog unavailable")
+		}
+
+		control.pools = nil
+		needs.choices, needs.classifierRoute = choices, true
+		return nil
+	}
+
 	if step := definition.Steps[0]; step.Type == directFlow {
 		needs.direct, needs.workflow, needs.workload = true, name, step.Workload
 		needs.targetPool = step.TargetPool(selection.pools)

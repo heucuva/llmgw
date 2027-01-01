@@ -401,6 +401,7 @@ func TestPlannerGateway(t *testing.T) {
 			defer mock.Close()
 
 			config := workloadOnlyConfig()
+			config.Router.Default = legacyRouting
 			store := testVault(t, &config)
 			config.Model("classifier").BaseURL = mock.URL + "/classifier"
 			config.Model(DefaultName).BaseURL = mock.URL + "/worker"
@@ -1011,6 +1012,8 @@ func TestPlannerCheckpoint(t *testing.T) {
 	}))
 	defer provider.Close()
 	config := DefaultConfig()
+	config.Router.Default = legacyRouting
+	config.Model("classifier").BaseURL = provider.URL
 	store := testVault(t, &config)
 	config.Planner.SoftRounds = new(1)
 	config.PlannerCache = config.PlannerCache.WithDefaults()
@@ -1261,6 +1264,9 @@ func TestProviderOutputRecovery(t *testing.T) {
 	defer provider.Close()
 
 	config := DefaultConfig()
+	config.Router.Default = legacyRouting
+	config.Model("classifier").BaseURL = provider.URL
+	config.Model(DefaultName).BaseURL = provider.URL
 	store := testVault(t, &config)
 	config.Planner.OutputRecoveryPrompt = prompt
 	config.Planner.Compaction.Omission = marker
@@ -1495,6 +1501,9 @@ data: {"type":"response.completed","response":{"status":"completed","output":[{"
 	defer provider.Close()
 
 	config := DefaultConfig()
+	config.Router.Default = legacyRouting
+	config.Model("classifier").BaseURL = provider.URL
+	config.Model(DefaultName).BaseURL = provider.URL
 	store := testVault(t, &config)
 	config.Planner.SoftRounds = new(1)
 	config.PlannerCache = config.PlannerCache.WithDefaults()

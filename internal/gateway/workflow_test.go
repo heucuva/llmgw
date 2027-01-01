@@ -35,6 +35,7 @@ func adaptivePlannerHandler(t *testing.T, plannerAPI string, upstream http.Handl
 	server := httptest.NewServer(upstream)
 	t.Cleanup(server.Close)
 	config := workloadOnlyConfig()
+	config.Router.Default = legacyRouting
 	store := testVault(t, &config)
 	config.Model("classifier").BaseURL = server.URL + "/classify"
 	config.Model(DefaultName).BaseURL = server.URL + "/small"

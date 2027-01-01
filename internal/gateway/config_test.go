@@ -1119,6 +1119,10 @@ func TestExplicitProfile(t *testing.T) {
 	}
 
 	settings := loaded.ReadLoop
+	if settings.ReadTTL != defaultReadTTL {
+		t.Fatal("expanded profile lost the read window default")
+	}
+
 	if settings.ActionHistory != defaultActionHistory || settings.MaxIdenticalCommands == nil || *settings.MaxIdenticalCommands != defaultCommandAttempts ||
 		settings.MaxIdenticalEdits == nil || *settings.MaxIdenticalEdits != defaultEditAttempts || settings.MaxBackgroundStarts == nil || *settings.MaxBackgroundStarts != defaultBackgroundStarts ||
 		settings.EditFailure != defaultEditFailure || settings.ActionStopReply != defaultActionStop {

@@ -278,9 +278,26 @@ func (workers *pool) classify(ctx context.Context, worker Endpoint, input classi
 	}
 
 	rules := workers.rules
+	decision := rules.decisionPrompt
+	if input.choices != nil {
+		decision = input.choices.decision(decision)
+	}
+
 	var result struct{ Workload Workload }
-	if err := worker.classifierResult(ctx, rules.input(input.text, limits), rules.decisionSchema, &result, limits, workers.stats, activity); err != nil {
+	if err := worker.classifierResult(ctx, decision.input(input.text, limits), decision.decisionSchema, &result, limits, workers.stats, activity); err != nil {
 		return "", err
+	}
+
+	if input.choices != nil {
+		if _, ok := input.choices.labels[string(result.Workload)]; ok {
+			input.choices.selected = strings.TrimPrefix(string(result.Workload), workflowLabel)
+			return "", nil
+		}
+
+		if strings.HasPrefix(string(result.Workload), workflowLabel) {
+			input.choices = nil
+			return workers.classify(ctx, worker, input, facts, activity)
+		}
 	}
 
 	if !slices.Contains(rules.labels, result.Workload) {

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 const (
 	defaultIdenticalReads   = 2
 	defaultTotalReads       = 40
+	defaultReadTTL          = units.Duration(5 * time.Minute)
 	defaultCorrections      = 1
 	defaultMergeLines       = 400
 	defaultPageLines        = 100
@@ -45,6 +47,7 @@ type ReadLoopPolicy struct {
 	Enabled              *bool          `json:"enabled,omitempty"`
 	MaxIdentical         int            `json:"max_identical,omitempty"`
 	MaxReads             int            `json:"max_reads,omitempty"`
+	ReadTTL              units.Duration `json:"read_ttl,omitempty"`
 	MaxCorrections       *int           `json:"max_corrections,omitempty"`
 	ReadTools            []string       `json:"read_tools,omitempty"`
 	ShellTools           []string       `json:"shell_tools,omitempty"`
@@ -140,6 +143,7 @@ func (policy ReadLoopPolicy) withDefaults() ReadLoopPolicy {
 	policy.PageMessage = cmp.Or(policy.PageMessage, defaultMessages.ReadLoop.PageMessage)
 	policy.FileGuidance = cmp.Or(policy.FileGuidance, defaultMessages.ReadLoop.FileGuidance)
 	policy.MaxReads = cmp.Or(policy.MaxReads, defaultTotalReads)
+	policy.ReadTTL = cmp.Or(policy.ReadTTL, defaultReadTTL)
 	policy.RepeatMessage = cmp.Or(policy.RepeatMessage, defaultMessages.ReadLoop.RepeatMessage)
 	policy.TotalMessage = cmp.Or(policy.TotalMessage, defaultMessages.ReadLoop.TotalMessage)
 	policy.Guidance = cmp.Or(policy.Guidance, defaultReadGuidance)
@@ -163,6 +167,10 @@ func (policy ReadLoopPolicy) validate() error {
 
 	if policy.editFailure == nil || policy.editFailure.MatchString("") || strings.TrimSpace(policy.EditFailure) == "" {
 		return errors.New("read_loop.edit_failure must be a valid nonblank pattern that does not match empty input")
+	}
+
+	if policy.ReadTTL < units.Duration(time.Second) || time.Duration(policy.ReadTTL)%time.Second != 0 {
+		return errors.New("read_loop.read_ttl must be a positive whole number of seconds")
 	}
 
 	if *policy.CacheRanges < 0 || policy.CacheTTL < 0 {
@@ -211,11 +219,68 @@ func (policy ReadLoopPolicy) validate() error {
 type readWindow struct {
 	Total            int            `json:"total,omitempty"`
 	Seen             map[string]int `json:"seen,omitempty"`
+	Buckets          readBuckets    `json:"buckets,omitempty"`
 	Edits            actionHistory  `json:"edits,omitempty"`
 	Commands         actionHistory  `json:"commands,omitempty"`
 	BackgroundStarts int            `json:"background_starts,omitempty"`
 	Corrections      int            `json:"corrections,omitempty"`
 	Paging           readSequence   `json:"paging,omitzero"`
+}
+
+type readBucket struct {
+	Second int64          `json:"second"`
+	Count  int            `json:"count"`
+	Seen   map[string]int `json:"seen,omitempty"`
+}
+
+type readBuckets []readBucket
+
+func (buckets *readBuckets) record(second int64, key string) {
+	last := len(*buckets) - 1
+	if last < 0 || (*buckets)[last].Second < second {
+		*buckets = append(*buckets, readBucket{Second: second})
+		last++
+	}
+
+	bucket := &(*buckets)[last]
+	bucket.Count++
+	if key == "" {
+		return
+	}
+
+	if bucket.Seen == nil {
+		bucket.Seen = make(map[string]int)
+	}
+
+	bucket.Seen[key]++
+}
+
+func (buckets *readBuckets) expire(cutoff, second int64, total *int, seen map[string]int) {
+	if *total > 0 && len(*buckets) == 0 {
+		*buckets = readBuckets{{Second: second, Count: *total, Seen: maps.Clone(seen)}}
+	}
+
+	for len(*buckets) > 0 && (*buckets)[0].Second <= cutoff {
+		expired := (*buckets)[0]
+		(*buckets)[0] = readBucket{}
+		*buckets = (*buckets)[1:]
+		*total -= expired.Count
+		for key, count := range expired.Seen {
+			seen[key] -= count
+			if seen[key] == 0 {
+				delete(seen, key)
+			}
+		}
+	}
+}
+
+func (window *readWindow) expire(policy ReadLoopPolicy, second int64, paging *readSequence) {
+	cutoff := second - int64(time.Duration(policy.ReadTTL)/time.Second)
+	window.Buckets.expire(cutoff, second, &window.Total, window.Seen)
+	paging.Buckets.expire(cutoff, second, &paging.Pages, nil)
+	if paging.Pages == 0 {
+		*paging = readSequence{}
+	}
 }
 
 func (policy ReadLoopPolicy) activeTools() []string {
@@ -249,10 +314,10 @@ type toolDenial struct {
 }
 
 func (window *readWindow) check(policy ReadLoopPolicy, call functionCall) string {
-	return window.screen(policy, call, &window.Paging).message
+	return window.screen(policy, call, &window.Paging, time.Now().Unix()).message
 }
 
-func (window *readWindow) screen(policy ReadLoopPolicy, call functionCall, paging *readSequence) toolDenial {
+func (window *readWindow) screen(policy ReadLoopPolicy, call functionCall, paging *readSequence, second int64) toolDenial {
 	if len(policy.activeTools()) == 0 {
 		return toolDenial{}
 	}
@@ -272,6 +337,7 @@ func (window *readWindow) screen(policy ReadLoopPolicy, call functionCall, pagin
 		span, _ = nativeSpan(call)
 	}
 
+	window.expire(policy, second, paging)
 	if window.Total >= policy.MaxReads {
 		return toolDenial{message: policy.notice(true), rule: "max_reads", limit: policy.MaxReads}
 	}
@@ -281,7 +347,7 @@ func (window *readWindow) screen(policy ReadLoopPolicy, call functionCall, pagin
 		return toolDenial{message: policy.notice(false), rule: "max_identical", limit: policy.MaxIdentical}
 	}
 
-	if reason := paging.advance(policy, span); reason != "" {
+	if reason := paging.advance(policy, span, second); reason != "" {
 		return toolDenial{message: reason, rule: "max_sequential", limit: *policy.MaxSequential}
 	}
 
@@ -291,6 +357,7 @@ func (window *readWindow) screen(policy ReadLoopPolicy, call functionCall, pagin
 
 	window.Total++
 	window.Seen[key]++
+	window.Buckets.record(second, key)
 	return toolDenial{}
 }
 
@@ -317,7 +384,7 @@ func (window readWindow) exhausted(policy ReadLoopPolicy) bool {
 	return false
 }
 
-func (policy ReadLoopPolicy) history(turns []planTurn) readWindow {
+func (policy ReadLoopPolicy) history(turns []planTurn, timeline *readTimeline) readWindow {
 	var window readWindow
 	if len(policy.activeTools()) == 0 {
 		return window
@@ -328,12 +395,23 @@ func (policy ReadLoopPolicy) history(turns []planTurn) readWindow {
 		start--
 	}
 
+	now := time.Now().Unix()
+	var seconds []int64
+	if timeline != nil {
+		seconds = timeline.seconds(turns, start, now)
+	}
+
 	edits := make(map[string]bool)
-	for _, turn := range turns[start:] {
+	for index, turn := range turns[start:] {
 		switch turn.Role {
 		case "assistant":
+			second := now
+			if index < len(seconds) {
+				second = seconds[index]
+			}
+
 			for _, call := range turn.ToolCalls {
-				window.check(policy, call)
+				window.screen(policy, call, &window.Paging, second)
 				if call.ID != "" && matchesTool(policy.EditTools, call.Function.Name) {
 					edits[call.ID] = true
 				}
@@ -347,6 +425,7 @@ func (policy ReadLoopPolicy) history(turns []planTurn) readWindow {
 		}
 	}
 
+	window.expire(policy, now, &window.Paging)
 	return window
 }
 
@@ -366,6 +445,7 @@ func (plan *planState) toolResult(pending pendingCall, output json.RawMessage) {
 
 func (plan *planState) screenReads(policy ReadLoopPolicy, activity *requestLog) {
 	now := time.Now()
+	plan.Reads.expire(policy, now.Unix(), &plan.Reads.Paging)
 	cacheable := plan.cacheBatch(policy, now)
 	plan.Pending, _ = plan.reader.batch(policy, plan.Pending, activity)
 	allowed := plan.Pending[:0]
@@ -388,7 +468,7 @@ func (plan *planState) screenReads(policy ReadLoopPolicy, activity *requestLog) 
 			paging = &plan.Components[pending.Component].Paging
 		}
 
-		if denial := plan.Reads.screen(policy, pending.Call, paging); denial.message != "" {
+		if denial := plan.Reads.screen(policy, pending.Call, paging, now.Unix()); denial.message != "" {
 			activity.denyTool(policy, pending.Call, denial)
 			plan.toolResult(pending, planJSON(denial.message))
 			continue

@@ -6,11 +6,11 @@ Planning is optional. A planner coordinates work, delegates tasks to workers
 and combines their results. The client still selects `llmgw`, approves tools
 and executes them. It never needs to address an internal worker directly.
 
-With an enabled planner pool, compatible requests advertising a subagent
-tool, a progress tool, or both `read_file` and `apply_patch` select the
-built-in [agent workflow](#listener-workflows) before classification.
-The following table describes the fallback
-when no named workflow matches.
+By default, fresh compatible turns use [classifier routing](#workflow-selection).
+Advertising tools does not start a plan. The classifier can hand a job to
+the built-in [agent workflow](#listener-workflows) when a planner is enabled,
+including a job requested partway through a chat. The following table describes
+the **legacy** fallback (`router.default: legacy` with `router.rules: []`).
 
 | Configuration | When the planner runs |
 | --- | --- |
@@ -577,10 +577,9 @@ component can be waiting for its original worker even after its siblings ran.
 ## Listener workflows
 
 `chat` and `agent` are built in. The console's **Workflows > Inference > chat**
-conversation explicitly selects `chat` without adding it to `router.selectable`
-or changing the automatic routing of other clients. Its built-in
-[Intelligence selector](#workflow-pools-and-inputs) defaults to Automatic,
-which asks the classifier for a workload label. Chat requires no planner. An explicit
+uses the same classifier handoff as listener clients in Automatic mode.
+Its [Intelligence selector](#workflow-pools-and-inputs) can instead pin a pool.
+Chat requires no planner. An explicit
 `workflows.chat` replaces the whole definition, including the selector.
 For example, to pin the workload:
 
@@ -632,7 +631,9 @@ workflows:
 An automatic match on a disabled definition goes direct. Other requests
 still use the configured fallback. To disable **all** planning on the
 listener, including legacy tools and adaptive planning, use `router: {enabled: false}`.
-To keep only the previous selection behavior use `router: {rules: [], default: legacy}`.
+For the previous tool-based agent shortcuts and planner fallback, set
+`router.default: legacy` and omit `router.rules`. Set `rules: []` to skip
+those shortcuts entirely.
 
 ### Agent worker pools
 
@@ -702,10 +703,9 @@ models, grant filesystem access, or enable any administrative commands.
 ```yaml
 router:
   enabled: true
-  default: legacy
-  rules:
-    - when: 'subagent || progress || ("read_file" in tools && "apply_patch" in tools)'
-      then: agent
+  default: classify
+  personal: true
+  rules: []
   workloads: []
   selectable: []
   allow_limits: true
@@ -717,11 +717,12 @@ router:
    `X-LLMGW-Run: direct` bypasses selection. Clients cannot switch workflows
    on a continuation. A removed, disabled or changed definition cannot take
    over a saved run; the listener returns 410.
-2. A fresh request can use `X-LLMGW-Workflow: NAME` only for a name in
-   `router.selectable`. Unknown, repeated or disallowed selections return 400.
+2. A fresh request can use `X-LLMGW-Workflow: NAME` for a global definition in
+  `router.selectable` or an available [catalog operation or personal ID](workflows.md#workflows-in-chat).
+  Unknown, repeated or disallowed selections return 400.
 3. Otherwise the first matching `router.rules` entry wins. Supplying rules
    replaces the defaults, including when supplying `[]`. `then` and `default`
-   take a definition name, `direct`, or `legacy`. `legacy` defers to
+  take a definition name, `classify`, `direct`, or `legacy`. `legacy` defers to
    `planner.mode`, workload and category routing. An automatic named plan
    falls back to direct forwarding for incompatible requests or an absent
    planner pool. An explicit incompatible selection fails instead.
@@ -731,10 +732,26 @@ router:
   rules, then optional exact replay reuse, then model classification.
   A direct workflow option with `route: classifier` explicitly requests
   classification instead of using a workload rule or a replayed label.
-   `cache_workloads` is off by default. Reuse requires the same listener key,
+  `cache_workloads` is off by default. Fresh intent decisions are never
+  satisfied by a cached workload. Reuse requires the same listener key,
    classified conversation, API, vision and effort; the existing bounded
    history and reload policy govern eviction. It caches no model answers.
    Category rules, escalation, capacity and eligibility still apply.
+
+`classify` offers the local classifier ordinary workload labels for chat and
+`workflow:NAME` labels for active alternatives. The built-in agent requires a
+planner. For custom global workflows, add the name to `router.selectable` and
+set `workflows.NAME.description` to describe when to use it. This grants
+explicit selection too. Use `rules.route` for category-driven routes without
+granting explicit selection. Disabled or deleted definitions are excluded.
+Existing profiles with tool-based `router.rules` should remove those rules or
+set `rules: []` to let the classifier decide. Set `default: classify` if the
+profile previously pinned `direct` or `legacy`.
+
+Override `router.workflow_prompt` with instructions containing `{workflows}`
+for the caller's available choices. `router.create_prompt` controls personal
+workflow generation; `{max_steps}` expands to `planner.max_components`.
+Both prompts are included by `setup --explicit-defaults`.
 
 Conditions use `api`, `vision`, `effort`, `text`, `tools` (function names),
 `subagent` and `progress` (recognized by `planner.client_tools`). Workload
@@ -894,12 +911,13 @@ are separate from the workflow backlog.
 ## Adaptive orchestration
 
 Keep one client model, `llmgw`. With listener keys and an enabled planner
-pool, set `planner.mode: adaptive` in the profile. The gateway classifies new
+pool, use `router.default: legacy` and set `planner.mode: adaptive` in the profile. The gateway classifies new
 user requests even when no client tools are available. Existing profiles keep
 `tools` mode. This example shows the default workflow choices and **optional**
 role overrides; no role is pinned by default.
 
 ```yaml
+router: {default: legacy, rules: []}
 planner:
   mode: adaptive
   workflows: {simple: direct, standard: delegate, complex: review}

@@ -32,6 +32,8 @@ the entire `classification` block. Explicit overrides such as `priority: 0`
 remain active.
 
 The top-level `router` selects [listener workflows](planning.md#listener-workflows).
+`router.default: classify` is the default. See [workflows in chat](workflows.md#workflows-in-chat)
+for personal creation, listing, sharing and the `router.personal` switch.
 Top-level `workflows` defines those pipelines. `planner.workflows` is the
 older workload-to-strategy mapping used on the legacy path. These are
 separate from the [local administrative runner](workflows.md). See the
@@ -46,9 +48,16 @@ is built in and uses the profile's pool memberships.
 
 ## Guided setup
 
-Run `llmgw setup` (or `llmgw -c PATH setup`). Enter a choice by name or
-number. Enter accepts the displayed default. `/cancel`, closing the browser
+Run `llmgw setup` (or `llmgw -c PATH setup`), or use `/setup` in
+[terminal chat](clients.md#terminal). Use Up and Down or Tab to move between
+choices, or type a name or number. Enter accepts the highlighted choice.
+In a text field, press Enter to keep the displayed default, Tab to edit it,
+or type a replacement. The final save question defaults to **No**.
+
+Esc or `/cancel` cancels the terminal wizard. Canceling, closing the browser
 wizard or ending input before choosing the format leaves the profile unchanged.
+Redirected setup uses plain line prompts. Use `--non-interactive` or configuration
+flags to skip the questions entirely.
 
 Use `llmgw setup --web` to open the same questions in your default browser
 without starting inference or the management console. The wizard follows
@@ -120,9 +129,11 @@ rotate or redisplay existing keys. Store the new key securely when it appears:
 Scripted setup does not initialize listener credentials. Use `keys init`
 and `keys create` separately for a new vault in that case.
 
-For multiline settings in the CLI, enter `---` on its own line, paste the
-JSON or YAML, then enter `...` on its own line. In the browser, paste directly
-into the text area. The pool prompt accepts a bare list or a `pools:` section.
+For multiline settings, paste JSON or YAML directly into the terminal editor
+and press Enter to submit. Alt+Enter or Ctrl+J inserts a line. For line-by-line
+input, including scripts, enter `---` on its own line, the settings, then `...`
+on its own line. In the browser, paste directly into the text area.
+The pool prompt accepts a bare list or a `pools:` section.
 It replaces the whole list, so include the classifier and answering pools.
 Leave it blank to keep the proposed mapping.
 
@@ -468,7 +479,7 @@ planner:
 | `retry_context` | `true`: try another eligible worker if the input still exceeds the budget after [automatic compaction](planning.md#context-compaction). Set `false` to disable switching workers, independently of compaction. |
 | `chat_reserve`, `item_reserve` | 1024 tokens plus 8 per converted input item/tool for Chat preflight. Explicit zero is honored. Native Responses has no conversion reserve. |
 | `estimate_image_tokens`, `estimate_margin_percent` | For local counting only: 4096 tokens per image, then 10% extra on the estimated input. Image allowance must be positive; the margin accepts 0 through 100. |
-| `history_users`, `history_prefixes`, `loop_retries` | 128 recent identities, 512 classification prefixes per identity, 512 retry markers. |
+| `history_users`, `history_prefixes`, `loop_retries` | 128 recent identities, 512 classification prefixes and separately 512 [direct read timestamps](guardrails.md#guard-repeated-reads-and-searches) per identity, 512 retry markers. |
 | `status_minutes`, `latency_samples` | 60 one-minute bins and 256 successful requests for p95. |
 | `fastest_samples`, `fastest_refresh` | `8` successful generations per member for warm-up and the rolling mean; refresh after `5m` without a result. Independent of the status window. |
 | `console_bytes`, `console_key_bytes` | 16 MiB for chat/profile input, 4096 bytes for key changes. |

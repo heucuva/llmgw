@@ -13,11 +13,155 @@ import (
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/awnumar/memguard"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/gateway"
+	"github.com/heucuva/llmgw/internal/workflow/setup"
 	"github.com/spf13/cobra"
 )
+
+func TestTerminalSetup(t *testing.T) {
+	if newTerminalUI(strings.NewReader(""), io.Discard) != nil {
+		t.Fatal("redirected streams should use plain prompts")
+	}
+
+	question := setup.Prompt{Title: "Save configuration?", Default: "no", ChoiceButtons: []setup.Choice{
+		{Value: "yes", Label: "Yes", Description: "Choose the file format before saving."},
+		{Value: "no", Label: "No", Description: "Exit without saving"},
+	}}
+	enter := tea.KeyPressMsg{Code: tea.KeyEnter}
+	prompt := newTerminalPrompt("Setup", "review", question)
+	prompt.Update(tea.WindowSizeMsg{Width: 34, Height: 15})
+	view := ansi.Strip(prompt.View().Content)
+	if !strings.Contains(view, "> 2. No") || !strings.Contains(view, "Exit without saving") {
+		t.Fatalf("missing safe default: %q", view)
+	}
+
+	prompt.Update(tea.PasteMsg{Content: "  \n"})
+	prompt.Update(enter)
+	if !prompt.submitted || prompt.answer != "no" || !strings.HasSuffix(prompt.View().Content, "\n") {
+		t.Fatal("Enter must not approve saving by default")
+	}
+
+	for _, event := range []tea.Msg{
+		tea.KeyPressMsg{Code: tea.KeyUp},
+		tea.KeyPressMsg{Code: tea.KeyTab},
+		tea.KeyPressMsg{Code: '1', Text: "1"},
+		tea.PasteMsg{Content: "YES"},
+	} {
+		prompt := newTerminalPrompt("Setup", "review", question)
+		prompt.Update(event)
+		if prompt.submitted {
+			t.Fatal("selection submitted before confirmation")
+		}
+
+		prompt.Update(enter)
+		if !prompt.submitted || prompt.answer != "yes" {
+			t.Fatalf("selection failed for %v", event)
+		}
+	}
+
+	prompt = newTerminalPrompt("Setup", "review", question)
+	prompt.Update(tea.PasteMsg{Content: "not an answer"})
+	prompt.Update(enter)
+	prompt.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if prompt.submitted || !prompt.canceled {
+		t.Fatal("invalid selection or cancellation accepted an answer")
+	}
+
+	prompt = newTerminalPrompt("Setup", "models", setup.Prompt{Default: "current"})
+	prompt.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	prompt.Update(tea.KeyPressMsg{Code: '2', Text: "2"})
+	prompt.Update(enter)
+	if prompt.answer != "current2" {
+		t.Fatalf("default edit: %q", prompt.answer)
+	}
+
+	for _, event := range []tea.Msg{
+		tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl},
+		tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl},
+		tea.PasteMsg{Content: "/cancel"},
+	} {
+		prompt := newTerminalPrompt("Setup", "review", question)
+		prompt.Update(event)
+		if !prompt.canceled {
+			prompt.Update(enter)
+		}
+
+		if prompt.submitted || !prompt.canceled {
+			t.Fatalf("did not cancel: %v", event)
+		}
+	}
+}
+
+func TestTerminalMultiline(t *testing.T) {
+	const value = "pools:\n  - name: standard\n    capacity: 2"
+	enter := tea.KeyPressMsg{Code: tea.KeyEnter}
+	for _, block := range []bool{false, true} {
+		prompt := newTerminalPrompt("Setup", "pools", setup.Prompt{Multiline: true})
+		prompt.resize(30, 12)
+		if block {
+			prompt.Update(tea.PasteMsg{Content: "---"})
+			prompt.Update(enter)
+		}
+
+		prompt.Update(tea.PasteMsg{Content: value})
+		if block {
+			prompt.Update(enter)
+			prompt.Update(tea.PasteMsg{Content: "..."})
+		}
+
+		prompt.Update(enter)
+		if prompt.answer != value || strings.Contains(prompt.View().Content, "standard") {
+			t.Fatalf("invalid multiline answer or transcript, block=%t: %q", block, prompt.answer)
+		}
+	}
+
+	prompt := newTerminalPrompt("Setup", "pools", setup.Prompt{Multiline: true})
+	prompt.Update(tea.PasteMsg{Content: "---\n...\n"})
+	prompt.Update(enter)
+	if !prompt.submitted || prompt.answer != "" {
+		t.Fatalf("empty block should preserve existing settings: %q", prompt.answer)
+	}
+}
+
+func TestTerminalChat(t *testing.T) {
+	const earlier = "earlier\nmessage"
+	chat := conversation{history: []message{{Role: "user", Content: earlier}, {Role: "assistant", Content: "reply"}}}
+	prompt := chat.prompt([]string{"/help", "/new", "/setup"})
+	prompt.resize(44, 18)
+	prompt.Update(tea.PasteMsg{Content: "draft"})
+	prompt.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+	if prompt.editor.Value() != earlier {
+		t.Fatal("history did not skip the assistant reply")
+	}
+
+	prompt.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+	prompt.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	if prompt.editor.Value() != earlier || prompt.editor.Line() != 1 {
+		t.Fatal("arrows inside a multiline prompt should move the cursor")
+	}
+
+	prompt.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	prompt.Update(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModAlt})
+	long := strings.Repeat("next line\n", 120) + "last line"
+	prompt.Update(tea.PasteMsg{Content: long})
+	prompt.Update(tea.WindowSizeMsg{Width: 28, Height: 15})
+	prompt.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if prompt.answer != "draft\n"+long {
+		t.Fatal("resizing, history, or paste changed the draft")
+	}
+
+	prompt = chat.prompt([]string{"/help", "/setup"})
+	prompt.Update(tea.PasteMsg{Content: "/"})
+	prompt.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	prompt.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if prompt.submitted || prompt.editor.Value() != "/setup" {
+		t.Fatal("Tab must complete without running a slash command")
+	}
+}
 
 func TestGatewayProbe(t *testing.T) {
 	other := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
@@ -561,11 +705,36 @@ func TestChat(t *testing.T) {
 			if status.String() != "assistant [standard -> local]\nassistant [standard (programming, direct) -> local]\n" {
 				t.Errorf("route: %q", status.String())
 			}
+
+			out.Reset()
+			status.Reset()
+			chat.ui = &terminalUI{}
+			if err := chat.ask(t.Context(), "interactive"); err != nil {
+				t.Fatal(err)
+			}
+
+			if out.String() != "hello\n" || !strings.Contains(ansi.Strip(status.String()), "assistant [standard (programming, direct) -> local]") {
+				t.Fatalf("interactive streams: output %q, status %q", out.String(), status.String())
+			}
 		})
 	}
 
 	if err := readStream(strings.NewReader("data: {}\n\n"), io.Discard, 1024); err != io.ErrUnexpectedEOF {
 		t.Errorf("truncated stream: %v", err)
+	}
+}
+
+func TestChatLocalWorkflow(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		out.Header().Set(gateway.WorkflowHeader, "list-workflows")
+		fmt.Fprint(out, "data: {\"choices\":[{\"delta\":{\"content\":\"workflows\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	var status strings.Builder
+	chat := conversation{baseURL: server.URL, client: chatClient, api: gateway.ChatAPI, out: io.Discard, status: &status, showRoute: true}
+	if err := chat.ask(t.Context(), "list"); err != nil || status.String() != "assistant [list-workflows]\n" {
+		t.Fatalf("local workflow route %q: %v", status.String(), err)
 	}
 }
 

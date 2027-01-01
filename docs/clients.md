@@ -17,10 +17,22 @@ Run these commands from the release directory. PowerShell examples use
 'Summarize this text: ...' | .\llmgw.exe cli --responses
 ```
 
+In an interactive terminal, `cli` and [guided setup](configuration.md#guided-setup)
+share the same inline editor. Press Enter to send, Alt+Enter or Ctrl+J to add
+a line, or paste a block and edit it before sending. At the top or bottom of
+the message, Up and Down move through previous user messages and back to your
+draft. `/new` clears that history.
+
+Type `/` to see local commands. Use Up or Down to select a suggestion, Tab to
+complete it, then Enter to run it. `/setup` opens the wizard and returns to
+chat when you finish or cancel. Prompts and route details use stderr; replies
+stream to stdout. Arguments and piped input still send a single prompt.
+
 | Command in chat | Effect |
 | --- | --- |
 | `/new` | Start a fresh conversation. |
 | `/help` or `/help keys create` | Show commands or help for a specific command. |
+| `/setup` | Run guided setup for the active profile. |
 | `/status` or `/status --json` | Inspect [gateway performance](operations.md) without sending a prompt. |
 | `/status --costs` or `/status --costs --json` | Show [estimated spend](operations.md#estimated-costs) by model and line item. |
 | `/cache` or `/cache --documents` | List cached file ranges or planner documents for the current listener key. |

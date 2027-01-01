@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/heucuva/llmgw/internal/documents"
@@ -28,6 +29,7 @@ func TestReadLoopProfile(t *testing.T) {
 	config.ExplicitDefaults = true
 	config.ReadLoop = ReadLoopPolicy{
 		ReadTools: []string{"peek"}, MaxIdentical: 1, MaxCorrections: new(0), Guidance: "Move on.",
+		ReadTTL:       units.Duration(12 * time.Second),
 		ActionHistory: 12, MaxIdenticalCommands: new(3), MaxIdenticalEdits: new(0), MaxBackgroundStarts: new(0),
 		EditNotice: "Check the diff.", CommandNotice: "Check the terminal.", BackgroundNotice: "Use sync.",
 		ActionStopReply: "No progress.", EditFailure: `^unchanged`,
@@ -46,6 +48,10 @@ func TestReadLoopProfile(t *testing.T) {
 	}
 
 	policy := loaded.ReadLoop.withDefaults()
+	if policy.ReadTTL != units.Duration(12*time.Second) || (ReadLoopPolicy{CacheTTL: policy.CacheTTL}).withDefaults().ReadTTL != defaultReadTTL {
+		t.Fatal("read TTL did not round trip independently of the file cache")
+	}
+
 	if policy.ActionHistory != 12 || *policy.MaxIdenticalCommands != 3 || *policy.MaxIdenticalEdits != 0 || *policy.MaxBackgroundStarts != 0 || !policy.editFailure.MatchString("unchanged") || policy.ActionStopReply != "No progress." {
 		t.Fatal("configured action guard did not round trip")
 	}
@@ -70,6 +76,7 @@ func TestReadLoopProfile(t *testing.T) {
 	}
 
 	for _, invalid := range []ReadLoopPolicy{
+		{ReadTTL: -1}, {ReadTTL: units.Duration(500 * time.Millisecond)}, {ReadTTL: units.Duration(1500 * time.Millisecond)},
 		{ActionHistory: -1}, {ActionHistory: 1, MaxIdenticalCommands: new(2)},
 		{MaxIdenticalEdits: new(-1)}, {MaxIdenticalCommands: new(-1)}, {MaxBackgroundStarts: new(-2)},
 		{EditFailure: "["}, {EditFailure: ".*"}, {EditNotice: " "}, {BackgroundNotice: " "}, {ActionStopReply: " "},
@@ -287,6 +294,42 @@ func TestMixedFileReads(t *testing.T) {
 	if len(plan.Pending) != 2 || len(plan.Files.Entries) != 0 || !plan.Pending[0].ReadAt.IsZero() {
 		t.Fatal("used or retained cache data across a mutation")
 	}
+}
+
+func TestReadTTLWithCache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		policy := ReadLoopPolicy{MaxReads: 1, ReadTTL: units.Duration(2 * time.Second), CacheTTL: units.Duration(10 * time.Second)}.withDefaults()
+		plan := planState{Tools: fileTools()}
+		plan.reader = policy.reader(plan.Tools, nil)
+		plan.prepareFiles(policy, "owner")
+		activity := &requestLog{}
+		read := func(path string) {
+			call := readLoopCall("read_file", string(planJSON(fileSpan{path, 1, 1})))
+			plan.Pending = []pendingCall{{Component: plannerCaller, Call: call}}
+			plan.screenReads(policy, activity)
+		}
+
+		read("/first.go")
+		plan.toolResult(plan.Pending[0], planJSON("first"))
+		plan.returnedFile(plan.Pending[0], policy)
+		time.Sleep(time.Second)
+		read("/first.go")
+		read("/second.go")
+		if activity.readsDenied != 1 || activity.readsCached != 1 || plan.Reads.Total != 1 {
+			t.Fatal("cache hit changed the active read budget")
+		}
+
+		time.Sleep(time.Second)
+		read("/first.go")
+		if activity.readsCached != 2 || plan.Reads.Total != 0 || len(plan.Reads.Seen) != 0 || len(plan.Reads.Buckets) != 0 {
+			t.Fatal("cache hit or denial extended the original read lifetime")
+		}
+
+		read("/second.go")
+		if len(plan.Pending) != 1 || activity.readsMissed != 2 || plan.Reads.Total != 1 {
+			t.Fatal("uncached read did not regain its allowance")
+		}
+	})
 }
 
 func TestPlannerAndWorkerReadBudget(t *testing.T) {
@@ -569,6 +612,7 @@ func TestNativeReadDispatch(t *testing.T) {
 				defer mock.Close()
 
 				config := workloadOnlyConfig()
+				config.Router.Default = legacyRouting
 				config.Model("classifier").BaseURL = mock.URL + "/classifier"
 				config.Model(DefaultName).BaseURL = mock.URL + "/worker"
 				var logs strings.Builder
@@ -709,13 +753,13 @@ func TestSequentialReads(t *testing.T) {
 	first := readLoopCall("run_in_terminal", `{"command":"Get-Content 'D:\\src\\sample.cpp' | Select -Skip 3094 -First 75"}`)
 	second, third := page(3170, 3244), page(3245, 3319)
 	turns := []planTurn{textTurn("user", "task"), {Role: "assistant", ToolCalls: []functionCall{first, second}}}
-	window := policy.history(turns)
+	window := policy.history(turns, nil)
 	if window.check(policy, third) != policy.pageNotice() || window.check(policy, page(3245, 3500)) != "" {
 		t.Fatal("small sequential pages should prompt a focused read, not prevent it")
 	}
 
 	for _, next := range []functionCall{page(4000, 4074), readLoopCall("grep_search", `{"query":"symbol"}`)} {
-		window = policy.history(turns)
+		window = policy.history(turns, nil)
 		if window.check(policy, next) != "" || window.check(policy, third) != "" {
 			t.Fatal("a targeted lookup did not interrupt paging")
 		}
@@ -743,9 +787,58 @@ func TestSequentialReads(t *testing.T) {
 	}
 
 	policy.MaxSequential = new(0)
-	window = policy.history(turns)
+	window = policy.history(turns, nil)
 	if window.check(policy, third) != "" {
 		t.Fatal("disabled paging guard denied a read")
+	}
+}
+
+func TestReadLoopWindow(t *testing.T) {
+	policy := ReadLoopPolicy{ReadTTL: units.Duration(3 * time.Second), MaxReads: 3}.withDefaults()
+	var window readWindow
+	read := readLoopCall("read_file", `{"path":"one"}`)
+	search := readLoopCall("grep_search", `{"query":"other"}`)
+	check := func(second int64, call functionCall, rule string) {
+		t.Helper()
+		if got := window.screen(policy, call, &window.Paging, second); got.rule != rule {
+			t.Fatalf("at %d: got %q, want %q", second, got.rule, rule)
+		}
+	}
+
+	check(100, read, "")
+	check(100, search, "")
+	check(101, read, "")
+	check(102, search, "max_reads")
+	if len(window.Buckets) != 2 || window.Buckets[0].Count != 2 {
+		t.Fatal("expected only occupied seconds to hold admitted reads")
+	}
+
+	data := planJSON(window)
+	window = readWindow{}
+	if err := json.Unmarshal(data, &window); err != nil {
+		t.Fatal(err)
+	}
+
+	check(103, read, "")
+	check(103, read, "max_identical")
+	if window.Total != 2 || len(window.Seen) != 1 || window.Seen[readFingerprint(read)] != 2 {
+		t.Fatal("expiry did not subtract just the oldest second after handoff")
+	}
+
+	check(104, read, "")
+	check(200, search, "")
+	if window.Total != 1 || len(window.Seen) != 1 || len(window.Buckets) != 1 {
+		t.Fatal("inactive reads did not expire")
+	}
+
+	var worker readSequence
+	page := func(second int64, start int) string {
+		call := readLoopCall("read_file", string(planJSON(fileSpan{"/one", start, start + 9})))
+		return window.screen(policy, call, &worker, second).rule
+	}
+
+	if page(300, 1) != "" || page(301, 11) != "" || page(302, 21) != "max_sequential" || page(303, 21) != "" || worker.Pages != 2 {
+		t.Fatal("worker paging did not roll forward with the read window")
 	}
 }
 
@@ -774,13 +867,13 @@ func TestReadLoop(t *testing.T) {
 
 	edit := readLoopCall("apply_patch", `{}`)
 	turns := []planTurn{textTurn("user", "task"), {Role: "assistant", ToolCalls: []functionCall{read, read, edit}}, {Role: "tool", ToolCallID: read.ID, Content: planJSON("edit complete")}}
-	window = policy.history(turns)
+	window = policy.history(turns, nil)
 	if window.check(policy, read) == "" {
 		t.Fatal("edit proposal or unrelated output reset the window")
 	}
 
 	for _, reset := range []planTurn{{Role: "tool", ToolCallID: edit.ID, Content: planJSON("edit complete")}, textTurn("user", "new task")} {
-		window = policy.history(append(turns, reset))
+		window = policy.history(append(turns, reset), nil)
 		if window.check(policy, read) != "" || window.Total != 1 {
 			t.Fatal("edit result or new user turn did not reset the window")
 		}
@@ -797,7 +890,7 @@ func TestRepeatedEdits(t *testing.T) {
 		window := policy.history([]planTurn{
 			textTurn("user", "fix this"), {Role: "assistant", ToolCalls: []functionCall{read, edit}},
 			{Role: "tool", ToolCallID: edit.ID, Content: planJSON(result)},
-		})
+		}, nil)
 		var restored readWindow
 		if json.Unmarshal(planJSON(window), &restored) != nil || restored.check(policy, retry) != policy.EditNotice {
 			t.Fatal("an edit result or a different explanation allowed an identical edit")
@@ -945,6 +1038,7 @@ func TestActionDispatch(t *testing.T) {
 				defer mock.Close()
 
 				config := workloadOnlyConfig()
+				config.Router.Default = legacyRouting
 				config.Model("classifier").BaseURL = mock.URL + "/classifier"
 				config.Model(DefaultName).BaseURL = mock.URL
 				var logs strings.Builder
@@ -1026,6 +1120,83 @@ func TestActionDispatch(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestDirectReadTTL(t *testing.T) {
+	for _, api := range []string{ChatAPI, ResponsesAPI} {
+		t.Run(api, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				gateway := router{readLoop: ReadLoopPolicy{ReadTTL: units.Duration(2 * time.Second), MaxIdentical: 1}.withDefaults()}
+				read := readLoopCall("grep_search", `{"query":"project"}`)
+				user := textTurn("user", "inspect")
+				request := func(owner string, replay bool) *directReads {
+					history := []any{user}
+					body := make(map[string]json.RawMessage)
+					if api == ChatAPI {
+						if replay {
+							history = append(history, planTurn{Role: "assistant", ToolCalls: []functionCall{read}})
+						}
+
+						body["messages"] = planJSON(history)
+						body["tools"] = planJSON([]functionCall{read})
+					} else {
+						if replay {
+							history = append(history, map[string]string{"type": "function_call", "call_id": read.ID, "name": read.Function.Name, "arguments": read.Function.Arguments})
+						}
+
+						body["input"] = planJSON(history)
+						body["tools"] = planJSON([]map[string]string{{"type": "function", "name": read.Function.Name}})
+					}
+
+					return gateway.directReads(api, owner, body)
+				}
+
+				guard := request("alice", false)
+				guard.complete = true
+				guard.filter([]functionCall{read}, &requestLog{})
+				time.Sleep(1900 * time.Millisecond)
+				if request("alice", true).window.Total != 1 || request("bob", true).window.Total != 1 {
+					t.Fatal("unexpired read not counted")
+				}
+
+				time.Sleep(100 * time.Millisecond)
+				if request("alice", true).window.Total != 0 || request("bob", true).window.Total != 1 {
+					t.Fatal("history replay renewed the read or shared timestamps across owners")
+				}
+
+				time.Sleep(time.Second)
+				if request("bob", true).window.Total != 0 {
+					t.Fatal("an imported read was renewed on replay")
+				}
+			})
+		})
+	}
+}
+
+func TestReadTTLToPlanner(t *testing.T) {
+	gateway := router{readLoop: ReadLoopPolicy{ReadTTL: units.Duration(5 * time.Second)}.withDefaults()}
+	turns := []planTurn{textTurn("user", "research")}
+	first := readLoopCall("file_search", `{"query":"first"}`)
+	second := readLoopCall("grep_search", `{"query":"second"}`)
+	timeline := gateway.readTimeline(ChatAPI, "owner")
+	gateway.readLoop.history(turns, timeline)
+	now := time.Now().Unix()
+	timeline.issued([]functionCall{first}, now-5)
+	timeline.issued([]functionCall{second}, now)
+	for _, call := range []functionCall{first, second} {
+		turns = append(turns, planTurn{Role: "assistant", ToolCalls: []functionCall{call}},
+			planTurn{Role: "tool", ToolCallID: call.ID, Content: planJSON("found")})
+	}
+
+	body := map[string]json.RawMessage{"messages": planJSON(turns)}
+	plan, err := gateway.startPlan(ChatAPI, body, "owner", planControl{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if plan.Reads.Total != 1 || plan.Reads.Seen[readFingerprint(second)] != 1 {
+		t.Fatal("planner did not inherit only the unexpired direct read")
 	}
 }
 

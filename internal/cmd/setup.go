@@ -347,7 +347,34 @@ func printSetupReview(out io.Writer, review *setup.Review) {
 }
 
 func setupPrompt(cmd *cobra.Command, path string) func(setup.Prompt) (string, error) {
-	input := bufio.NewReader(cmd.InOrStdin())
+	read := plainSetupPrompt(cmd)
+	if ui := newTerminalUI(cmd.InOrStdin(), cmd.OutOrStdout()); ui != nil {
+		read = func(question setup.Prompt) (string, error) {
+			if question.Review != nil {
+				var review strings.Builder
+				printSetupReview(&review, question.Review)
+				fmt.Fprintln(ui.output, "\n"+strings.TrimSpace(cleanText(review.String())))
+			}
+
+			for _, destination := range question.Destinations {
+				fmt.Fprintln(ui.output, cleanText(destination.Name+": "+destination.Endpoint))
+			}
+
+			detail := filepath.Base(path)
+			if question.Flow != "setup" {
+				detail += "   " + strings.ReplaceAll(question.Flow, "-", " ") + " / " + question.Stage
+			}
+
+			prompt := newTerminalPrompt("Setup", detail, question)
+			value, err := ui.read(cmd.Context(), prompt)
+			if errors.Is(err, io.EOF) || strings.TrimSpace(value) == "/cancel" {
+				return "", setup.ErrCanceled
+			}
+
+			return value, err
+		}
+	}
+
 	var catalog string
 	return func(prompt setup.Prompt) (string, error) {
 		if err := cmd.Context().Err(); err != nil {
@@ -369,6 +396,24 @@ func setupPrompt(cmd *cobra.Command, path string) func(setup.Prompt) (string, er
 			prompt.Default = catalog
 		}
 
+		value, err := read(prompt)
+		if err != nil || prompt.ID != "file" {
+			return value, err
+		}
+
+		value = strings.TrimSpace(value)
+		if value == "" {
+			value = prompt.Default
+		}
+
+		data, err := os.ReadFile(strings.Trim(value, `"'`))
+		return string(data), err
+	}
+}
+
+func plainSetupPrompt(cmd *cobra.Command) func(setup.Prompt) (string, error) {
+	input := bufio.NewReader(cmd.InOrStdin())
+	return func(prompt setup.Prompt) (string, error) {
 		fmt.Fprintf(cmd.OutOrStdout(), "\n[%s] ", prompt.Flow)
 		if prompt.Review != nil {
 			printSetupReview(cmd.OutOrStdout(), prompt.Review)
@@ -433,15 +478,6 @@ func setupPrompt(cmd *cobra.Command, path string) func(setup.Prompt) (string, er
 
 				block.WriteString(line)
 			}
-		}
-
-		if prompt.ID == "file" {
-			if value == "" {
-				value = prompt.Default
-			}
-
-			data, err := os.ReadFile(strings.Trim(value, `"'`))
-			return string(data), err
 		}
 
 		return value, nil

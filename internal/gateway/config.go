@@ -238,6 +238,10 @@ func (config Config) Validate() error {
 			return err
 		}
 
+		if err := config.validateWork(); err != nil {
+			return err
+		}
+
 		if web := config.Sessions.WebChat; web != nil {
 			if err := web.validate(config.Listen); err != nil {
 				return err

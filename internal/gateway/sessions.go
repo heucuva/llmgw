@@ -17,6 +17,7 @@ import (
 const sessionFormat = 1
 
 type SessionPolicy struct {
+	Work                  *WorkPolicy          `json:"work,omitempty"`
 	WebChat               *WebChatPolicy       `json:"webchat,omitempty"`
 	MaxControlConnections int                  `json:"max_control_connections,omitempty"`
 	Memory                *MemoryPolicy        `json:"memory,omitempty"`
@@ -31,6 +32,7 @@ type SessionPolicy struct {
 }
 
 type sessionIndex struct {
+	Work        workBoard                   `json:"work,omitempty"`
 	Version     int                         `json:"version"`
 	Sessions    map[string]*storedSession   `json:"sessions"`
 	Notes       map[string]storedNote       `json:"notes,omitempty"`
@@ -163,6 +165,14 @@ func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bo
 
 	if !index.validMemory() {
 		return sessionIndex{}, false, errors.New("invalid assistant memory or knowledge state")
+	}
+
+	if index.Work == nil {
+		index.Work = make(workBoard)
+	}
+
+	if !index.Work.valid() {
+		return sessionIndex{}, false, errors.New("invalid assistant work board")
 	}
 
 	if index.Reminders == nil {

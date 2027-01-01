@@ -59,6 +59,7 @@ func (policy SessionPolicy) recoverTasks(store *apikey.AssistantStore) (time.Tim
 	var next time.Time
 	err := policy.access(store, func(index sessionIndex, now time.Time) (bool, error) {
 		changed := index.holdPending(now)
+		changed = index.Work.recover(now) || changed
 		if memory := policy.Memory; memory != nil && memory.MaintenanceInterval > 0 {
 			changed = index.maintainMemory(*memory, now) || changed
 		}

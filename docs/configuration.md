@@ -721,6 +721,15 @@ and held prompts count. Omit the block to disable queueing. Changes require
 a restart. Only explicitly queued detached sends with `sessions:queue` can
 wait for a slot; this is separate from worker pool queueing.
 
+Optional [supervised work and jobs](sessions.md#supervised-work-and-jobs)
+use `sessions.work`, not the detached-turn limits. Configure named lanes
+with local text models, authorized agents, concurrency and per-attempt token
+and spending reservations. Set per-owner and global board limits, maximum
+duration, delegation depth, event retention and retry bounds. Bridge
+`sources` and delivery `webhooks` are separate opt-ins. Scheduled work
+requires a named listener key and a reviewed agent revision. Restart after
+changes and explicitly resume held work. No schedule is enabled by default.
+
 Optional [private notes](sessions.md#private-notes) require `sessions.memory`
 with positive per-owner `max_notes` and `max_bytes` plus separate listener
 scopes. Session expiry does not apply to notes. Omitting `memory` disables

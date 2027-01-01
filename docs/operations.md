@@ -421,6 +421,19 @@ policy, not operational readiness. Use the [recovery inventory](#recovery-invent
 to check file presence or [local health probes](#local-health-probes) to check
 whether the running gateway is admitting requests.
 
+## Recover supervised work
+
+When [supervised work](sessions.md#supervised-work-and-jobs) is enabled,
+backups include the encrypted board, job grants by key ID, event digests,
+budget reservations and results. They do not contain webhook environment
+secrets or bridge credentials. Review `work_items` on assistant restore.
+After restart, restore or a routing reload, inspect `GET /v1/work` as the
+original owner. Check destinations, history and deadlines before resuming
+each held task, job or delivery with the current ETag. Reconcile bridge
+offsets with the restored event ledger: a snapshot cannot know about events
+or deliveries after its creation. Never treat an interrupted execution or
+uncertain send as proof that no side effect occurred.
+
 ## Recovery inventory
 
 Run this offline against one explicit local JSON or YAML profile:

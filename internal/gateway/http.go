@@ -248,6 +248,7 @@ type Handler struct {
 	reminders     *assistantWorker
 	maintenance   *assistantWorker
 	queue         *assistantWorker
+	board         *boardWorker
 	webchat       *webChatAccess
 	tools         *managedRuntime
 	research      *researchFetcher
@@ -268,6 +269,9 @@ type Handler struct {
 
 func (handler *Handler) Close() error {
 	handler.stopSessionTurns()
+	if handler.board != nil {
+		handler.board.stop()
+	}
 	handler.queue.stop()
 	handler.reminders.stop()
 	handler.maintenance.stop()
@@ -484,6 +488,9 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 			}
 
 			write := api.permissions.require(scopeSessionWrite, handler.serveSession)
+			if config.Sessions.Work != nil {
+				handler.registerWork(register)
+			}
 			if config.Sessions.Memory != nil {
 				handler.registerMemory(register, *config.Sessions.Memory)
 				writeNote := api.permissions.require(scopeMemoryWrite, handler.serveMemoryNote)
@@ -643,6 +650,10 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 			worker, ctx := newAssistantWorker()
 			handler.queue = worker
 			go handler.runTurnQueue(ctx)
+		}
+
+		if config.Sessions.Work != nil {
+			handler.startBoard()
 		}
 	}
 

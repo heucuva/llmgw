@@ -291,6 +291,252 @@ single-session transfers. Reset, deletion, expiry and ownership relinking
 remove it. Before dispatch, the gateway replaces the waiting prompt with
 a `running` receipt in one transaction. An interrupted send is never retried.
 
+## Supervised work and jobs
+
+Use this opt-in native API for nested tasks, specialist queues and unattended
+jobs. The [existing detached queue](#queued-detached-turns), [single-level
+session delegation](#delegated-tasks) and [reminders](#private-reminders) are
+independent. Enabling work does **not** enroll existing sessions or turn a
+reminder into an inference request.
+
+### Enable the board
+
+Merge into a [session profile](#enable-sessions) with a sufficiently large
+encrypted assistant quota. Here `local` is an existing enabled, non-remote,
+OpenAI-compatible Chat model in an ordinary pool at a numeric loopback URL.
+Name a model, not a pool or public alias. No managed process, provider
+account, native translation, classifier, remote failover or planner is used.
+The gateway still reserves the actual pool and model capacity and records
+generation statistics. Only configure a trusted local worker that honors
+token caps and does not forward prompts.
+
+```yaml
+sessions:
+  work:
+    max_items: 200
+    max_per_owner: 40
+    max_depth: 3
+    max_children: 6
+    max_events: 500
+    max_tokens: 200000
+    max_micros: 400000
+    max_duration: 30d
+    max_retries: 2
+    backoff: 5s
+    lanes:
+      general:
+        model: local
+        agents: [lead, review]
+        parallel: 2
+        capacity: 12
+        input_tokens: 4096
+        output_tokens: 512
+        micros_per_token: 2
+      specialist:
+        model: local
+        agents: [review]
+        parallel: 1
+        capacity: 4
+        input_tokens: 2048
+        output_tokens: 256
+        micros_per_token: 2
+    sources:
+      changes: {kind: webhook, users: [alice], bridge: relay, key_name: changes}
+      mail: {kind: gmail, users: [alice], bridge: relay, key_name: gmail}
+      inbox: {kind: imap, users: [alice], bridge: relay, key_name: imap}
+      docs: {kind: mcp, users: [alice], bridge: relay, key_name: docs}
+      finished: {kind: lifecycle, users: [alice]}
+    webhooks:
+      report:
+        url: https://reports.example.com/receive
+        key_env: LLMGW_REPORT_BEARER
+        users: [alice]
+agents:
+  lead:
+    users: [alice]
+    instructions: "Coordinate the requested work."
+    delegates: [review]
+  review:
+    users: [alice]
+    instructions: "Review only the supplied text."
+listener_access:
+  users:
+    alice: [models:read, chat, sessions:read, sessions:delegate, work:read,
+            work:write, work:schedule, work:deliver]
+    relay: [work:events]
+```
+
+Restart after policy changes. Omit unneeded sources, targets and permissions.
+No destination is contacted during setup. Use native loopback requests with
+the exact listener host and a named listener bearer key. Browser, WebChat,
+forwarded and query-string requests are denied. All owner routes require
+`work:read`; changes add `work:write`, and execution requires `chat`.
+
+### Submit and supervise
+
+Fetch the current agent revision from `GET /v1/models/agent:lead`. Send
+`POST /v1/work/tasks` with:
+
+```json
+{
+  "goal":"Summarize the two reviews.",
+  "agent":"lead","agent_revision":"REVISION","lane":"general",
+  "tokens":20000,"micros":40000,"duration":"1h","hold":true
+}
+```
+
+The response is 201 with `id`, `Location` and a quoted ETag. Without
+`hold`, work is immediately eligible. To construct a tree:
+
+1. Create the coordinator held. Create tasks with `parent` set to its ID,
+   each with its own explicit goal, current agent revision, lane and limits.
+   Children require `sessions:delegate`, direct access to their own agent
+   and permission from **every** ancestor's `delegates`. The parent session
+   association is inherited; children cannot add delivery targets. They
+   have no tools, files, memory, transcript, workflows or host permissions.
+2. Optional `after` names an existing task at the same level. The task waits
+   for its successful result. Submit a child with `side: true` for an
+   independent side question excluded from the parent's join.
+3. Use `POST /v1/work/items/ID/wait` on the held coordinator to run it
+   after all non-side children succeed. Results are untrusted reference
+   data in the user message. A failed or interrupted dependency blocks the
+   join; it never silently becomes an empty result.
+4. A result of the form
+   `{"propose":[{"agent":"review","lane":"specialist","goal":"Check totals"}]}`
+   may produce **drafts only**. Review `proposals` on the item. To approve
+   one, create a child with `parent`, zero-based `proposal`, the exact
+   proposed fields and fresh revision and budget values. A consumed or
+   changed proposal cannot be silently reused. No model output creates a
+   task, subscription, permission or ongoing order.
+
+| Native request | Result |
+| --- | --- |
+| `GET /v1/work` | Private board of progress cards: IDs, parent/job, lane, agent, state, blocked status, timing, usage, alerts and delivery state. |
+| `GET /v1/work/items/ID` | Review the goal, current result, limits, proposals, event metadata and schedule. Returns the latest `ETag`. |
+| `GET /v1/work/items/ID/history` | Direct children or runs of this job, newest updates first. |
+| `GET /v1/work/inbox` | Unacknowledged completion and alert cards. Each child has one stable result ID, not a new announcement on every poll. |
+| `GET /v1/sessions/SESSION/work/inbox` | Same inbox filtered to an owned session; requires `sessions:read`. Read the result by item ID. |
+| `POST /v1/work/items/ID/pause` or `/yield` | Hold an active schedule or queued/waiting step without occupying a worker. Does not rewind an in-flight call or cancel already accepted runs. |
+| `POST /v1/work/items/ID/steer` | Replace a held task or schedule goal with `{"goal":"New goal"}`. Existing runs keep their accepted goal. |
+| `POST /v1/work/items/ID/resume` | Reauthorize one held item or pending delivery after review. Preserves dependencies, time and spending already used. |
+| `POST /v1/work/items/ID/cancel` | Stop this tree, including waiting descendants; cancel active requests and release model slots. Already committed effects cannot be retracted. |
+| `POST /v1/work/items/ID/ack` | Acknowledge a terminal card without removing history. |
+| `DELETE /v1/work/items/ID` | Purge acknowledged terminal work, dependents first. Pending deliveries must be resolved or canceled. |
+
+Changes to an existing item require current `If-Match` and an empty body
+except for `steer`. Fetch a fresh revision after progress or a child charge.
+Stale revision: 412. Blocked transition: 409. Other owner's ID: 404.
+Insufficient authority or changed binding: 403. Invalid input: 400.
+Full lane, history, event ledger or encrypted storage: 507. No silent
+eviction. A goal runs as one bounded text generation; steer or yield
+between calls, not mid-token. Use cancellation to interrupt generation.
+
+### Clocks, conditions and standing orders
+
+`POST /v1/work/jobs` needs `work:schedule` as well. Supply the same goal,
+agent, lane and lifetime limits and add exactly one `trigger`. Examples:
+
+```json
+{"at":"2030-06-20T15:00:00Z","misfire":"once","overlap":"skip"}
+```
+
+```json
+{"at":"2030-06-20T15:00:00Z","every":"15m","misfire":"skip","overlap":"coalesce","quiet":true}
+```
+
+```json
+{"cron":"30 8 * * 1-5","zone":"America/New_York","misfire":"once","overlap":"skip"}
+```
+
+```json
+{"source":"changes","overlap":"coalesce","quiet":true}
+```
+
+Use actual future dates **inside** the job duration. The duration starts at
+submission, including time held. Intervals are anchored to `at` and at least
+one minute. Cron fields are numeric minute, hour, day, month and Sunday-based
+weekday (0-6) with `*`, lists, ranges and steps. Restricted day and weekday
+match either. IANA timezone required. Missing spring minutes never fire;
+both real occurrences of a repeated fall minute are eligible.
+
+A deadline at least one minute late is skipped (`skip`) or caught up once
+(`once`), then advances beyond now. While another run remains outstanding,
+`overlap` either skips or coalesces to a single pending occurrence.
+Optional `condition` is `session_idle` (requires `session`), `previous_failed`
+or `previous_completed`. Previous-outcome conditions allow one initial baseline
+run. A `quiet` monitor suppresses unchanged successful
+output in the inbox and at delivery targets, not failures or run history.
+Heartbeats are ordinary interval jobs. All runs consume the job's shared
+lifetime budget. No separate permanent scheduler grant exists.
+
+### Event subscriptions
+
+Only the owner can create a job subscribed to a named allowlisted source.
+The local bridge manages the external subscription, authentication,
+renewal, mailbox selection and upstream acknowledgement. Give it **only**
+`work:events` on the configured username and key name. Push a normalized
+envelope to `POST /v1/work/events/SOURCE/JOB_ID`. Each source is separately
+configured; one key is not inherently authorized for another source.
+Use stable upstream IDs. HTTP 200 returns `duplicate: false` on acceptance
+and `true` on replay, including after a restart. A held job rejects new
+events with 409. Keep unaccepted events at the bridge.
+
+| Kind | Bridge contract |
+| --- | --- |
+| `webhook` | `{"id":"event_123","type":"changed","count":1}`. Types: `changed`, `alert`, `ready`, `heartbeat`; count 1-1000000. |
+| `gmail` | Pub/Sub `subscription` and `message` with `messageId`, optional `publishTime` and base64 `data` containing Gmail `emailAddress` and `historyId`. |
+| `imap` | `{"uidvalidity":7,"uid":123}` for one configured mailbox. |
+| `mcp` | `{"event_id":"id1","notification":{"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"urn:doc"}}}`. Resource updates and resource/prompt/tool list changes only. |
+| `lifecycle` | Internal completion hook for the same owner's manual root tasks. No bridge or external POST. Generated runs do not recursively trigger it. |
+
+The restricted reader rejects unknown fields. Only the event kind, a fixed
+type and a count reach the model. No message bodies, links, credentials,
+recipient names, event IDs, arbitrary instructions or tool arguments are
+forwarded. The encrypted job retains event ID digests up to `max_events`
+for its lifetime. At capacity, provision a replacement subscription rather
+than evicting replay protection.
+
+### Delivery, limits and recovery
+
+The durable owner inbox is always available. Optional `session` targets
+the private session inbox, **never** the transcript. Archival, deletion,
+expiry or loss of ownership blocks further work for that session. Choose
+at most one additional target:
+
+- `notify`: exact, currently paired client ID for the same key with
+  `notifications:send`. Pairing, expiry and message limits still apply.
+- `webhook`: fixed target name with `work:deliver`. External HTTPS
+  additionally requires `allow_external: true` on the task or job. Review
+  the complete destination and result disclosure first. Public HTTPS uses
+  port 443 with address filtering; numeric loopback also permits HTTP.
+  No redirects or proxy. The gateway POSTs `{"id":"...","result":"..."}`
+  with a bearer credential from the target environment variable and the
+  item ID as `Idempotency-Key`. There is **one** attempt, not a guarantee
+  of remote receipt. Check `delivery` and `alert` before any manual follow-up.
+
+`parallel` limits concurrent lane operations; `capacity` bounds outstanding
+tasks including held work. Lane selection is independent, with oldest
+eligible work first and shared model capacity underneath. `max_items` and
+`max_per_owner` count schedules and retained history too. `max_depth` is
+1-32 edges. Before dispatch, reserve lane input plus output tokens and
+their cost on the item and every ancestor, including its job. The input
+check uses serialized request bytes as a conservative token bound. All
+ancestor output ceilings apply. `micros_per_token` is an operator-supplied
+local accounting rate, not a provider invoice. Consistent positive final
+usage releases the unused amount. Missing usage or uncertain side effects
+retain the full reservation. Listener and agent request limits also apply.
+
+Leases end at the earliest request timeout, task/tree deadline or key
+expiry. Known pre-send capacity and rate failures back off exponentially
+from `backoff` (1s-1h) for at most `max_retries` (0-16). Provider errors,
+lost leases and ambiguous sends are not retried. Restart, restore and
+routing reload hold unstarted work, schedules and pending deliveries.
+Review and resume each separately. Interrupted attempts cannot be resumed.
+Revocation stops new execution under the lost key; a surviving owner key
+can review held work, but cannot bypass changed agent or destination
+bindings. Disabling work stops dispatch without deleting records. Older
+backups may contain goals, events, results and previously acknowledged work.
+
 ## Delegated tasks
 
 An owner can explicitly start an isolated task under an agent-bound parent.
@@ -1069,7 +1315,7 @@ backup. Backups and restore previews can run while serving.
 
 The preview authenticates the archive, validates its format and reports counts
 for unexpired `sessions`, `notes` (including drafts and derived notes),
-`private_facts`, `shared_facts`, `reminders` and `attachments`, whether state
+`private_facts`, `shared_facts`, `work_items`, `reminders` and `attachments`, whether state
 exists and a revision. Restore replaces **all collections**, even when
 their routes are disabled. An older archive missing a collection replaces it
 with an empty one. Restoring an unacknowledged overdue reminder puts it back

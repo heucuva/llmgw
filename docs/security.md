@@ -346,6 +346,11 @@ listener_access:
 | `sessions:queue` | With read, write, chat and detach, submit or confirm a [queued detached turn](sessions.md#queued-detached-turns). Owner read access permits private review; cancellation also needs write access. |
 | `sessions:transfer` | With read, export an [encrypted conversation](sessions.md#encrypted-transfers); import also needs write and the original vault and owner link. |
 | `sessions:delegate` | With read, write, chat and detach, explicitly start an [isolated child task](sessions.md#delegated-tasks) on an allowed agent. |
+| `work:read` | Inspect the verified owner's [supervised work](sessions.md#supervised-work-and-jobs), results, history and inbox over native loopback. A session-specific inbox also requires `sessions:read`. |
+| `work:write` | With `work:read`, control or purge owned tasks. Execution requires `chat`. Tree delegation additionally requires `sessions:delegate` and every ancestor's allowlist. |
+| `work:schedule` | With read, write and chat, authorize bounded clock jobs or subscribe to a specific allowed event source. |
+| `work:events` | Push restricted metadata to a pre-existing subscribed job using the configured bridge username and key name. No read, execution or scheduling grant. |
+| `work:deliver` | With work execution permissions, select an allowlisted result webhook. Off-host HTTPS also requires explicit `allow_external` consent. Paired notifications instead require `notifications:send`. |
 | `memory:read` | List, search and read the owner's [private notes](sessions.md#private-notes) when enabled. Does not grant conversation access. |
 | `memory:write` | With `memory:read`, create, replace or delete the owner's ordinary notes. Enrolled notes also require `memory:evidence` and direct native loopback. |
 | `memory:evidence` | With `memory:read`, review the owner's [citations and correction history](sessions.md#note-evidence-and-correction-history) over direct native loopback. Enrollment, correction, purge and whole-note deletion also need `memory:write`. No automatic fetching or model access. |

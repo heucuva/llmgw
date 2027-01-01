@@ -29,6 +29,11 @@ const (
 	scopeSessionQueue    = "sessions:queue"
 	scopeSessionTransfer = "sessions:transfer"
 	scopeSessionDelegate = "sessions:delegate"
+	scopeWorkRead        = "work:read"
+	scopeWorkWrite       = "work:write"
+	scopeWorkSchedule    = "work:schedule"
+	scopeWorkEvents      = "work:events"
+	scopeWorkDeliver     = "work:deliver"
 	scopeMemoryRead      = "memory:read"
 	scopeMemoryWrite     = "memory:write"
 	scopeMemoryRecall    = "memory:recall"
@@ -96,6 +101,7 @@ func (config Config) listenerPermissions() (listenerPermissions, error) {
 			switch scope {
 			case scopeChat, scopeEmbeddings, scopeModels, scopeStatus, scopeProgress, scopeCache, scopeKeys, scopeRun, scopeWrite, scopeApprove,
 				scopeSessionRead, scopeSessionWrite, scopeSessionShare, scopeSessionDetach, scopeSessionQueue, scopeSessionTransfer, scopeSessionDelegate,
+				scopeWorkRead, scopeWorkWrite, scopeWorkSchedule, scopeWorkEvents, scopeWorkDeliver,
 				scopeMemoryRead, scopeMemoryWrite, scopeMemoryRecall, scopeMemoryAttach, scopeMemoryEvidence,
 				scopeKnowledgeRead, scopeKnowledgeWrite, scopeMemoryCapture,
 				scopeReminderRead, scopeReminderWrite, scopeAttachmentRead, scopeAttachmentWrite,

@@ -294,7 +294,7 @@ func (handler *Handler) replace(next Config, services map[string]*npu.Service) e
 		return err
 	}
 
-	if handler.queue != nil {
+	if handler.queue != nil || handler.board != nil {
 		handler.mu.Lock()
 		drained := handler.drained != nil && handler.active == 0
 		policy, store := *handler.config.Sessions, handler.router.options.Assistant
@@ -304,7 +304,8 @@ func (handler *Handler) replace(next Config, services map[string]*npu.Service) e
 		}
 
 		if err := policy.access(store, func(index sessionIndex, now time.Time) (bool, error) {
-			return index.holdPending(now), nil
+			held := index.holdPending(now)
+			return index.Work.recover(now) || held, nil
 		}); err != nil {
 			return fmt.Errorf("hold queued sessions for reload: %w", err)
 		}

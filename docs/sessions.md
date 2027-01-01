@@ -75,7 +75,8 @@ own sessions. The first version accepts text turns, not tools or attachments.
 Send the current `If-Match` for changes to the conversation above, including
 fork. Stale writes return 412. A simultaneous turn, archived conversation or
 changed input for an existing turn ID returns 409. Repeating a committed turn
-ID with identical text returns its saved answer without generating again.
+ID with identical text and the same [reviewed note selection](#attach-notes-to-one-turn)
+returns its saved answer without generating again.
 This only deduplicates retained turns. A crash or failed commit after a
 provider request can still incur cost. Read the session before retrying.
 
@@ -484,9 +485,10 @@ and [owner recovery](#recover-an-owner) for those operations.
 
 Personal memory is optional. The gateway saves only notes explicitly written
 by the owner. It never creates notes from a conversation, model response,
-tool, file or planner entry. Search is local. To use a note in a request,
-read it and include the selected text yourself. That text is then part of
-the request and subject to its normal storage and provider policies.
+tool, file or planner entry. Search is local. You can [attach reviewed notes
+to one turn](#attach-notes-to-one-turn) or copy text into a prompt yourself.
+Copied text becomes part of the request and is subject to its normal
+storage and provider policies.
 
 Merge `memory` into the [session storage settings](#enable-sessions) and add
 the relevant listener scopes. A notes-only user needs no chat or session
@@ -577,6 +579,52 @@ recall. Results use the current encrypted notes, with no derived index to
 clear. Deleting a note removes it from live recall, but restoring an older
 backup can bring back the text and its eligibility. Remove `memory.recall`
 and restart to pause recall without changing stored flags.
+
+### Attach notes to one turn
+
+**Local recall does not send notes to models. Attaching them does.** Normal
+routing applies, so configured classifiers, other processing models and
+generation providers, including remote providers, may receive the text.
+Their billing and retention policies apply. Never attach secrets.
+
+To enable attachments, set `allow_attach: true` inside the existing
+`sessions.memory.recall` block and restart. In addition to `chat`,
+`sessions:read` and `sessions:write`, the sender needs `memory:read`,
+`memory:recall` and `memory:attach`. Writing a note is not required.
+
+Review the exact text and revision of each eligible note. From a direct
+native loopback client, send `POST /v1/sessions/ID/turns` with the current
+conversation `If-Match`. Replace the example IDs and revisions with those
+from [recall](#ranked-note-recall) or the individual note:
+
+```json
+{
+  "id": "report-1",
+  "user": "Which units should I use in this report?",
+  "notes": [{"id": "NOTE_ID", "revision": "NOTE_REVISION"}],
+  "allow_note_routing": true
+}
+```
+
+`allow_note_routing: true` is required for every selection. The gateway
+checks the entire set before inference. Duplicate IDs, an empty selection
+or missing consent return 400. Unavailable, foreign or unmarked notes return
+404. A stale eligible revision returns 412. Exceeding the recall count or
+combined UTF-8 text budget returns 413; no note is skipped or truncated.
+
+The gateway supplies the accepted text in order as reference data in the
+current user message, never as system instructions. Later edits and deletion
+do not retract an accepted send. An immediate [detached turn](#detached-turns)
+can include notes with `sessions:detach`. Queued turns, child tasks, WebChat
+and the OpenAI session header do not support note attachments.
+
+Only the original question and the answer appear in the transcript.
+**The answer may quote a note**, making that content part of later context,
+shares, exports and backups. The encrypted session keeps a private fingerprint
+of the ordered IDs and revisions for retry checks, not another copy of the
+notes. Retrying with changed, reordered or missing references returns 409.
+Use `GET /v1/sessions/ID/turns/TURN` to read a saved answer without resending
+the selection.
 
 ## Private reminders
 

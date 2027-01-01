@@ -732,6 +732,11 @@ Both must be positive and no larger than the parent `max_notes` and
 `max_bytes`, respectively. Only explicitly marked note revisions qualify.
 Omit `recall` to disable it. Changes require a restart.
 
+`sessions.memory.recall.allow_attach` defaults to false. Enabling it lets
+authorized native clients [attach reviewed notes to one turn](sessions.md#attach-notes-to-one-turn)
+within the recall limits. This is a separate opt-in to normal model routing,
+including any configured remote providers. Each send requires explicit consent.
+
 Optional [private reminders](sessions.md#private-reminders) require
 `sessions.reminders` with positive per-owner `max_reminders` and `max_bytes`
 and separate listener scopes. One-time deadlines are evaluated on read.

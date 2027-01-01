@@ -2,11 +2,14 @@ package gateway
 
 import (
 	"encoding/json"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -189,7 +192,7 @@ func TestMemoryRecall(t *testing.T) {
 		}
 	}
 
-	memory.Recall = &MemoryRecallPolicy{MaxResults: 3, MaxBytes: 64}
+	memory.Recall = &MemoryRecallPolicy{MaxResults: 3, MaxBytes: 64, AllowAttach: true}
 	for _, ext := range []string{".json", ".yaml"} {
 		path := filepath.Join(t.TempDir(), "recall"+ext)
 		fixture.config.ExplicitDefaults = ext == ".yaml"
@@ -262,6 +265,162 @@ func TestMemoryRecall(t *testing.T) {
 
 	request(sibling, "DELETE", path, "", opted.Get("ETag"), 204)
 	checkEmpty(alice)
+}
+
+func TestSessionTurnNotes(t *testing.T) {
+	var calls atomic.Int32
+	generated := make(chan string, 4)
+	release := make(chan struct{})
+	provider := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		calls.Add(1)
+		body, _ := io.ReadAll(req.Body)
+		if req.URL.Path == "/classify/"+ChatAPI {
+			io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
+			return
+		}
+
+		generated <- string(body)
+		if strings.Contains(string(body), "background-question") {
+			select {
+			case <-release:
+			case <-req.Context().Done():
+				return
+			}
+		}
+
+		io.WriteString(out, `{"choices":[{"finish_reason":"stop","message":{"content":"answer"}}]}`)
+	}))
+	t.Cleanup(provider.Close)
+	fixture := newLibraryFixture(t, scopeMemoryRead, scopeMemoryWrite)
+	config := &fixture.config
+	config.Classification = workloadOnlyConfig().Classification
+	config.Model("classifier").BaseURL = provider.URL + "/classify"
+	config.Model(DefaultName).BaseURL = provider.URL
+	config.Sessions.MaxDetached = 1
+	config.Sessions.QuotaBytes = 16384
+	limits := &MemoryRecallPolicy{MaxResults: 2, MaxBytes: 25}
+	config.Sessions.Memory = &MemoryPolicy{MaxNotes: 6, MaxBytes: 256, Recall: limits}
+	users := config.ListenerAccess.Users
+	users["alice"] = append(users["alice"], scopeMemoryRecall, scopeMemoryAttach, scopeSessionDetach)
+	users["bob"] = append(users["bob"], scopeMemoryRecall, scopeChat, scopeSessionRead, scopeSessionWrite)
+	alice := fixture.issue("alice", "desktop", false)
+	bob := fixture.issue("bob", "desktop", false)
+	request := fixture.request
+	stop := fixture.start()
+	const notes = "/v1/memory/notes"
+	create := func(key, text string, eligible bool) turnNoteReference {
+		t.Helper()
+		data, _ := request(key, "POST", notes, string(planJSON(map[string]any{"text": text, "recall": eligible})), "", 201)
+		var ref turnNoteReference
+		if json.Unmarshal([]byte(data), &ref) != nil || ref.ID == "" || ref.Revision == "" {
+			t.Fatal("missing note reference")
+		}
+
+		return ref
+	}
+	first := create(alice, "private-alpha", true)
+	second := create(alice, "private-beta", true)
+	large := create(alice, "private-larger", true)
+	hidden := create(alice, "not approved", false)
+	foreign := create(bob, "private-bob", true)
+	data, created := request(alice, "POST", "/v1/sessions", `{}`, "", 201)
+	var chat conversation
+	if json.Unmarshal([]byte(data), &chat) != nil || chat.ID == "" {
+		t.Fatal("missing conversation")
+	}
+
+	base, tag := "/v1/sessions/"+chat.ID, created.Get("ETag")
+	turns := base + "/turns"
+	send := func(refs ...turnNoteReference) string {
+		return `{"id":"one","user":"question","allow_note_routing":true,"notes":` + string(planJSON(refs)) + `}`
+	}
+	input := send(first, second)
+	request(alice, "POST", turns, input, tag, 403)
+	stop()
+	limits.AllowAttach = true
+	stop = fixture.start()
+	request(bob, "POST", turns, input, tag, 403)
+	for _, header := range []string{"Origin", "X-Forwarded-For", "Sec-Fetch-Site"} {
+		request(alice, "POST", turns, input, tag, 403, header)
+	}
+
+	request(alice, "POST", turns, strings.Replace(input, `"allow_note_routing":true,`, "", 1), tag, 400)
+	request(alice, "POST", turns, strings.Replace(input, `"notes"`, `"queue":true,"detach":true,"notes"`, 1), tag, 400)
+	request(alice, "POST", turns, send(first, first), tag, 400)
+	request(alice, "POST", turns, send(first, foreign), tag, 404)
+	request(alice, "POST", turns, send(first, hidden), tag, 404)
+	request(alice, "POST", turns, send(first, turnNoteReference{ID: second.ID, Revision: "old"}), tag, 412)
+	request(alice, "POST", turns, send(first, large), tag, 413)
+	request(alice, "POST", turns, send(first, second, large), tag, 413)
+	if calls.Load() != 0 {
+		t.Fatal("rejected selection reached inference")
+	}
+
+	data, committed := request(alice, "POST", turns, input, tag, 200)
+	upstream := <-generated
+	var payload struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if json.Unmarshal([]byte(upstream), &payload) != nil || len(payload.Messages) != 1 || payload.Messages[0].Role != "user" ||
+		!strings.Contains(payload.Messages[0].Content, `["private-alpha","private-beta"]`) ||
+		!strings.HasSuffix(payload.Messages[0].Content, "question") || strings.Contains(upstream, first.ID) ||
+		strings.Contains(upstream, first.Revision) || strings.Contains(upstream, "private-larger") {
+		t.Fatal("unexpected upstream note data, order or role")
+	}
+
+	transcript, _ := request(alice, "GET", base, "", "", 200)
+	if !strings.Contains(data, `"user":"question"`) || strings.Contains(transcript+data, "private-") ||
+		strings.Contains(transcript+data, first.ID) || strings.Contains(transcript+data, "note_digests") {
+		t.Fatal("turn persisted or returned private reference data")
+	}
+
+	before := calls.Load()
+	stop()
+	fixture.start()
+	request(alice, "POST", turns, input, tag, 200)
+	request(alice, "POST", turns, send(second, first), tag, 409)
+	request(alice, "POST", turns, `{"id":"one","user":"question"}`, tag, 409)
+	if calls.Load() != before {
+		t.Fatal("turn retry called a provider")
+	}
+
+	_, next := request(alice, "POST", turns, `{"id":"two","user":"follow up"}`, committed.Get("ETag"), 200)
+	if body := <-generated; strings.Contains(body, "private-") || !strings.Contains(body, "answer") {
+		t.Fatal("later turn inherited note text or lost the completed answer")
+	}
+
+	detached := `{"id":"three","user":"background-question","detach":true,"allow_note_routing":true,"notes":` +
+		string(planJSON([]turnNoteReference{second})) + `}`
+	_, accepted := request(alice, "POST", turns, detached, next.Get("ETag"), 202)
+	select {
+	case body := <-generated:
+		if !strings.Contains(body, "private-beta") || strings.Contains(body, "private-alpha") {
+			t.Fatal("incorrect detached note selection")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("detached send did not start")
+	}
+
+	request(alice, "DELETE", notes+"/"+second.ID, "", `"`+second.Revision+`"`, 204)
+	close(release)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		status, _ := request(alice, "GET", base+"/task", "", "", 200)
+		if strings.Contains(status, `"state":"completed"`) {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatal("detached snapshot did not commit", status)
+		}
+	}
+
+	_, current := request(alice, "GET", accepted.Get("Location"), "", "", 200)
+	request(alice, "POST", turns, detached, next.Get("ETag"), 200)
+	request(alice, "PATCH", base, `{"reset":true}`, current.Get("ETag"), 200)
+	request(alice, "GET", base, "", "", 200)
 }
 
 func TestMemoryRetention(t *testing.T) {

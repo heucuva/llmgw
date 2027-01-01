@@ -274,11 +274,17 @@ func (handler *Handler) serveSession(out http.ResponseWriter, req *http.Request)
 
 		chat.touch(now, policy)
 		if req.Method == http.MethodPost {
-			index.Sessions[chat.ID] = &storedSession{Owner: owner, Username: entry.Username, Conversation: chat}
+			created := &storedSession{Owner: owner, Username: entry.Username, Conversation: chat}
+			if id != "" && !patch.Reset {
+				created.NoteDigests = index.Sessions[id].NoteDigests
+			}
+
+			index.Sessions[chat.ID] = created
 		} else {
 			index.Sessions[id].Conversation = chat
 			index.Sessions[id].ResponseID = ""
 			if patch.Reset {
+				index.Sessions[id].NoteDigests = nil
 				index.Sessions[id].Draft = nil
 				index.Sessions[id].Receipt = nil
 				index.Sessions[id].Pending = nil

@@ -33,8 +33,9 @@ type MemoryPolicy struct {
 }
 
 type MemoryRecallPolicy struct {
-	MaxResults int            `json:"max_results"`
-	MaxBytes   units.ByteSize `json:"max_bytes"`
+	MaxResults  int            `json:"max_results"`
+	MaxBytes    units.ByteSize `json:"max_bytes"`
+	AllowAttach bool           `json:"allow_attach,omitempty"`
 }
 
 type storedNote struct {
@@ -157,12 +158,16 @@ func (index sessionIndex) saveNote(policy MemoryPolicy, stored storedNote) error
 	return nil
 }
 
-func (handler *Handler) permitsRecall(req *http.Request, username string) bool {
+func (handler *Handler) recallPolicy(req *http.Request, username string) *MemoryRecallPolicy {
 	handler.mu.Lock()
 	listen, memory := handler.config.Listen, handler.config.Sessions.Memory
 	handler.mu.Unlock()
-	return memory.Recall != nil && handler.router.permissions.allows(username, scopeMemoryRecall) &&
-		!req.URL.ForceQuery && directNativeRequest(req, listen)
+	if memory == nil || !handler.router.permissions.allows(username, scopeMemoryRecall) ||
+		req.URL.ForceQuery || !directNativeRequest(req, listen) {
+		return nil
+	}
+
+	return memory.Recall
 }
 
 func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Request) {
@@ -175,7 +180,7 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 	id := req.PathValue("id")
 	search := req.Pattern == "POST /v1/memory/notes/search"
 	recall := req.Pattern == "POST /v1/memory/notes/recall"
-	if recall && !handler.permitsRecall(req, entry.Username) {
+	if recall && handler.recallPolicy(req, entry.Username) == nil {
 		writeError(out, http.StatusForbidden, "direct local memory recall permission required")
 		return
 	}
@@ -222,7 +227,7 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 				return
 			}
 
-			if input.Recall && !handler.permitsRecall(req, entry.Username) {
+			if input.Recall && handler.recallPolicy(req, entry.Username) == nil {
 				writeError(out, http.StatusForbidden, "direct local memory recall permission required")
 				return
 			}

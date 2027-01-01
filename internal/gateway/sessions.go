@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math"
@@ -37,13 +39,14 @@ type sessionIndex struct {
 }
 
 type storedSession struct {
-	Receipt      *sessionReceipt `json:"receipt,omitempty"`
-	Pending      *pendingTurn    `json:"pending,omitempty"`
-	ResponseID   string          `json:"response_id,omitempty"`
-	Draft        *sessionDraft   `json:"draft,omitempty"`
-	Owner        string          `json:"owner"`
-	Username     string          `json:"username"`
-	Conversation conversation    `json:"conversation"`
+	NoteDigests  map[string]string `json:"note_digests,omitempty"`
+	Receipt      *sessionReceipt   `json:"receipt,omitempty"`
+	Pending      *pendingTurn      `json:"pending,omitempty"`
+	ResponseID   string            `json:"response_id,omitempty"`
+	Draft        *sessionDraft     `json:"draft,omitempty"`
+	Owner        string            `json:"owner"`
+	Username     string            `json:"username"`
+	Conversation conversation      `json:"conversation"`
 }
 
 type conversation struct {
@@ -204,6 +207,13 @@ func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bo
 			}
 
 			seen[turn.ID] = true
+		}
+
+		for turn, fingerprint := range session.NoteDigests {
+			digest, err := hex.DecodeString(fingerprint)
+			if chat.Parent != "" || !seen[turn] || err != nil || len(digest) != sha256.Size {
+				return sessionIndex{}, false, errors.New("invalid session note selection fingerprint")
+			}
 		}
 
 		if receipt := session.Receipt; receipt != nil && !receipt.valid(seen) {

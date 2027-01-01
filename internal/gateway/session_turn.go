@@ -3,7 +3,10 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"net/http"
@@ -11,11 +14,54 @@ import (
 	"time"
 
 	"github.com/heucuva/llmgw/internal/apikey"
-	"github.com/heucuva/llmgw/internal/codec"
 	"github.com/heucuva/llmgw/internal/units"
 )
 
-var errTurnConflict = errors.New("session archived, busy or turn ID already used with different input")
+var (
+	errTurnConflict = errors.New("session archived, busy or turn ID already used with different input")
+	errTurnNotes    = errors.New("expected distinct note IDs and reviewed revisions")
+	errNoteRevision = errors.New("selected note changed; review its current revision")
+	errNoteBudget   = errors.New("selected notes exceed the recall budget")
+)
+
+type turnNoteReference struct {
+	ID       string `json:"id"`
+	Revision string `json:"revision"`
+}
+
+func (index sessionIndex) turnNotes(owner, username string, refs []turnNoteReference, limits MemoryRecallPolicy) ([]string, error) {
+	if len(refs) > limits.MaxResults {
+		return nil, errNoteBudget
+	}
+
+	remaining := limits.MaxBytes
+	seen := make(map[string]bool)
+	texts := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if seen[ref.ID] || !apikey.ValidName(ref.ID) || !apikey.ValidName(ref.Revision) {
+			return nil, errTurnNotes
+		}
+
+		seen[ref.ID] = true
+		stored, ok := index.Notes[ref.ID]
+		if !ok || stored.Owner != owner || stored.Username != username || !stored.Note.Recall {
+			return nil, errNoteMissing
+		}
+
+		if stored.Note.Revision != ref.Revision {
+			return nil, errNoteRevision
+		}
+
+		remaining -= units.ByteSize(len(stored.Note.Text))
+		if remaining < 0 {
+			return nil, errNoteBudget
+		}
+
+		texts = append(texts, stored.Note.Text)
+	}
+
+	return texts, nil
+}
 
 type sessionReply struct {
 	header http.Header
@@ -136,11 +182,13 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 	entry, _ := req.Context().Value(identityKey{}).(apikey.Entry)
 	id := req.PathValue("id")
 	var input struct {
-		DraftRevision string `json:"draft_revision"`
-		ID            string `json:"id"`
-		User          string `json:"user"`
-		Detach        bool   `json:"detach"`
-		Queue         bool   `json:"queue"`
+		DraftRevision    string          `json:"draft_revision"`
+		ID               string          `json:"id"`
+		User             string          `json:"user"`
+		Detach           bool            `json:"detach"`
+		Queue            bool            `json:"queue"`
+		Notes            json.RawMessage `json:"notes"`
+		AllowNoteRouting bool            `json:"allow_note_routing"`
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(out, req.Body, int64(handler.router.workers.runtime.RequestBytes)))
 	if err != nil {
@@ -149,7 +197,7 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 	}
 
 	defer clear(data)
-	if codec.Decode(data, &input) != nil || !apikey.ValidName(input.ID) || strings.TrimSpace(input.User) == "" {
+	if jsonv2.Unmarshal(data, &input, jsonv2.RejectUnknownMembers(true)) != nil || !apikey.ValidName(input.ID) || strings.TrimSpace(input.User) == "" {
 		writeError(out, http.StatusBadRequest, "expected a turn id and user text")
 		return
 	}
@@ -157,6 +205,31 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 	if input.Queue && !input.Detach {
 		writeError(out, http.StatusBadRequest, "queue requires an explicit detached turn")
 		return
+	}
+
+	var refs []turnNoteReference
+	var noteDigest string
+	if input.Notes != nil || input.AllowNoteRouting {
+		if input.Queue || !input.AllowNoteRouting {
+			writeError(out, http.StatusBadRequest, "notes require allow_note_routing: true and cannot be queued")
+			return
+		}
+
+		limits := handler.recallPolicy(req, entry.Username)
+		permissions := handler.router.permissions
+		if req.Context().Value(webChatKey{}) != nil || limits == nil || !limits.AllowAttach ||
+			!permissions.allows(entry.Username, scopeMemoryRead) || !permissions.allows(entry.Username, scopeMemoryAttach) {
+			writeError(out, http.StatusForbidden, "direct local note attachment permission required")
+			return
+		}
+
+		if jsonv2.Unmarshal(input.Notes, &refs, jsonv2.RejectUnknownMembers(true)) != nil || len(refs) == 0 {
+			writeError(out, http.StatusBadRequest, errTurnNotes.Error())
+			return
+		}
+
+		digest := sha256.Sum256(planJSON(refs))
+		noteDigest = hex.EncodeToString(digest[:])
 	}
 
 	if input.Queue && (handler.queue == nil || !handler.router.permissions.allows(entry.Username, scopeSessionQueue)) {
@@ -189,7 +262,7 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 				continue
 			}
 
-			if saved.User != turn.User {
+			if saved.User != turn.User || session.NoteDigests[turn.ID] != noteDigest {
 				return false, errTurnConflict
 			}
 
@@ -209,6 +282,15 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 			return false, errTurnConflict
 		}
 
+		var texts []string
+		if len(refs) != 0 {
+			var err error
+			texts, err = index.turnNotes(owner, entry.Username, refs, *policy.Memory.Recall)
+			if err != nil {
+				return false, err
+			}
+		}
+
 		var claimErr error
 		waitingAhead := input.Detach && handler.queue != nil && index.nextQueued() != nil
 		flight, claimErr = handler.claimSessionTurn(req.Context(), entry, chat, turn.ID, input.DraftRevision, input.Detach, waitingAhead)
@@ -218,8 +300,13 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 			return true, index.enqueue(session, pending, entry, *policy.DetachedQueue, now)
 		}
 
-		if claimErr != nil || !input.Detach {
+		if claimErr != nil {
 			return false, claimErr
+		}
+
+		flight.noteTexts, flight.noteDigest = texts, noteDigest
+		if !input.Detach {
+			return false, nil
 		}
 
 		flight.owner = owner
@@ -230,12 +317,23 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 		handler.releaseSessionTurn(id, flight)
 	}
 
-	if errors.Is(err, errDetachedLimit) {
+	switch {
+	case errors.Is(err, errTurnNotes):
+		writeError(out, http.StatusBadRequest, err.Error())
+		return
+	case errors.Is(err, errNoteMissing):
+		writeError(out, http.StatusNotFound, err.Error())
+		return
+	case errors.Is(err, errNoteRevision):
+		writeError(out, http.StatusPreconditionFailed, err.Error())
+		return
+	case errors.Is(err, errNoteBudget):
+		writeError(out, http.StatusRequestEntityTooLarge, err.Error())
+		return
+	case errors.Is(err, errDetachedLimit):
 		writeError(out, http.StatusTooManyRequests, err.Error())
 		return
-	}
-
-	if err != nil {
+	case err != nil:
 		sessionError(out, err)
 		return
 	}

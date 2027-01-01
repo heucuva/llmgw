@@ -82,6 +82,7 @@ func (config Config) RelinkSession(store *apikey.AssistantStore, keys *apikey.St
 					index.removeChildren(id)
 					session.Owner = owner
 					session.ResponseID = ""
+					session.NoteDigests = nil
 					session.Receipt = nil
 					session.Pending = nil
 					session.Draft = nil

@@ -258,6 +258,7 @@ type Handler struct {
 	detached      int
 	closing       bool
 	shares        *shareApprovals
+	identity      *identityRuntime
 	mu            sync.Mutex
 	config        Config
 	change        ProfileChange
@@ -269,6 +270,7 @@ type Handler struct {
 
 func (handler *Handler) Close() error {
 	handler.stopSessionTurns()
+	handler.identity.clearPending()
 	if handler.board != nil {
 		handler.board.stop()
 	}
@@ -348,7 +350,7 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 		return nil, err
 	}
 
-	api := &router{workers: workers, options: options, session: rand.Text()[:sessionLength], agents: config.Agents}
+	api := &router{workers: workers, options: options, session: rand.Text()[:sessionLength], agents: config.resolvedAgents()}
 	api.agentLimits = config.agentLimits()
 	api.permissions, err = config.listenerPermissions()
 	if err != nil {
@@ -482,6 +484,19 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 
 		if config.Sessions != nil {
 			handler.turns = make(map[string]*sessionFlight)
+			if config.ListenerAccess.Identity != nil {
+				handler.identity = newIdentityRuntime(config)
+				handler.registerIdentity(register)
+			}
+
+			for _, agent := range api.agents {
+				if agent.Workspace != nil {
+					register("GET /v1/sessions/{id}/workspace", scopeWorkspace, api.permissions.require(scopeSessionRead, handler.serveWorkspace))
+					register("GET /v1/sessions/{id}/workspace/{file}", scopeWorkspace, api.permissions.require(scopeSessionRead, handler.serveWorkspace))
+					break
+				}
+			}
+
 			if policy := config.Sessions.WebChat; policy != nil {
 				handler.webchat = newWebChatAccess(*policy)
 				register("POST /v1/webchat/code", scopeWebChatLogin, api.permissions.require(scopeSessionRead, handler.issueWebChatCode))
@@ -592,7 +607,7 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 		register("GET /v1/keys", scopeKeys, api.listKeys)
 		register("GET /v1/cache", scopeCache, handler.serveCache)
 		register("GET /v1/cache/{ref}", scopeCache, handler.serveCache)
-		handler.Handler = authenticated(options.Keys, mux)
+		handler.Handler = authenticated(options.Keys, api.permissions.limitPrincipals(mux))
 		if handler.notifications != nil {
 			receive := http.NewServeMux()
 			receive.HandleFunc(notificationRedeem, handler.serveNotification)
@@ -624,6 +639,8 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 			handler.Close()
 			return nil, err
 		}
+
+		handler.tools.access = config.ListenerAccess
 	}
 
 	if config.Sessions != nil {

@@ -369,6 +369,11 @@ listener_access:
 | `webchat:login` | With `sessions:read`, request a [one-time WebChat sign-in](clients.md#webchat). Creating sessions or changing drafts additionally requires `sessions:write`; sending also requires `chat`. |
 | `tools:read` | List, search and describe only [registered WASI tools](configuration.md#managed-wasi-tools) that explicitly allow this username. |
 | `tools:invoke` | With `tools:read` and the individual tool allowlist, make a direct local [text filter call](clients.md#managed-tools). No model or WebChat access. |
+| `workspace:read` | With `sessions:read`, preview operator-registered [project text](sessions.md#workspace-and-preference-turns). A turn additionally needs normal send permission and consent. |
+| `identity:pair` | Review, pair, confirm and revoke the owner's registered outside identities. |
+| `identity:bridge` | Redeem a pairing or send a stateless question for the exact registered bridge key and sender only. |
+| `identity:receipts` | Read the verified owner's bounded decision history. |
+| `actions:decide` | Review and decide only [protected actions](clients.md#independent-action-review) assigned to this independent listener user. Separate from sharing approvals. |
 | `mcp:read` | With `tools:read` and each tool's allowlist, read only [MCP catalog resources](clients.md#mcp-resources) over stateless loopback HTTP. No tool execution through MCP. |
 
 Invalid credentials return HTTP 401. Valid credentials without permission
@@ -379,6 +384,90 @@ workflow edits do not consume the allowance. Excess requests return 429
 and `Retry-After` in seconds without extending the window. Limits are held
 in memory and reset on a fresh server process. Omit a user's limit to leave
 their request rate unrestricted.
+
+### Access profiles and pairing
+
+Configure profiles under `listener_access`. The example assumes an
+unlocked assistant vault, sessions, an existing `review` agent with
+project `release` and a registered `format` tool. Merge the permissions
+with your existing `users`; do not grant a bridge ordinary chat or
+session access just to enable pairing.
+
+```yaml
+listener_access:
+  users:
+    alice: [chat, identity:pair, identity:receipts, tools:read, tools:invoke]
+    relay: [identity:bridge]
+    robin: [actions:decide]
+  profiles:
+    owner:
+      scopes: {deny: [workflows:run]}
+      tools: {allow: [format]}
+      limit: {requests: 60, window: 1m}
+    paired:
+      scopes: {allow: [chat]}
+      limit: {requests: 5, window: 1m}
+  user_profiles: {alice: owner}
+  identity:
+    ttl: 5m
+    max_pending: 16
+    max_receipts: 100
+    tools: {format: robin}
+    registrations:
+      desk:
+        user: alice
+        bridge: relay
+        key_name: inbox
+        profile: paired
+        sender: {account: support, channel: local, peer: a1, group: staff, device: desktop}
+    bindings:
+      - {account: support, agent: review}
+      - {account: support, peer: a1, thread: release, agent: review, project: release}
+```
+
+Profile `scopes`, `tools` and `destinations` (registered work webhook
+names) can each specify `allow` and `deny` lists. A nonempty allowlist
+narrows existing grants; deny always wins. The profile does not replace a
+tool's users, a webhook's audience or an agent's own allowlist. Use
+`destinations: {allow: [report]}` to narrow work delivery and
+`identity.webhooks: {report: robin}` to protect the exact result of each
+run. Only named targets in `identity.tools` and `identity.webhooks` require
+action approval. Profile limits count authenticated listener requests
+across sibling keys, including reads, and apply in addition to inference
+limits. Work generation and paired chat also charge the owner. Pairings
+have a separate per-registration limit when configured.
+
+`identity` requires sessions, a positive TTL of at most 15 minutes, a
+shared pending-code/review limit and a positive per-owner receipt limit.
+Use direct native loopback requests:
+
+1. The owner lists `GET /v1/identity/links`, checks the registered sender
+   and requests `POST /v1/identity/links/desk/code` with an empty body.
+   Pass the one-time `code` privately to the designated bridge.
+2. The bridge uses its registered named bearer key to post `code` and
+   the exact `sender` object to `/v1/identity/links/desk/redeem`.
+   Both the issuing and redeeming keys must still be active. Reissuing a
+   code invalidates the prior code for that registration.
+3. The bridge must verify the external sender itself. For each question
+   `POST /v1/identity/links/desk/ask` with the same `sender`, optional
+   `thread`, `text` and `"allow_routing":true`. No inference without
+   consent. Exact account/peer/thread beats account/peer, then account.
+   Duplicate bindings are invalid. An unavailable or unauthorized match
+   does not fall back. Ordinary routing, including configured remote
+   providers, returns `agent`, `project` and `answer` only. No transcript,
+   file, preference, memory or tool access travels with a paired request.
+4. After restart or restore the owner must `POST /v1/identity/links/desk/confirm`
+   with an empty body. Changed registration or bridge key requires fresh
+   pairing. `DELETE /v1/identity/links/desk` revokes the link and code.
+   Owner rotation preserves continuity; losing all keys and recreating a
+   username does not. Revocation cannot undo already submitted inference.
+
+`GET /v1/identity/receipts` returns encrypted-at-rest decisions containing
+actor, action, target, policy revision, outcome and time, not arguments,
+codes or bearer keys. This is bounded policy history, not a transcript or
+proof of remote delivery. Administrator credentials are separate. These
+controls assume trusted host operators and registered bridges; they do not
+isolate hostile tenants sharing a host.
 
 ### Notification grants
 

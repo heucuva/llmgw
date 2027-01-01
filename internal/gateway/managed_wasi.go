@@ -23,6 +23,7 @@ var (
 )
 
 type managedRuntime struct {
+	access  *ListenerAccess
 	engine  wazero.Runtime
 	modules map[string]wazero.CompiledModule
 	policy  ManagedToolPolicy

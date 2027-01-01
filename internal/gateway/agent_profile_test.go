@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -15,6 +17,187 @@ import (
 
 	"github.com/heucuva/llmgw/internal/units"
 )
+
+func TestAgentWorkspaceTurns(t *testing.T) {
+	f := newMemoryFixture(t)
+	config := &f.config
+	config.ListenerAccess.Users["alice"] = append(config.ListenerAccess.Users["alice"], scopeWorkspace)
+	config.AgentTemplates = map[string]AgentTemplate{"editor": {Version: 1, Instructions: "template-instruction"}}
+	config.AgentTeams = map[string]AgentTeam{"reviewers": {Guidance: "team-instruction"}}
+	config.Agents = make(map[string]AgentProfile)
+	write := func(root, name, text string) string {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		sum := sha256.Sum256([]byte(text))
+		return hex.EncodeToString(sum[:])
+	}
+	for _, name := range []string{"red", "blue"} {
+		root := t.TempDir()
+		hash := write(root, "guide.txt", name+"-guide")
+		write(root, "source.txt", name+"-reference")
+		config.Agents[name] = AgentProfile{
+			Template: "editor", Team: "reviewers", Identity: name + "-identity", Personality: name + "-voice", Bootstrap: name + "-start",
+			Users: []string{"alice"}, Instructions: name + "-policy", Projects: map[string]string{"release": root}, PreferenceBytes: 64,
+			Workspace: &AgentWorkspace{MaxBytes: 128, Projects: map[string]map[string]WorkspaceFile{
+				"release": {"manual": {Path: "source.txt"}, "guide": {Path: "guide.txt", GuidanceSHA256: hash}},
+			}},
+		}
+	}
+
+	for _, ext := range []string{".json", ".yaml", ".explicit.json", ".explicit.yaml"} {
+		config.ExplicitDefaults = strings.Contains(ext, "explicit")
+		path := filepath.Join(t.TempDir(), "agent"+ext)
+		if err := config.Save(path); err != nil {
+			t.Fatal(err)
+		}
+
+		loaded, err := Load(path)
+		if err != nil || !reflect.DeepEqual(loaded.Agents, config.Agents) || loaded.resolvedAgent("red").revision() != config.resolvedAgent("red").revision() {
+			t.Fatal("agent configuration did not round trip", err)
+		}
+	}
+
+	stop := f.start()
+	req := f.request
+	create := func(name string) (string, string) {
+		t.Helper()
+		settings := map[string]string{"agent": name, "project": "release", "agent_revision": config.resolvedAgent(name).revision()}
+		body, h := req(f.alice, "POST", "/v1/sessions", string(planJSON(settings)), "", 201)
+		var chat conversation
+		if json.Unmarshal([]byte(body), &chat) != nil || chat.ID == "" {
+			t.Fatal("missing agent session")
+		}
+
+		return "/v1/sessions/" + chat.ID, h.Get("ETag")
+	}
+	red, tag := create("red")
+	blue, blueTag := create("blue")
+	req(f.alice, "POST", "/v1/memory/notes", `{"agent":"red","text":"private-choice","kind":"preference","recall":true}`, "", 201)
+	req(f.alice, "GET", red+"/workspace/manual", "", "", 403, "Origin")
+	req(f.alice, "GET", red+"/workspace/unknown", "", "", 404)
+	body, _ := req(f.alice, "GET", red+"/workspace/manual", "", "", 200)
+	var preview struct{ Revision, Text string }
+	if json.Unmarshal([]byte(body), &preview) != nil || preview.Revision == "" || preview.Text != "red-reference" || strings.Contains(body, "source.txt") {
+		t.Fatal("invalid file preview")
+	}
+
+	turn := `{"id":"first","user":"read this","allow_note_routing":true,"include_preferences":true,"allow_workspace_routing":true,"workspace":{"guidance":true,"files":[{"name":"manual","revision":"` + preview.Revision + `"}]}}`
+	req(f.alice, "POST", red+"/turns", strings.Replace(turn, `"allow_workspace_routing":true,`, "", 1), tag, 403)
+	req(f.alice, "POST", blue+"/turns", turn, blueTag, 412)
+	root := config.Agents["red"].Projects["release"]
+	write(root, "guide.txt", "different")
+	req(f.alice, "POST", red+"/turns", turn, tag, 412)
+	write(root, "guide.txt", "red-guide")
+	write(root, "source.txt", "changed")
+	req(f.alice, "POST", red+"/turns", turn, tag, 412)
+	write(root, "source.txt", "red-reference")
+	if f.drain() != "" {
+		t.Fatal("unreviewed workspace content was sent")
+	}
+
+	_, h := req(f.alice, "POST", red+"/turns", turn, tag, 200)
+	payload := f.drain()
+	for _, value := range []string{"red-reference", "red-guide", "private-choice", "red-identity", "red-voice", "red-start", "red-policy", "team-instruction", "template-instruction"} {
+		if !strings.Contains(payload, value) {
+			t.Fatalf("missing %s", value)
+		}
+	}
+
+	if strings.Contains(payload, "blue-") || strings.Contains(payload, "source.txt") {
+		t.Fatal("unrelated file or agent context sent")
+	}
+
+	req(f.alice, "POST", red+"/turns", turn, tag, 200)
+	req(f.alice, "POST", red+"/turns", `{"id":"first","user":"read this"}`, tag, 409)
+	if f.drain() != "" {
+		t.Fatal("retry resubmitted context")
+	}
+
+	_, h = req(f.alice, "POST", red+"/turns", `{"id":"second","user":"another"}`, h.Get("ETag"), 200)
+	tag = h.Get("ETag")
+	if payload := f.drain(); strings.Contains(payload, "red-reference") || strings.Contains(payload, "red-guide") || strings.Contains(payload, "private-choice") {
+		t.Fatal("workspace or preferences persisted into another turn")
+	}
+
+	req(f.alice, "POST", blue+"/turns", `{"id":"first","user":"blue question","allow_note_routing":true,"include_preferences":true,"allow_workspace_routing":true,"workspace":{"guidance":true}}`, blueTag, 200)
+	if payload := f.drain(); !strings.Contains(payload, "blue-guide") || strings.Contains(payload, "red-") || strings.Contains(payload, "private-choice") || strings.Contains(payload, "another") {
+		t.Fatal("agents did not have separate contexts")
+	}
+
+	stop()
+	next := *config
+	next.AgentTemplates = map[string]AgentTemplate{"editor": {Version: 2, Instructions: "template-instruction"}}
+	if profileDiff(*config, next).State != "restart" {
+		t.Fatal("template upgrade was hot reloaded")
+	}
+
+	config.AgentTemplates = next.AgentTemplates
+	stop = f.start()
+	req(f.alice, "POST", red+"/turns", `{"id":"third","user":"upgrade"}`, tag, 409)
+	stop()
+	delete(config.Agents, "red")
+	f.start()
+	req(f.alice, "POST", red+"/turns", `{"id":"third","user":"removed"}`, tag, 409)
+	body, _ = req(f.alice, "GET", red, "", "", 200)
+	if !strings.Contains(body, "another") || strings.Contains(body, "red-reference") || f.drain() != "" {
+		t.Fatal("removal damaged private history or allowed stale generation")
+	}
+}
+
+func TestAgentWorkspaceAndMemoryLimits(t *testing.T) {
+	f := newMemoryFixture(t)
+	limit := units.ByteSize(4)
+	root := t.TempDir()
+	files := map[string]WorkspaceFile{"sample": {Path: "../outside.txt"}}
+	agent := AgentProfile{Users: []string{"alice"}, Instructions: "only", MemoryBytes: &limit, PreferenceBytes: 16, Projects: map[string]string{"alpha": root},
+		Workspace: &AgentWorkspace{MaxBytes: 6, Projects: map[string]map[string]WorkspaceFile{"alpha": files}}}
+	f.config.Agents = map[string]AgentProfile{"limited": agent}
+	if f.config.Validate() == nil {
+		t.Fatal("accepted escaping filename")
+	}
+
+	files["sample"] = WorkspaceFile{Path: "safe.txt"}
+	if err := os.WriteFile(filepath.Join(root, "safe.txt"), []byte(`"""`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, revision, err := agent.projectText("alpha", "sample", 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	selection := workspaceSelection{Files: []workspaceReference{{Name: "sample", Revision: revision}}}
+	if _, err := agent.workspaceContext("alpha", selection); err != errWorkspaceBudget {
+		t.Fatal("accepted escaped JSON beyond the workspace budget", err)
+	}
+
+	f.start()
+	req := f.request
+	body, _ := req(f.alice, "POST", "/v1/memory/notes", `{"text":"oversize","kind":"preference","agent":"limited","recall":true}`, "", 201)
+	var note memoryNote
+	if json.Unmarshal([]byte(body), &note) != nil {
+		t.Fatal("missing preference")
+	}
+
+	body, h := req(f.alice, "POST", "/v1/sessions", `{"agent":"limited","agent_revision":"`+agent.revision()+`"}`, "", 201)
+	var chat conversation
+	if json.Unmarshal([]byte(body), &chat) != nil {
+		t.Fatal("missing chat")
+	}
+
+	path := "/v1/sessions/" + chat.ID + "/turns"
+	for _, selection := range []string{`"include_preferences":true`, `"notes":[{"id":"` + note.ID + `","revision":"` + note.Revision + `"}]`} {
+		req(f.alice, "POST", path, `{"id":"one","user":"question","allow_note_routing":true,`+selection+`}`, h.Get("ETag"), 413)
+	}
+
+	req(f.alice, "POST", path, `{"id":"one","user":"oversize","allow_note_routing":true,"recall":{"mode":"keyword"}}`, h.Get("ETag"), 200)
+	if payload := f.drain(); strings.Contains(payload, note.ID) || !strings.Contains(payload, "oversize") {
+		t.Fatal("active recall ignored agent memory cap")
+	}
+}
 
 func agentFixture(t *testing.T) (Config, Options, string, string, *atomic.Int32) {
 	t.Helper()

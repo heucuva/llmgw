@@ -99,11 +99,13 @@ func legacyCooldown(minutes int) (units.Duration, error) {
 }
 
 type Config struct {
-	Sessions               *SessionPolicy          `json:"sessions,omitempty"`
-	Agents                 map[string]AgentProfile `json:"agents,omitempty"`
-	AgentCards             map[string]string       `json:"agent_cards,omitempty"`
-	AssistantVault         *apikey.Config          `json:"assistant_vault,omitempty"`
-	ProviderVault          *apikey.Config          `json:"provider_vault,omitempty"`
+	Sessions               *SessionPolicy           `json:"sessions,omitempty"`
+	Agents                 map[string]AgentProfile  `json:"agents,omitempty"`
+	AgentTemplates         map[string]AgentTemplate `json:"agent_templates,omitempty"`
+	AgentTeams             map[string]AgentTeam     `json:"agent_teams,omitempty"`
+	AgentCards             map[string]string        `json:"agent_cards,omitempty"`
+	AssistantVault         *apikey.Config           `json:"assistant_vault,omitempty"`
+	ProviderVault          *apikey.Config           `json:"provider_vault,omitempty"`
 	providers              *apikey.ProviderStore
 	EmbeddingSpaces        map[string]EmbeddingSpace     `json:"embedding_spaces,omitempty"`
 	ProviderAccounts       map[string]ProviderAccount    `json:"provider_accounts,omitempty"`

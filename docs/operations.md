@@ -619,7 +619,8 @@ a reload. Invalid or missing files leave the working configuration active.
 - **Relaunch `serve`:** Changes to `admin` require a new foreground process.
   This also applies to `runtime.workflow_team` if console workflows use the
   profile team. An inference restart does not recreate the console.
-- **Restart the gateway:** Changes to `listen`, `api_keys`, `listener_access`, `runtime.ollama_binary`,
+- **Restart the gateway:** Changes to `listen`, `api_keys`, `listener_access`,
+  `agents`, `agent_templates`, `agent_teams`, `runtime.ollama_binary`,
   `runtime.quiet`, `runtime.request_usage`, `runtime.workflow_team`
   and the HTTP server's `header_bytes`, `header_timeout`, `read_timeout` or
   `idle_timeout` require restarting the server. Changes to an active persistent
@@ -627,6 +628,14 @@ a reload. Invalid or missing files leave the working configuration active.
   using the most restrictive action. Use **Administration > Restart** or
   relaunch `serve`. The console's own HTTP listener keeps the settings it had
   at process startup. Changing environment variables also requires a new process.
+
+After a restart or restore, [registered links](security.md#access-profiles-and-pairing)
+remain inactive until their owner confirms each one. Inspect restored
+registrations before confirming: the backup may predate a revocation.
+Transient pairing codes and [action approvals](clients.md#independent-action-review)
+are not recoverable. A successful routing reload also clears them. Review
+held webhook results again before resuming; never retry uncertain sends
+automatically.
 
 During a drain, accepted inference requests, including streams and work
 waiting in model pools, finish under their existing limits. The gateway

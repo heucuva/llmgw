@@ -14,6 +14,8 @@ type AssistantRestore struct {
 	PrivateFacts int    `json:"private_facts"`
 	SharedFacts  int    `json:"shared_facts"`
 	WorkItems    int    `json:"work_items"`
+	Links        int    `json:"identity_links,omitempty"`
+	Decisions    int    `json:"decisions,omitempty"`
 	Reminders    int    `json:"reminders"`
 	Attachments  int    `json:"attachments"`
 	Applied      bool   `json:"applied"`
@@ -26,6 +28,10 @@ func (policy SessionPolicy) RestoreState(store *apikey.AssistantStore, source, r
 		result.Sessions = len(index.Sessions)
 		result.Notes = len(index.Notes)
 		result.WorkItems = len(index.Work)
+		result.Links = len(index.Links)
+		for _, receipts := range index.Decisions {
+			result.Decisions += len(receipts)
+		}
 		for _, library := range index.Private {
 			result.PrivateFacts += len(library.Facts)
 		}

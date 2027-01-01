@@ -116,6 +116,12 @@ func sessionError(out http.ResponseWriter, err error) {
 		writeError(out, http.StatusConflict, errTurnConflict.Error())
 	case errors.Is(err, errAgentChanged):
 		writeError(out, http.StatusConflict, errAgentChanged.Error())
+	case errors.Is(err, errWorkspace):
+		writeError(out, http.StatusNotFound, err.Error())
+	case errors.Is(err, errWorkspaceChanged):
+		writeError(out, http.StatusPreconditionFailed, err.Error())
+	case errors.Is(err, errWorkspaceBudget):
+		writeError(out, http.StatusRequestEntityTooLarge, err.Error())
 	case errors.Is(err, errDraftChanged):
 		writeError(out, http.StatusPreconditionFailed, errDraftChanged.Error())
 	case errors.Is(err, apikey.ErrAssistantQuota):

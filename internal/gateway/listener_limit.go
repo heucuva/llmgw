@@ -20,10 +20,19 @@ func retryAfterLimit(out http.ResponseWriter, delay time.Duration) {
 }
 
 type listenerGrant struct {
-	scopes map[string]bool
-	limit  ListenerLimit
-	mu     sync.Mutex
-	recent []time.Time
+	principal *listenerGrant
+	scopes    map[string]bool
+	limit     ListenerLimit
+	mu        sync.Mutex
+	recent    []time.Time
+}
+
+func (grant *listenerGrant) admitPrincipal(now time.Time) time.Duration {
+	if grant == nil || grant.principal == nil {
+		return 0
+	}
+
+	return grant.principal.admit(now)
 }
 
 func (grant *listenerGrant) admit(now time.Time) time.Duration {

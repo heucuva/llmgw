@@ -25,7 +25,7 @@ type SessionRecovery struct {
 
 func (config Config) RelinkSession(store *apikey.AssistantStore, keys *apikey.Store, username, selected, revision string) ([]SessionRecovery, error) {
 	if config.Sessions == nil || !store.Matches(config.AssistantVault) || keys == nil || config.ListenerAccess == nil ||
-		!slices.Contains(config.ListenerAccess.Users[username], scopeSessionRead) {
+		!slices.Contains(config.ListenerAccess.effectiveScopes(username), scopeSessionRead) {
 		return nil, errors.New("relink requires unlocked vaults and a named sessions:read user")
 	}
 

@@ -119,8 +119,54 @@ To associate a session with an allowed project, include `"project":"release"`
 alongside `agent` and `agent_revision` at creation or in a conditional patch.
 Use `"project":""` with the same fields to remove the binding. Changing to
 another agent on a project-bound session requires an explicit project choice
-or removal. The binding never grants filesystem access or sends project
-contents to a model.
+or removal. The binding alone never grants filesystem access or sends
+project contents to a model.
+
+## Workspace and preference turns
+
+With [resident agent settings](configuration.md#resident-agent-settings),
+`workspace:read` and session read access, use a native direct loopback client:
+
+1. `GET /v1/sessions/ID/workspace` lists allowed file aliases and any pinned
+   guidance digests, not host paths. `GET /v1/sessions/ID/workspace/notes`
+   returns `name`, exact `text` and the SHA-256 `revision`.
+2. Review each file. With normal turn permissions, send a conditional
+   `POST /v1/sessions/ID/turns` using the current session `If-Match`, e.g.:
+
+```json
+{
+  "id": "review-1",
+  "user": "Which claims need evidence?",
+  "workspace": {
+    "files": [{"name": "notes", "revision": "REVIEWED_SHA256"}],
+    "guidance": true
+  },
+  "allow_workspace_routing": true
+}
+```
+
+`files` and `guidance` can be used separately. Guidance selects **all**
+operator-pinned files for this project, in alias order, after manual files.
+Do not select an alias twice. A changed hash rejects the turn with 412;
+review manual files again or have the operator update the guidance pin.
+Unavailable files, disallowed paths, invalid UTF-8, NUL bytes, suspected
+credentials and excess bytes fail closed. The filter cannot detect every
+secret. Keep roots and their parent directories under trusted control.
+
+For private preferences add `"include_preferences":true` and
+`"allow_note_routing":true` on a native turn. This uses existing
+[attachment permissions](#attach-notes-to-one-turn), recall consent and
+pause state. It selects the owner's eligible `preference` notes for this
+agent and unbound preferences in ID order, subject to the configured count,
+memory and preference limits. Oversize selections fail rather than being
+truncated. Use this instead of `notes` or `recall`, not alongside them.
+
+Both features are off per turn. Consent includes the configured classifier
+and any eligible remote worker. Inputs are untrusted user-level data, not
+operator instructions. Only the original question and answer enter history;
+the answer could quote supplied data. Retry the same turn with the same
+selection, or use a new ID for changes. Neither feature is available on
+queued sends, child tasks, WebChat, OpenAI session requests or paired chat.
 
 ## OpenAI session turns
 
@@ -513,6 +559,17 @@ at most one additional target:
   with a bearer credential from the target environment variable and the
   item ID as `Idempotency-Key`. There is **one** attempt, not a guarantee
   of remote receipt. Check `delivery` and `alert` before any manual follow-up.
+
+For a [protected webhook](security.md#access-profiles-and-pairing), the
+completed **run** waits with `delivery: "held"`. Read the result first.
+To disclose the exact JSON body and URL to the configured reviewer, send
+`POST /v1/work/items/ID/review` with an empty body and the item `If-Match`.
+Forward the returned `approval` ID to the [independent reviewer](clients.md#independent-action-review).
+After approval, use the same owner key to `POST /v1/work/items/ID/resume`
+with `{"approval":"ID"}` and the current ETag. Approval does not send
+anything by itself. Each run needs a separate decision. Restart, restore,
+expiry, lost authority or routing reload requires fresh review before a
+held send. Cancellation remains available without approval.
 
 `parallel` limits concurrent lane operations; `capacity` bounds outstanding
 tasks including held work. Lane selection is independent, with oldest

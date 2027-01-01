@@ -324,6 +324,33 @@ traces or partial output. Oversized input returns 413, full capacity 429 and
 execution timeout 408. Disconnect cancels execution. No automatic retry,
 model invocation, workflow, background task or WebChat access is involved.
 
+To make a direct call under an agent's additional restrictions include
+`agent` and its current `agent_revision`. The caller needs chat access to
+the agent and the tool must also appear in its configured `tools.allow`.
+The rolling agent tool limit is distinct from model request limits.
+
+### Independent action review
+
+For a [protected tool](security.md#access-profiles-and-pairing), add
+`"review":true` to the invocation. This explicitly shares the exact input
+with the designated reviewer but does not run the tool. The 202 response
+contains `approval`, `reviewer` and `expires_at`. A [protected webhook](sessions.md#delivery-limits-and-recovery)
+instead uses the work item's review endpoint after generation.
+
+Give the returned ID to the reviewer. Over direct loopback, that named
+user reads `GET /v1/actions/ID` and checks actor, target, policy revision
+and `input` (tool text or exact webhook JSON string). Review the URL for
+a webhook or the agent binding for a tagged tool call. Decide with
+`POST /v1/actions/ID` and `{"approve":true}` or `{"approve":false}`.
+No model or administrator token can make this decision. The pending input
+is kept in process memory until decision or expiry, not in receipts.
+
+The original caller then repeats the identical tool request with
+`"approval":"ID"` **instead of** `review`, or resumes the reviewed
+delivery. Both keys must remain active. Consumption is single-use before
+invocation, even on failure. Changed input, different keys, expiry,
+restart, restore or routing reload require a new review.
+
 ## MCP resources
 
 An operator can enable a [read-only WASI catalog](configuration.md#managed-wasi-tools)

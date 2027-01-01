@@ -681,16 +681,15 @@ a restart, but changing only this map leaves pinned agent sessions valid.
 The agent supplies a leading system message for Chat or the initial
 instructions for Responses. It uses direct inference through the existing
 workload router and the caller's account policy, not a named workflow.
-Instructions reach the model: do not put secrets in them. An agent grants
-no file, tool, account or workspace access. Stateless use does not require
+Instructions reach the model: do not put secrets in them. An agent alone
+grants no file, tool, account or workspace access. Stateless use does not require
 an assistant vault. See [pinned agent sessions](sessions.md#pinned-agents)
 for durable use.
 
 The optional `projects` map assigns project names to absolute roots on the
 gateway host. Use the same naming rules as agents. The listener advertises
-only project names, not paths. Roots are metadata only: the gateway does not
-open or create directories, read project contents, or pass bindings to the
-classifier or model. A change to a root changes the agent revision.
+only project names, not paths. Roots are metadata only unless you also
+configure `workspace`. A change to a root changes the agent revision.
 
 `max_output_tokens` optionally caps a single completion. A lower client or
 worker limit still wins. Omit it or set zero to inherit existing limits.
@@ -706,6 +705,68 @@ explicit [child task](sessions.md#delegated-tasks) from this agent. Each
 target must be distinct and available to the caller. No delegation is
 enabled by default. Positive `sessions.max_children` (retained per parent)
 requires positive `sessions.max_detached` (running across the listener).
+
+#### Resident agent settings
+
+The following example extends the earlier profile. Enable sessions, add
+`workspace:read` to Alice's scopes and replace the example digest with the
+SHA-256 of the exact reviewed guidance bytes. Remove `tools` unless you
+also register the `format` managed tool and authorize Alice separately.
+
+```yaml
+agent_templates:
+  editor:
+    version: 2
+    instructions: "Check claims against the supplied evidence."
+agent_teams:
+  release:
+    guidance: "Distinguish release blockers from suggestions."
+agents:
+  review:
+    users: [alice]
+    template: editor
+    team: release
+    identity: "Release reviewer"
+    personality: "Concise and specific."
+    bootstrap: "Start with the most serious finding."
+    instructions: "Review the proposed changes."
+    memory_bytes: 2048
+    preference_bytes: 512
+    projects:
+      release: 'C:\Work\Release'
+    workspace:
+      max_bytes: 8192
+      projects:
+        release:
+          notes: {path: docs/notes.txt}
+          rules:
+            path: docs/review.txt
+            guidance_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    tools:
+      allow: [format]
+      limit: {requests: 4, window: 1m}
+```
+
+The operator instruction order is template, team, identity, personality,
+bootstrap, then the agent's own required instructions. Template versions
+are positive integers. Changing the version, text, team or agent settings
+changes the effective revision. Existing sessions require explicit rebind;
+removing a profile does not erase user work. These settings require restart.
+
+`workspace` enables only named UTF-8 text under the named local roots. Use
+relative slash-separated paths without traversal or links. The gateway never
+enumerates directories for clients. The byte limit must fit the request
+limit; it bounds reads and the complete serialized array of selected texts.
+Only files with an operator digest may participate in automatic guidance.
+See [workspace turns](sessions.md#workspace-and-preference-turns).
+
+`memory_bytes` narrows existing memory limits for this agent; zero disables
+note context. Omit it to inherit the operator ceiling. Positive
+`preference_bytes` enables the optional preference selection within that
+ceiling. `tools` is a separate per-agent, per-username rolling allowance for
+[agent-tagged direct calls](clients.md#managed-tools), not permission for
+a model to invoke anything. Omitting it disables such calls. Direct human
+calls without an agent still follow listener and tool policy.
 
 ### Private session storage
 

@@ -367,6 +367,7 @@ func (handler *Handler) serveWork(out http.ResponseWriter, req *http.Request) {
 	}
 
 	var canceled []string
+	var protected *workItem
 	var result any
 	var tag, location string
 	status := http.StatusOK
@@ -416,6 +417,11 @@ func (handler *Handler) serveWork(out http.ResponseWriter, req *http.Request) {
 			return false, errWorkInput
 		}
 
+		if item.Delivery == "held" && (action == "review" || action == "resume") && handler.identity.reviewer(actionWebhook, item.Webhook) != "" {
+			protected = item
+			return false, nil
+		}
+
 		var err error
 		canceled, err = index.controlWork(item, action, data, entry, now, config)
 		if action == "purge" {
@@ -427,8 +433,40 @@ func (handler *Handler) serveWork(out http.ResponseWriter, req *http.Request) {
 		return true, err
 	})
 	if err != nil {
+		if err == errWorkDenied && create && input.Webhook != "" && config.Sessions.Work.Webhooks[input.Webhook].URL != "" {
+			if auditErr := handler.recordDenial(entry, actionWebhook, input.Webhook); auditErr != nil {
+				sessionError(out, auditErr)
+				return
+			}
+		}
+
 		workError(out, err)
 		return
+	}
+
+	if protected != nil {
+		var input struct {
+			Approval string `json:"approval"`
+		}
+		review := req.PathValue("action") == "review"
+		if review && len(data) != 0 || !review && (len(data) == 0 || jsonv2.Unmarshal(data, &input, jsonv2.RejectUnknownMembers(true)) != nil || input.Approval == "") {
+			workError(out, errWorkDenied)
+			return
+		}
+
+		ticket, err := handler.checkAction(entry, config.webhookAction(protected), review, input.Approval, protected, !review)
+		if err != nil {
+			workError(out, err)
+			return
+		}
+
+		if review {
+			out.WriteHeader(http.StatusAccepted)
+			json.NewEncoder(out).Encode(ticket)
+			return
+		}
+
+		result, tag = protected.workDetail, protected.Revision
 	}
 
 	if create || req.Method == http.MethodPost || req.Method == http.MethodDelete {

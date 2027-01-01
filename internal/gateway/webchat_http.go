@@ -75,6 +75,7 @@ func (handler *Handler) WebChat(assets http.Handler) http.Handler {
 	api.HandleFunc("GET /v1/sessions/{id}/draft", handler.sessionDraft)
 	api.HandleFunc("PUT /v1/sessions/{id}/draft", permissions.require(scopeSessionWrite, handler.sessionDraft))
 	api.HandleFunc("DELETE /v1/sessions/{id}/draft", permissions.require(scopeSessionWrite, handler.sessionDraft))
+	limited := permissions.limitPrincipals(api)
 	return http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		out.Header().Set("Cache-Control", "no-store")
 		out.Header().Set("X-Content-Type-Options", "nosniff")
@@ -169,6 +170,6 @@ func (handler *Handler) WebChat(assets http.Handler) http.Handler {
 			}
 		}
 
-		api.ServeHTTP(out, clean)
+		limited.ServeHTTP(out, clean)
 	})
 }

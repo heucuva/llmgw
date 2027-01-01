@@ -227,10 +227,11 @@ type workDetail struct {
 
 type workItem struct {
 	workDetail
-	Owner   string       `json:"owner"`
-	Entry   apikey.Entry `json:"entry"`
-	Binding string       `json:"binding"`
-	Lease   string       `json:"lease,omitempty"`
+	Approval string       `json:"approval,omitempty"`
+	Owner    string       `json:"owner"`
+	Entry    apikey.Entry `json:"entry"`
+	Binding  string       `json:"binding"`
+	Lease    string       `json:"lease,omitempty"`
 }
 
 type workBoard map[string]*workItem
@@ -350,9 +351,9 @@ func (config Config) workBinding(item *workItem) string {
 func (config Config) allowsWork(item *workItem) bool {
 	p := config.Sessions.Work
 	user := item.Entry.Username
-	scopes := config.ListenerAccess.Users[user]
+	scopes := config.ListenerAccess.effectiveScopes(user)
 	lane := p.Lanes[item.Lane]
-	agent := config.Agents[item.Agent]
+	agent := config.resolvedAgent(item.Agent)
 	if !slices.Contains(scopes, scopeWorkRead) || !slices.Contains(scopes, scopeWorkWrite) || !slices.Contains(scopes, scopeChat) ||
 		!agent.allows(user) || agent.revision() != item.AgentRevision || !slices.Contains(lane.Agents, item.Agent) ||
 		item.Duration <= 0 || item.Duration > p.MaxDuration || item.Tokens < 1 || item.Tokens > p.MaxTokens ||
@@ -376,7 +377,7 @@ func (config Config) allowsWork(item *workItem) bool {
 
 	if item.Webhook != "" {
 		hook := p.Webhooks[item.Webhook]
-		if !slices.Contains(hook.Users, user) || !slices.Contains(scopes, scopeWorkDeliver) ||
+		if !config.ListenerAccess.permitsTarget(user, actionWebhook, item.Webhook) || !slices.Contains(hook.Users, user) || !slices.Contains(scopes, scopeWorkDeliver) ||
 			!localEmbeddingURL(hook.URL) && !item.AllowExternal {
 			return false
 		}
@@ -424,6 +425,11 @@ func (board workBoard) finish(item *workItem, state, alert string, now time.Time
 func (board workBoard) recover(now time.Time) bool {
 	changed := false
 	for _, item := range board {
+		if item.Approval != "" {
+			item.Approval = ""
+			changed = true
+		}
+
 		switch {
 		case item.State == workRunning:
 			board.finish(item, workInterrupted, "uncertain execution; not replayed", now)

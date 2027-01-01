@@ -32,15 +32,17 @@ type SessionPolicy struct {
 }
 
 type sessionIndex struct {
-	Work        workBoard                   `json:"work,omitempty"`
-	Version     int                         `json:"version"`
-	Sessions    map[string]*storedSession   `json:"sessions"`
-	Notes       map[string]storedNote       `json:"notes,omitempty"`
-	Paused      map[string]string           `json:"memory_paused,omitempty"`
-	Private     map[string]knowledgeLibrary `json:"private_knowledge,omitempty"`
-	Groups      map[string]knowledgeLibrary `json:"shared_knowledge,omitempty"`
-	Reminders   map[string]storedReminder   `json:"reminders,omitempty"`
-	Attachments map[string]storedAttachment `json:"attachments,omitempty"`
+	Links       map[string]identityLink      `json:"identity_links,omitempty"`
+	Decisions   map[string][]decisionReceipt `json:"decisions,omitempty"`
+	Work        workBoard                    `json:"work,omitempty"`
+	Version     int                          `json:"version"`
+	Sessions    map[string]*storedSession    `json:"sessions"`
+	Notes       map[string]storedNote        `json:"notes,omitempty"`
+	Paused      map[string]string            `json:"memory_paused,omitempty"`
+	Private     map[string]knowledgeLibrary  `json:"private_knowledge,omitempty"`
+	Groups      map[string]knowledgeLibrary  `json:"shared_knowledge,omitempty"`
+	Reminders   map[string]storedReminder    `json:"reminders,omitempty"`
+	Attachments map[string]storedAttachment  `json:"attachments,omitempty"`
 }
 
 type storedSession struct {
@@ -151,6 +153,10 @@ func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bo
 	var index sessionIndex
 	if codec.Decode(data, &index) != nil || index.Version != sessionFormat || index.Sessions == nil {
 		return sessionIndex{}, false, errors.New("invalid or unsupported assistant state version")
+	}
+
+	if !index.validIdentity() {
+		return sessionIndex{}, false, errors.New("invalid assistant identity state")
 	}
 
 	if index.Notes == nil {

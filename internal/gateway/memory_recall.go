@@ -238,8 +238,12 @@ func (handler *Handler) scoreVectors(ctx context.Context, username, query string
 	return nil
 }
 
-func (handler *Handler) rankMemory(ctx context.Context, username, query, mode string, hits []memoryHit, active bool) ([]memoryHit, error) {
+func (handler *Handler) rankMemory(ctx context.Context, username, query, mode string, hits []memoryHit, active bool, agent string) ([]memoryHit, error) {
 	limits := *handler.memorySettings().Memory.Recall
+	if cap := handler.router.agents[agent].MemoryBytes; cap != nil {
+		limits.MaxBytes = min(limits.MaxBytes, *cap)
+	}
+
 	hits = slices.DeleteFunc(hits, func(hit memoryHit) bool { return units.ByteSize(len(hit.Text)) > limits.MaxBytes })
 	if mode != "keyword" && len(hits) != 0 {
 		if err := handler.scoreVectors(ctx, username, query, hits, limits); err != nil {

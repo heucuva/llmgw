@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -23,17 +24,81 @@ const agentPrefix = "agent:"
 var errAgentChanged = errors.New("session agent unavailable or changed; review and rebind before sending")
 
 type AgentProfile struct {
-	Delegates       []string          `json:"delegates,omitempty"`
-	Limit           *ListenerLimit    `json:"limit,omitempty"`
-	MaxOutputTokens units.Count       `json:"max_output_tokens,omitempty"`
-	Users           []string          `json:"users"`
-	Instructions    string            `json:"instructions"`
-	Projects        map[string]string `json:"projects,omitempty"`
+	Delegates        []string          `json:"delegates,omitempty"`
+	Limit            *ListenerLimit    `json:"limit,omitempty"`
+	MaxOutputTokens  units.Count       `json:"max_output_tokens,omitempty"`
+	Users            []string          `json:"users"`
+	Instructions     string            `json:"instructions"`
+	Projects         map[string]string `json:"projects,omitempty"`
+	Template         string            `json:"template,omitempty"`
+	Team             string            `json:"team,omitempty"`
+	Identity         string            `json:"identity,omitempty"`
+	Personality      string            `json:"personality,omitempty"`
+	Bootstrap        string            `json:"bootstrap,omitempty"`
+	Workspace        *AgentWorkspace   `json:"workspace,omitempty"`
+	PreferenceBytes  units.ByteSize    `json:"preference_bytes,omitempty"`
+	MemoryBytes      *units.ByteSize   `json:"memory_bytes,omitempty"`
+	Tools            *AgentToolPolicy  `json:"tools,omitempty"`
+	resolvedRevision string
+}
+
+type AgentTemplate struct {
+	Version      int    `json:"version"`
+	Instructions string `json:"instructions"`
+}
+
+type AgentTeam struct {
+	Guidance string `json:"guidance"`
+}
+
+type AgentToolPolicy struct {
+	Allow []string      `json:"allow"`
+	Limit ListenerLimit `json:"limit"`
+}
+
+func (config Config) resolvedAgent(name string) AgentProfile {
+	agent := config.Agents[name]
+	if agent.Template == "" && agent.Team == "" && agent.Identity == "" && agent.Personality == "" && agent.Bootstrap == "" {
+		return agent
+	}
+
+	template, team := config.AgentTemplates[agent.Template], config.AgentTeams[agent.Team]
+	agent.resolvedRevision = workDigest([]any{agent, template, team})
+	var blocks []string
+	for _, part := range []string{template.Instructions, team.Guidance, agent.Identity, agent.Personality, agent.Bootstrap, agent.Instructions} {
+		if part != "" {
+			blocks = append(blocks, part)
+		}
+	}
+
+	agent.Instructions = strings.Join(blocks, "\n\n")
+	return agent
+}
+
+func (config Config) resolvedAgents() map[string]AgentProfile {
+	agents := maps.Clone(config.Agents)
+	for name := range agents {
+		agents[name] = config.resolvedAgent(name)
+	}
+
+	return agents
 }
 
 func (config Config) validateAgents() error {
 	if len(config.Agents) != 0 && config.ListenerAccess == nil {
 		return errors.New("agents requires listener_access")
+	}
+
+	for name, template := range config.AgentTemplates {
+		if !routeName.MatchString(name) || template.Version < 1 || strings.TrimSpace(template.Instructions) == "" {
+			return errors.New("agent_templates requires valid names, positive versions and instructions")
+		}
+	}
+
+	for name, team := range config.AgentTeams {
+		if !routeName.MatchString(name) || strings.TrimSpace(team.Guidance) == "" {
+			return errors.New("agent_teams requires valid names and shared guidance")
+		}
 	}
 
 	for name, description := range config.AgentCards {
@@ -47,6 +112,32 @@ func (config Config) validateAgents() error {
 	}
 
 	for name, agent := range config.Agents {
+		if agent.Template != "" && config.AgentTemplates[agent.Template].Version == 0 ||
+			agent.Team != "" && config.AgentTeams[agent.Team].Guidance == "" {
+			return fmt.Errorf("agents.%s: unknown template or team", name)
+		}
+
+		if agent.MemoryBytes != nil && *agent.MemoryBytes < 0 || agent.PreferenceBytes < 0 ||
+			agent.PreferenceBytes > 0 && (config.Sessions == nil || agent.PreferenceBytes > config.Sessions.QuotaBytes) {
+			return fmt.Errorf("agents.%s: invalid memory or private preference budget", name)
+		}
+
+		if agent.Workspace != nil && (config.Sessions == nil || !agent.validWorkspace(config.Runtime.WithDefaults().RequestBytes)) {
+			return fmt.Errorf("agents.%s: invalid workspace budget, project, filename or guidance hash", name)
+		}
+
+		if tools := agent.Tools; tools != nil {
+			if tools.Limit.Requests < 1 || tools.Limit.Window <= 0 {
+				return fmt.Errorf("agents.%s.tools requires a positive request limit and window", name)
+			}
+
+			for i, tool := range tools.Allow {
+				if config.ManagedTools == nil || config.ManagedTools.Tools[tool].Module == "" || slices.Contains(tools.Allow[:i], tool) {
+					return fmt.Errorf("agents.%s.tools.allow requires unique managed tools", name)
+				}
+			}
+		}
+
 		if agent.MaxOutputTokens < 0 || agent.Limit != nil && (agent.Limit.Requests < 1 || agent.Limit.Window <= 0) {
 			return fmt.Errorf("agents.%s requires nonnegative max_output_tokens and positive limit requests and window", name)
 		}
@@ -78,6 +169,10 @@ func (config Config) validateAgents() error {
 }
 
 func (agent AgentProfile) revision() string {
+	if agent.resolvedRevision != "" {
+		return agent.resolvedRevision
+	}
+
 	digest := sha256.Sum256(planJSON(agent))
 	return hex.EncodeToString(digest[:])
 }
@@ -142,6 +237,13 @@ func (err *agentLimitError) write(out http.ResponseWriter) {
 func (config Config) agentLimits() map[string]listenerPermissions {
 	limits := make(map[string]listenerPermissions)
 	for name, agent := range config.Agents {
+		if agent.Tools != nil {
+			limits["tools:"+name] = make(listenerPermissions, len(agent.Users))
+			for _, username := range agent.Users {
+				limits["tools:"+name][username] = &listenerGrant{limit: agent.Tools.Limit}
+			}
+		}
+
 		if agent.Limit == nil {
 			continue
 		}

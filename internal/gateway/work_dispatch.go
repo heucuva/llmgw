@@ -270,6 +270,10 @@ func (handler *Handler) dispatchBoard(ctx context.Context, flights *sync.WaitGro
 			}
 
 			switch {
+			case item.Delivery == "pending" && item.Approval == "" && handler.identity.reviewer(actionWebhook, item.Webhook) != "":
+				item.Delivery, item.Alert = "held", "independent review required"
+				item.touch(item.State, now)
+				changed = true
 			case item.Lease != "":
 				running[item.Lane]++
 			case item.Job != nil:
@@ -385,7 +389,7 @@ func (handler *Handler) generateWork(ctx context.Context, flight *workFlight, co
 	lane := config.Sessions.Work.Lanes[item.Lane]
 	payload := map[string]json.RawMessage{"messages": sessionMessages(conversation{}, flight.input), "stream": planJSON(false),
 		"store": planJSON(false), "max_completion_tokens": planJSON(flight.output)}
-	if err := config.Agents[item.Agent].apply(ctx, ChatAPI, payload); err != nil {
+	if err := handler.router.agents[item.Agent].apply(ctx, ChatAPI, payload); err != nil {
 		return workOutcome{state: workFailed, alert: "agent request rejected"}
 	}
 
@@ -413,7 +417,8 @@ func (handler *Handler) generateWork(ctx context.Context, flight *workFlight, co
 		payload["max_completion_tokens"] = planJSON(min(flight.output, int64(worker.MaxOutputTokens)))
 	}
 
-	if handler.router.permissions[item.Entry.Username].admit(time.Now()) > 0 {
+	grant := handler.router.permissions[item.Entry.Username]
+	if grant.admitPrincipal(time.Now()) > 0 || grant.admit(time.Now()) > 0 {
 		return workOutcome{state: workFailed, alert: "listener limited", retry: true}
 	}
 
@@ -507,6 +512,7 @@ func (handler *Handler) runWork(ctx context.Context, flight *workFlight, config 
 		}
 
 		if delivery {
+			current.Approval = ""
 			current.Lease, current.LeaseUntil = "", time.Time{}
 			current.Delivery, current.Alert = outcome.state, outcome.alert
 			current.touch(current.State, now)

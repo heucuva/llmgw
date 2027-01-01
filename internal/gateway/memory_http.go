@@ -329,7 +329,7 @@ func (handler *Handler) retrieveMemory(out http.ResponseWriter, req *http.Reques
 
 	ctx, cancel := context.WithTimeout(req.Context(), time.Duration(handler.Runtime().RequestTimeout))
 	defer cancel()
-	hits, err := handler.rankMemory(ctx, entry.Username, input.Query, input.Mode, candidates, ask)
+	hits, err := handler.rankMemory(ctx, entry.Username, input.Query, input.Mode, candidates, ask, input.Agent)
 	if err != nil {
 		memoryError(out, err)
 		return

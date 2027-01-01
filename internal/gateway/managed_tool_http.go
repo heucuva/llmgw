@@ -17,7 +17,7 @@ import (
 func (tools *managedRuntime) visibleNames(username string) []string {
 	var names []string
 	for name, tool := range tools.policy.Tools {
-		if slices.Contains(tool.Users, username) {
+		if slices.Contains(tool.Users, username) && tools.access.permitsTarget(username, actionTool, name) {
 			names = append(names, name)
 		}
 	}
@@ -55,7 +55,7 @@ func (handler *Handler) serveManagedTool(out http.ResponseWriter, req *http.Requ
 		}
 
 		if req.Pattern == "POST /tools/invoke" {
-			handler.tools.call(out, req, entry, data)
+			handler.callManagedTool(out, req, entry, data)
 			return
 		}
 
@@ -104,10 +104,15 @@ func (handler *Handler) serveManagedTool(out http.ResponseWriter, req *http.Requ
 	json.NewEncoder(out).Encode(map[string]any{"data": items})
 }
 
-func (tools *managedRuntime) call(out http.ResponseWriter, req *http.Request, entry apikey.Entry, data []byte) {
+func (handler *Handler) callManagedTool(out http.ResponseWriter, req *http.Request, entry apikey.Entry, data []byte) {
+	tools := handler.tools
 	var input struct {
-		Tool string `json:"tool"`
-		Args struct {
+		Agent         string `json:"agent"`
+		AgentRevision string `json:"agent_revision"`
+		Review        bool   `json:"review"`
+		Approval      string `json:"approval"`
+		Tool          string `json:"tool"`
+		Args          struct {
 			Text *string `json:"text"`
 		} `json:"args"`
 	}
@@ -119,6 +124,56 @@ func (tools *managedRuntime) call(out http.ResponseWriter, req *http.Request, en
 	if int64(len(*input.Args.Text)) > int64(tools.policy.InputBytes) {
 		writeError(out, http.StatusRequestEntityTooLarge, "tool input too large")
 		return
+	}
+
+	if !slices.Contains(tools.policy.Tools[input.Tool].Users, entry.Username) {
+		writeError(out, http.StatusNotFound, errToolMissing.Error())
+		return
+	}
+
+	if !tools.access.permitsTarget(entry.Username, actionTool, input.Tool) {
+		if err := handler.recordDenial(entry, actionTool, input.Tool); err != nil {
+			sessionError(out, err)
+			return
+		}
+
+		writeError(out, http.StatusNotFound, errToolMissing.Error())
+		return
+	}
+
+	if input.Agent != "" || input.AgentRevision != "" {
+		agent := handler.router.agents[input.Agent]
+		if !agent.allows(entry.Username) || agent.revision() != input.AgentRevision || agent.Tools == nil ||
+			!slices.Contains(agent.Tools.Allow, input.Tool) || !handler.router.permissions.allows(entry.Username, scopeChat) {
+			if err := handler.recordDenial(entry, actionTool, input.Tool); err != nil {
+				sessionError(out, err)
+				return
+			}
+
+			writeError(out, http.StatusForbidden, "agent tool invocation denied")
+			return
+		}
+	}
+
+	action := reviewedAction{Action: actionTool, Target: input.Tool, Agent: input.Agent, AgentRevision: input.AgentRevision, Input: *input.Args.Text}
+	ticket, err := handler.checkAction(entry, action, input.Review, input.Approval, nil, false)
+	if err != nil {
+		workError(out, err)
+		return
+	}
+
+	if input.Review {
+		out.Header().Set("Content-Type", "application/json")
+		out.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(out).Encode(ticket)
+		return
+	}
+
+	if input.Agent != "" {
+		if err := handler.router.admitAgent("tools:"+input.Agent, entry.Username); err != nil {
+			err.write(out)
+			return
+		}
 	}
 
 	ctx := req.Context()

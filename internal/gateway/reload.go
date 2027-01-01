@@ -83,7 +83,7 @@ func profileDiff(current, next Config) ProfileChange {
 			"runtime.workflow_directory", "runtime.workflow_output", "runtime.workflow_debug",
 			"rules.queue", "runtime.profile_interval", "runtime.progress_interval", "runtime.profile_indent", "runtime.help_width", "runtime.probe_timeout",
 			"runtime.console_bytes", "runtime.console_key_bytes", "runtime.refresh_interval", "runtime.refresh_timeout", "runtime.scroll_margin":
-		case "listen", "api_keys", "listener_access", "admin", "provider_vault", "assistant_vault", "sessions", "agents", "agent_cards", "managed_tools", "research", "notifications", "anthropic_listener", "anthropic_aliases", "runtime.quiet", "runtime.request_usage", "runtime.workflow_team",
+		case "listen", "api_keys", "listener_access", "admin", "provider_vault", "assistant_vault", "sessions", "agents", "agent_templates", "agent_teams", "agent_cards", "managed_tools", "research", "notifications", "anthropic_listener", "anthropic_aliases", "runtime.quiet", "runtime.request_usage", "runtime.workflow_team",
 			"runtime.header_bytes", "runtime.header_timeout", "runtime.read_timeout", "runtime.idle_timeout", "runtime.ollama_binary":
 			change.State = "restart"
 		default:
@@ -193,6 +193,7 @@ func (handler *Handler) endDrain(success bool) {
 	defer handler.mu.Unlock()
 	handler.drained = nil
 	if success {
+		handler.identity.clearPending()
 		handler.change = ProfileChange{}
 	} else {
 		handler.change.State = "failed"

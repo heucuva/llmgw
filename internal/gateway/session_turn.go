@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -183,15 +184,18 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 	entry, _ := req.Context().Value(identityKey{}).(apikey.Entry)
 	id := req.PathValue("id")
 	var input struct {
-		DraftRevision    string           `json:"draft_revision"`
-		ID               string           `json:"id"`
-		User             string           `json:"user"`
-		Detach           bool             `json:"detach"`
-		Queue            bool             `json:"queue"`
-		Notes            json.RawMessage  `json:"notes"`
-		AllowNoteRouting bool             `json:"allow_note_routing"`
-		Recall           *memorySelection `json:"recall"`
-		AutoCapture      bool             `json:"auto_capture"`
+		DraftRevision         string              `json:"draft_revision"`
+		ID                    string              `json:"id"`
+		User                  string              `json:"user"`
+		Detach                bool                `json:"detach"`
+		Queue                 bool                `json:"queue"`
+		Notes                 json.RawMessage     `json:"notes"`
+		AllowNoteRouting      bool                `json:"allow_note_routing"`
+		Recall                *memorySelection    `json:"recall"`
+		AutoCapture           bool                `json:"auto_capture"`
+		IncludePreferences    bool                `json:"include_preferences"`
+		Workspace             *workspaceSelection `json:"workspace"`
+		AllowWorkspaceRouting bool                `json:"allow_workspace_routing"`
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(out, req.Body, int64(handler.router.workers.runtime.RequestBytes)))
 	if err != nil {
@@ -212,8 +216,9 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 
 	var refs []turnNoteReference
 	var noteDigest string
-	if input.Notes != nil || input.AllowNoteRouting || input.Recall != nil {
-		if input.Queue || !input.AllowNoteRouting || input.Recall != nil && input.Notes != nil {
+	if input.Notes != nil || input.AllowNoteRouting || input.Recall != nil || input.IncludePreferences {
+		if input.Queue || !input.AllowNoteRouting || input.Recall != nil && input.Notes != nil ||
+			input.IncludePreferences && (input.Notes != nil || input.Recall != nil) {
 			writeError(out, http.StatusBadRequest, "notes require allow_note_routing: true and cannot be queued")
 			return
 		}
@@ -226,7 +231,9 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 			return
 		}
 
-		if input.Recall != nil {
+		if input.IncludePreferences {
+			noteDigest = workDigest("include_preferences")
+		} else if input.Recall != nil {
 			if err := input.Recall.validate(input.User); err != nil {
 				memoryError(out, err)
 				return
@@ -248,6 +255,17 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 			digest := sha256.Sum256(planJSON(refs))
 			noteDigest = hex.EncodeToString(digest[:])
 		}
+	}
+
+	if input.Workspace != nil || input.AllowWorkspaceRouting {
+		if input.Queue || input.Workspace == nil || !input.AllowWorkspaceRouting || len(req.Header.Values(sessionHeader)) != 0 ||
+			!directNativeRequest(req, handler.policySnapshot().Listen) ||
+			req.Context().Value(webChatKey{}) != nil || !handler.router.permissions.allows(entry.Username, scopeWorkspace) {
+			writeError(out, http.StatusForbidden, "native workspace permission and per-turn routing consent required")
+			return
+		}
+
+		noteDigest = workDigest([]any{"workspace", input.Workspace, noteDigest})
 	}
 
 	if input.AutoCapture {
@@ -310,14 +328,51 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 			return false, errTurnConflict
 		}
 
+		agent := handler.router.agents[chat.Agent]
 		var texts []string
-		if (len(refs) != 0 || input.Recall != nil) && index.paused(owner, entry.Username) {
+		if (len(refs) != 0 || input.Recall != nil || input.IncludePreferences) && index.paused(owner, entry.Username) {
 			return false, errMemoryPaused
 		}
 
+		if input.IncludePreferences {
+			if agent.PreferenceBytes <= 0 {
+				return false, errMemoryDenied
+			}
+
+			for _, hit := range index.noteCandidates(owner, entry.Username, chat.Agent, memorySelection{}) {
+				if hit.Preference {
+					refs = append(refs, turnNoteReference{hit.ID, hit.Revision})
+				}
+			}
+
+			slices.SortFunc(refs, func(a, b turnNoteReference) int { return strings.Compare(a.ID, b.ID) })
+		}
+
 		if len(refs) != 0 {
+			limits := *policy.Memory.Recall
+			if agent.MemoryBytes != nil {
+				limits.MaxBytes = min(limits.MaxBytes, *agent.MemoryBytes)
+			}
+
+			if input.IncludePreferences {
+				limits.MaxBytes = min(limits.MaxBytes, agent.PreferenceBytes)
+			}
+
 			var err error
-			texts, err = index.turnNotes(owner, entry.Username, chat.Agent, refs, *policy.Memory.Recall)
+			texts, err = index.turnNotes(owner, entry.Username, chat.Agent, refs, limits)
+			if err != nil {
+				return false, err
+			}
+		}
+
+		var workspace string
+		if input.Workspace != nil {
+			if err := handler.router.checkAgent(chat, entry.Username); err != nil {
+				return false, err
+			}
+
+			var err error
+			workspace, err = agent.workspaceContext(chat.Project, *input.Workspace)
 			if err != nil {
 				return false, err
 			}
@@ -337,6 +392,7 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 		}
 
 		flight.noteTexts, flight.noteDigest = texts, noteDigest
+		flight.workspace = workspace
 		if input.Recall != nil {
 			flight.recall = input.Recall
 			flight.candidates = index.noteCandidates(owner, entry.Username, chat.Agent, *input.Recall)

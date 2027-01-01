@@ -54,22 +54,30 @@ const (
 	scopeResearchRead    = "research:read"
 	scopeNotifyPair      = "notifications:pair"
 	scopeNotifySend      = "notifications:send"
+	scopePair            = "identity:pair"
+	scopeBridge          = "identity:bridge"
+	scopeReceipts        = "identity:receipts"
+	scopeDecideAction    = "actions:decide"
+	scopeWorkspace       = "workspace:read"
 )
 
 type ListenerAccess struct {
 	ShareApproval *ShareApprovalPolicy     `json:"share_approval,omitempty"`
 	Users         map[string][]string      `json:"users"`
 	Limits        map[string]ListenerLimit `json:"limits,omitempty"`
+	Profiles      map[string]AccessProfile `json:"profiles,omitempty"`
+	UserProfiles  map[string]string        `json:"user_profiles,omitempty"`
+	Identity      *IdentityPolicy          `json:"identity,omitempty"`
 }
 
 type listenerPermissions map[string]*listenerGrant
 
 func (access ListenerAccess) InferenceLimitCoverage() (limited, total int) {
-	for username, scopes := range access.Users {
-		for _, scope := range scopes {
+	for username := range access.Users {
+		for _, scope := range access.effectiveScopes(username) {
 			if scope == scopeChat || scope == scopeEmbeddings {
 				total++
-				if _, ok := access.Limits[username]; ok {
+				if _, ok := access.Limits[username]; ok || access.profile(username).Limit != nil {
 					limited++
 				}
 
@@ -79,6 +87,22 @@ func (access ListenerAccess) InferenceLimitCoverage() (limited, total int) {
 	}
 
 	return limited, total
+}
+
+func listenerScope(scope string) bool {
+	switch scope {
+	case scopeChat, scopeEmbeddings, scopeModels, scopeStatus, scopeProgress, scopeCache, scopeKeys, scopeRun, scopeWrite, scopeApprove,
+		scopeSessionRead, scopeSessionWrite, scopeSessionShare, scopeSessionDetach, scopeSessionQueue, scopeSessionTransfer, scopeSessionDelegate,
+		scopeWorkRead, scopeWorkWrite, scopeWorkSchedule, scopeWorkEvents, scopeWorkDeliver,
+		scopeMemoryRead, scopeMemoryWrite, scopeMemoryRecall, scopeMemoryAttach, scopeMemoryEvidence,
+		scopeKnowledgeRead, scopeKnowledgeWrite, scopeMemoryCapture,
+		scopeReminderRead, scopeReminderWrite, scopeAttachmentRead, scopeAttachmentWrite,
+		scopeControlRead, scopeWebChatLogin, scopeToolsRead, scopeToolsInvoke, scopeMCPRead, scopeAgentCardsRead, scopeResearchRead,
+		scopeNotifyPair, scopeNotifySend, scopeHealth, scopeBridge, scopePair, scopeReceipts, scopeDecideAction, scopeWorkspace:
+		return true
+	}
+
+	return false
 }
 
 func (config Config) listenerPermissions() (listenerPermissions, error) {
@@ -98,16 +122,7 @@ func (config Config) listenerPermissions() (listenerPermissions, error) {
 
 		grants := make(map[string]bool, len(scopes))
 		for _, scope := range scopes {
-			switch scope {
-			case scopeChat, scopeEmbeddings, scopeModels, scopeStatus, scopeProgress, scopeCache, scopeKeys, scopeRun, scopeWrite, scopeApprove,
-				scopeSessionRead, scopeSessionWrite, scopeSessionShare, scopeSessionDetach, scopeSessionQueue, scopeSessionTransfer, scopeSessionDelegate,
-				scopeWorkRead, scopeWorkWrite, scopeWorkSchedule, scopeWorkEvents, scopeWorkDeliver,
-				scopeMemoryRead, scopeMemoryWrite, scopeMemoryRecall, scopeMemoryAttach, scopeMemoryEvidence,
-				scopeKnowledgeRead, scopeKnowledgeWrite, scopeMemoryCapture,
-				scopeReminderRead, scopeReminderWrite, scopeAttachmentRead, scopeAttachmentWrite,
-				scopeControlRead, scopeWebChatLogin, scopeToolsRead, scopeToolsInvoke, scopeMCPRead, scopeAgentCardsRead, scopeResearchRead,
-				scopeNotifyPair, scopeNotifySend, scopeHealth:
-			default:
+			if !listenerScope(scope) {
 				return nil, fmt.Errorf("listener_access.users.%s: unknown scope %q", username, scope)
 			}
 
@@ -128,6 +143,10 @@ func (config Config) listenerPermissions() (listenerPermissions, error) {
 		}
 
 		grant.limit = limit
+	}
+
+	if err := config.applyProfiles(permissions); err != nil {
+		return nil, err
 	}
 
 	if policy := config.ListenerAccess.ShareApproval; policy != nil {

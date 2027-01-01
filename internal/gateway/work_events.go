@@ -281,7 +281,12 @@ func (handler *Handler) deliverWork(ctx context.Context, item *workItem, config 
 		return "failed", "delivery credential unavailable"
 	}
 
-	body, _ := json.Marshal(map[string]string{"id": item.ID, "result": item.Result})
+	action := config.webhookAction(item)
+	if _, err := handler.checkAction(item.Entry, action, false, item.Approval, item, false); err != nil {
+		return "held", "delivery requires fresh authorization"
+	}
+
+	body := []byte(action.Input)
 	defer clear(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.URL, bytes.NewReader(body))
 	if err != nil {

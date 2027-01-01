@@ -726,6 +726,13 @@ with positive per-owner `max_notes` and `max_bytes` plus separate listener
 scopes. Session expiry does not apply to notes. Omitting `memory` disables
 access without deleting notes or excluding them from encrypted backups.
 
+Optional [note evidence and correction history](sessions.md#note-evidence-and-correction-history)
+requires positive `sessions.memory.evidence.max_revisions` (prior versions
+per enrolled note) and `sessions.memory.evidence.max_bytes` (per-owner
+citation and history bytes, no larger than `sessions.quota_bytes`). Restart
+after changes. Omitting `evidence` disables enrollment, review and editing
+of enrolled notes, but permits authorized local purge and deletion.
+
 Optional [ranked note recall](sessions.md#ranked-note-recall) requires
 `sessions.memory.recall.max_results` and `sessions.memory.recall.max_bytes`.
 Both must be positive and no larger than the parent `max_notes` and

@@ -267,6 +267,177 @@ func TestMemoryRecall(t *testing.T) {
 	checkEmpty(alice)
 }
 
+func TestMemoryEvidence(t *testing.T) {
+	fixture := newLibraryFixture(t, scopeMemoryRead, scopeMemoryWrite)
+	config := &fixture.config
+	users := config.ListenerAccess.Users
+	users["alice"] = append(users["alice"], scopeMemoryEvidence, scopeMemoryRecall)
+	users["bob"] = append(users["bob"], scopeMemoryEvidence)
+	users["writer"] = []string{scopeMemoryRead, scopeMemoryWrite}
+	config.Sessions.QuotaBytes = 16384
+	memory := &MemoryPolicy{MaxNotes: 4, MaxBytes: 128, Recall: &MemoryRecallPolicy{MaxResults: 2, MaxBytes: 64}}
+	config.Sessions.Memory = memory
+	for _, invalid := range []MemoryEvidencePolicy{{MaxBytes: 20}, {MaxRevisions: 1}, {MaxRevisions: 1, MaxBytes: 16385}} {
+		memory.Evidence = &invalid
+		if config.Validate() == nil {
+			t.Fatal("accepted invalid memory evidence limits")
+		}
+	}
+
+	limits := &MemoryEvidencePolicy{MaxRevisions: 2, MaxBytes: 128}
+	memory.Evidence = limits
+	for _, ext := range []string{".json", ".yaml"} {
+		path := filepath.Join(t.TempDir(), "evidence"+ext)
+		config.ExplicitDefaults = ext == ".yaml"
+		if err := config.Save(path); err != nil {
+			t.Fatal(err)
+		}
+
+		loaded, err := Load(path)
+		if err != nil || loaded.Sessions == nil || loaded.Sessions.Memory == nil || loaded.Sessions.Memory.Evidence == nil ||
+			*loaded.Sessions.Memory.Evidence != *limits {
+			t.Fatal("lost memory evidence limits", err)
+		}
+	}
+
+	alice := fixture.issue("alice", "desktop", false)
+	sibling := fixture.issue("alice", "mobile", false)
+	bob := fixture.issue("bob", "desktop", false)
+	writer := fixture.issue("writer", "desktop", false)
+	request := fixture.request
+	stop := fixture.start()
+	const (
+		notes   = "/v1/memory/notes"
+		enroll  = `{"text":"first","sources":[{"label":"manual","locator":"page 12","quote":"secret excerpt"}]}`
+		correct = `{"text":"second","sources":[]}`
+		current = `{"text":"current","recall":true,"sources":[{"label":"secret report"}]}`
+	)
+	for _, invalid := range []string{`null`, `[{"label":" "}]`, `[{"label":"x","fetch":true}]`} {
+		request(alice, "POST", notes, `{"text":"bad","sources":`+invalid+`}`, "", 400)
+	}
+
+	request(writer, "POST", notes, enroll, "", 403)
+	request(alice, "POST", notes, enroll, "", 403, "Origin")
+	_, created := request(alice, "POST", notes, `{"text":"before opt-in"}`, "", 201)
+	path, tag := created.Get("Location"), created.Get("ETag")
+	review := path + "/evidence"
+	request(alice, "GET", review, "", "", 404)
+	_, first := request(alice, "PUT", path, enroll, tag, 200)
+	tag = first.Get("ETag")
+	if data, _ := request(alice, "GET", review, "", "", 200); !strings.Contains(data, `"history":[]`) {
+		t.Fatal("enrollment retained a revision from before opt-in")
+	}
+
+	request(bob, "GET", review, "", "", 404)
+	request(bob, "DELETE", review, "", tag, 404)
+	request(alice, "GET", review+"?q=x", "", "", 403)
+	request(alice, "GET", review, "", "", 403, "X-Forwarded-For")
+	request(alice, "PUT", path, correct, tag, 403, "Sec-Fetch-Site")
+	request(alice, "PUT", path, `{"text":"silent edit"}`, tag, 409)
+	_, second := request(alice, "PUT", path, correct, tag, 200)
+	request(alice, "DELETE", review, "", tag, 412)
+	_, latest := request(alice, "PUT", path, current, second.Get("ETag"), 200)
+	tag = latest.Get("ETag")
+	stop()
+	archive := filepath.Join(t.TempDir(), "evidence.enc")
+	if err := config.Sessions.Backup(fixture.options.Assistant, archive); err != nil {
+		t.Fatal(err)
+	}
+
+	originalScopes := users["alice"]
+	users["alice"] = []string{scopeMemoryRead, scopeMemoryWrite}
+	stop = fixture.start()
+	request(alice, "GET", path, "", "", 200)
+	request(alice, "GET", review, "", "", 403)
+	request(alice, "PUT", path, correct, tag, 403)
+	request(alice, "DELETE", path, "", tag, 403)
+	request(alice, "DELETE", review, "", tag, 403)
+	stop()
+	users["alice"] = originalScopes
+	stop = fixture.start()
+	data, header := request(sibling, "GET", review, "", "", 200)
+	var result noteEvidence
+	if json.Unmarshal([]byte(data), &result) != nil || header.Get("ETag") != tag || len(result.Sources) != 1 ||
+		result.Sources[0].Label != "secret report" || len(result.History) != 2 || result.History[0].Text != "second" ||
+		len(result.History[0].Sources) != 0 || result.History[1].Text != "first" || len(result.History[1].Sources) != 1 ||
+		result.History[1].Sources[0].Quote != "secret excerpt" || result.History[1].Sources[0].Locator != "page 12" ||
+		`"`+result.History[1].Revision+`"` != first.Get("ETag") || strings.Contains(data, "before opt-in") {
+		t.Fatal("incorrect evidence or correction order", data)
+	}
+
+	read, _ := request(alice, "GET", path, "", "", 200)
+	recalled, _ := request(alice, "POST", notes+"/recall", `{"query":"current"}`, "", 200)
+	if strings.Contains(read+recalled, "secret") || strings.Contains(read+recalled, "second") || !strings.Contains(recalled, "current") {
+		t.Fatal("ordinary reads or recall exposed evidence or lost the current note")
+	}
+
+	if found, _ := request(alice, "POST", notes+"/search", `{"query":"first"}`, "", 200); !strings.Contains(found, `"data":[]`) {
+		t.Fatal("superseded text still matched search")
+	}
+
+	_, updated := request(alice, "PUT", path, `{"text":"next","sources":[]}`, tag, 200)
+	if data, _ := request(alice, "GET", review, "", "", 200); strings.Contains(data, "secret excerpt") || !strings.Contains(data, "secret report") {
+		t.Fatal("history did not trim the oldest revision")
+	}
+
+	request(alice, "DELETE", path, "", updated.Get("ETag"), 204)
+	request(alice, "GET", review, "", "", 404)
+	stop()
+	preview, err := config.Sessions.RestoreState(fixture.options.Assistant, archive, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if restored, err := config.Sessions.RestoreState(fixture.options.Assistant, archive, preview.Revision, archive+".old"); err != nil || !restored.Applied {
+		t.Fatal("restore evidence", err)
+	}
+
+	memory.Evidence = nil
+	stop = fixture.start()
+	request(alice, "GET", review, "", "", 403)
+	request(alice, "PUT", path, correct, tag, 403)
+	request(alice, "DELETE", review, "", tag, 403, "Origin")
+	request(alice, "DELETE", path, "", tag, 403, "Forwarded")
+	purged, ordinary := request(sibling, "DELETE", review, "", tag, 200)
+	if ordinary.Get("ETag") == tag || !strings.Contains(purged, `"text":"current"`) || strings.Contains(purged, "recall") {
+		t.Fatal("purge failed to preserve current text with a fresh, unmarked revision")
+	}
+
+	stop()
+	memory.Evidence = limits
+	fixture.start()
+	request(alice, "GET", review, "", "", 404)
+	request(alice, "PUT", path, `{"text":"ordinary"}`, ordinary.Get("ETag"), 200)
+}
+
+func TestMemoryEvidenceQuota(t *testing.T) {
+	fixture := newLibraryFixture(t, scopeMemoryRead, scopeMemoryWrite)
+	config := &fixture.config
+	for _, user := range []string{"alice", "bob"} {
+		config.ListenerAccess.Users[user] = append(config.ListenerAccess.Users[user], scopeMemoryEvidence)
+	}
+
+	config.Sessions.Memory = &MemoryPolicy{MaxNotes: 3, MaxBytes: 64, Evidence: &MemoryEvidencePolicy{MaxRevisions: 1, MaxBytes: 6}}
+	alice := fixture.issue("alice", "desktop", false)
+	bob := fixture.issue("bob", "desktop", false)
+	fixture.start()
+	request := fixture.request
+	const notes = "/v1/memory/notes"
+	const cited = `{"text":"ab","sources":[{"label":"\u00e9","locator":"1","quote":"x"}]}`
+	request(bob, "POST", notes, cited, "", 201)
+	_, created := request(alice, "POST", notes, cited, "", 201)
+	path := created.Get("Location")
+	_, changed := request(alice, "PUT", path, `{"text":"cd","sources":[]}`, created.Get("ETag"), 200)
+	request(alice, "POST", notes, `{"text":"other","sources":[{"label":"x"}]}`, "", 507)
+	request(alice, "PUT", path, `{"text":"ef","sources":[{"label":"12345"}]}`, changed.Get("ETag"), 507)
+	data, review := request(alice, "GET", path+"/evidence", "", "", 200)
+	if review.Get("ETag") != changed.Get("ETag") || !strings.Contains(data, `"text":"ab"`) || !strings.Contains(data, `"text":"cd"`) {
+		t.Fatal("failed edit changed the current revision or pruned history")
+	}
+
+	request(alice, "PUT", path, cited, changed.Get("ETag"), 200)
+}
+
 func TestSessionTurnNotes(t *testing.T) {
 	var calls atomic.Int32
 	generated := make(chan string, 4)
@@ -274,6 +445,10 @@ func TestSessionTurnNotes(t *testing.T) {
 	provider := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		calls.Add(1)
 		body, _ := io.ReadAll(req.Body)
+		if strings.Contains(string(body), "source-only") || strings.Contains(string(body), "prior-only") {
+			t.Error("private evidence reached a model")
+		}
+
 		if req.URL.Path == "/classify/"+ChatAPI {
 			io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
 			return
@@ -299,9 +474,10 @@ func TestSessionTurnNotes(t *testing.T) {
 	config.Sessions.MaxDetached = 1
 	config.Sessions.QuotaBytes = 16384
 	limits := &MemoryRecallPolicy{MaxResults: 2, MaxBytes: 25}
-	config.Sessions.Memory = &MemoryPolicy{MaxNotes: 6, MaxBytes: 256, Recall: limits}
+	config.Sessions.Memory = &MemoryPolicy{MaxNotes: 6, MaxBytes: 256, Recall: limits,
+		Evidence: &MemoryEvidencePolicy{MaxRevisions: 1, MaxBytes: 128}}
 	users := config.ListenerAccess.Users
-	users["alice"] = append(users["alice"], scopeMemoryRecall, scopeMemoryAttach, scopeSessionDetach)
+	users["alice"] = append(users["alice"], scopeMemoryRecall, scopeMemoryAttach, scopeMemoryEvidence, scopeSessionDetach)
 	users["bob"] = append(users["bob"], scopeMemoryRecall, scopeChat, scopeSessionRead, scopeSessionWrite)
 	alice := fixture.issue("alice", "desktop", false)
 	bob := fixture.issue("bob", "desktop", false)
@@ -318,7 +494,13 @@ func TestSessionTurnNotes(t *testing.T) {
 
 		return ref
 	}
-	first := create(alice, "private-alpha", true)
+	_, original := request(alice, "POST", notes, `{"text":"prior-only","sources":[]}`, "", 201)
+	corrected, _ := request(alice, "PUT", original.Get("Location"), `{"text":"private-alpha","recall":true,"sources":[{"label":"source-only"}]}`, original.Get("ETag"), 200)
+	var first turnNoteReference
+	if json.Unmarshal([]byte(corrected), &first) != nil || first.Revision == "" {
+		t.Fatal("missing corrected note reference")
+	}
+
 	second := create(alice, "private-beta", true)
 	large := create(alice, "private-larger", true)
 	hidden := create(alice, "not approved", false)

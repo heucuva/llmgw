@@ -21,15 +21,26 @@ import (
 )
 
 var (
-	errNoteMissing = errors.New("memory note unavailable")
-	errNoteChanged = errors.New("expected the current note ETag in If-Match")
-	errNoteQuota   = errors.New("memory note quota reached")
+	errNoteMissing     = errors.New("memory note unavailable")
+	errNoteChanged     = errors.New("expected the current note ETag in If-Match")
+	errNoteQuota       = errors.New("memory note quota reached")
+	errEvidenceDenied  = errors.New("direct local memory evidence access required")
+	errEvidenceSources = errors.New("an enrolled note requires an explicit sources array")
+	errEvidenceQuota   = errors.New("memory evidence quota reached")
 )
 
+const noteEvidencePath = "/v1/memory/notes/{id}/evidence"
+
 type MemoryPolicy struct {
-	MaxNotes int                 `json:"max_notes"`
-	MaxBytes units.ByteSize      `json:"max_bytes"`
-	Recall   *MemoryRecallPolicy `json:"recall,omitempty"`
+	MaxNotes int                   `json:"max_notes"`
+	MaxBytes units.ByteSize        `json:"max_bytes"`
+	Recall   *MemoryRecallPolicy   `json:"recall,omitempty"`
+	Evidence *MemoryEvidencePolicy `json:"evidence,omitempty"`
+}
+
+type MemoryEvidencePolicy struct {
+	MaxRevisions int            `json:"max_revisions"`
+	MaxBytes     units.ByteSize `json:"max_bytes"`
 }
 
 type MemoryRecallPolicy struct {
@@ -39,9 +50,54 @@ type MemoryRecallPolicy struct {
 }
 
 type storedNote struct {
-	Owner    string     `json:"owner"`
-	Username string     `json:"username"`
-	Note     memoryNote `json:"note"`
+	Owner    string        `json:"owner"`
+	Username string        `json:"username"`
+	Note     memoryNote    `json:"note"`
+	Evidence *noteEvidence `json:"evidence,omitempty"`
+}
+
+type noteSource struct {
+	Label   string `json:"label"`
+	Locator string `json:"locator,omitempty"`
+	Quote   string `json:"quote,omitempty"`
+}
+
+type noteSources []noteSource
+
+func (sources noteSources) valid() bool {
+	return sources != nil && !slices.ContainsFunc(sources, func(source noteSource) bool {
+		return strings.TrimSpace(source.Label) == ""
+	})
+}
+
+func (sources noteSources) size() units.ByteSize {
+	var size units.ByteSize
+	for _, source := range sources {
+		size += units.ByteSize(len(source.Label) + len(source.Locator) + len(source.Quote))
+	}
+
+	return size
+}
+
+type noteRevision struct {
+	Revision string      `json:"revision"`
+	Updated  time.Time   `json:"updated_at"`
+	Text     string      `json:"text"`
+	Sources  noteSources `json:"sources"`
+}
+
+type noteEvidence struct {
+	Sources noteSources    `json:"sources"`
+	History []noteRevision `json:"history"`
+}
+
+func (evidence *noteEvidence) size() units.ByteSize {
+	size := evidence.Sources.size()
+	for _, prior := range evidence.History {
+		size += units.ByteSize(len(prior.Text)) + prior.Sources.size()
+	}
+
+	return size
 }
 
 type memoryNote struct {
@@ -55,6 +111,24 @@ type memoryNote struct {
 
 func (stored storedNote) valid(id string) bool {
 	note := stored.Note
+	if evidence := stored.Evidence; evidence != nil {
+		if !evidence.Sources.valid() || evidence.History == nil {
+			return false
+		}
+
+		seen := map[string]bool{note.Revision: true}
+		latest := note.Updated
+		for _, prior := range evidence.History {
+			if !apikey.ValidName(prior.Revision) || seen[prior.Revision] || prior.Updated.After(latest) ||
+				prior.Updated.Before(note.Created) || strings.TrimSpace(prior.Text) == "" || !prior.Sources.valid() {
+				return false
+			}
+
+			seen[prior.Revision] = true
+			latest = prior.Updated
+		}
+	}
+
 	return apikey.ValidName(stored.Owner) && apikey.ValidName(stored.Username) && id == note.ID && apikey.ValidName(id) &&
 		apikey.ValidName(note.Revision) && !note.Created.IsZero() && !note.Updated.Before(note.Created) && strings.TrimSpace(note.Text) != ""
 }
@@ -138,7 +212,7 @@ func (index sessionIndex) recallNotes(owner, username string, terms map[string]b
 	return selected
 }
 
-func (index sessionIndex) saveNote(policy MemoryPolicy, stored storedNote) error {
+func (index sessionIndex) saveNote(policy MemoryPolicy, stored storedNote, sources noteSources) error {
 	previous, exists := index.Notes[stored.Note.ID]
 	if !exists || len(stored.Note.Text) > len(previous.Note.Text) {
 		count, size := 1, len(stored.Note.Text)
@@ -154,16 +228,51 @@ func (index sessionIndex) saveNote(policy MemoryPolicy, stored storedNote) error
 		}
 	}
 
+	if sources != nil {
+		limits := policy.Evidence
+		evidence := &noteEvidence{Sources: sources, History: []noteRevision{}}
+		// Enrollment never captures text written before the first opt-in.
+		if prior := previous.Evidence; prior != nil {
+			evidence.History = append(evidence.History, noteRevision{
+				Revision: previous.Note.Revision, Updated: previous.Note.Updated, Text: previous.Note.Text, Sources: prior.Sources,
+			})
+			keep := min(len(prior.History), limits.MaxRevisions-1)
+			evidence.History = append(evidence.History, prior.History[:keep]...)
+		}
+
+		size := evidence.size()
+		for id, other := range index.Notes {
+			if id != stored.Note.ID && other.Owner == stored.Owner && other.Username == stored.Username && other.Evidence != nil {
+				size += other.Evidence.size()
+			}
+		}
+
+		if size > limits.MaxBytes {
+			return errEvidenceQuota
+		}
+
+		stored.Evidence = evidence
+	}
+
 	index.Notes[stored.Note.ID] = stored
 	return nil
 }
 
-func (handler *Handler) recallPolicy(req *http.Request, username string) *MemoryRecallPolicy {
+func (handler *Handler) localMemoryPolicy(req *http.Request, username, scope string) *MemoryPolicy {
 	handler.mu.Lock()
 	listen, memory := handler.config.Listen, handler.config.Sessions.Memory
 	handler.mu.Unlock()
-	if memory == nil || !handler.router.permissions.allows(username, scopeMemoryRecall) ||
+	if !handler.router.permissions.allows(username, scope) ||
 		req.URL.ForceQuery || !directNativeRequest(req, listen) {
+		return nil
+	}
+
+	return memory
+}
+
+func (handler *Handler) recallPolicy(req *http.Request, username string) *MemoryRecallPolicy {
+	memory := handler.localMemoryPolicy(req, username, scopeMemoryRecall)
+	if memory == nil {
 		return nil
 	}
 
@@ -180,6 +289,13 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 	id := req.PathValue("id")
 	search := req.Pattern == "POST /v1/memory/notes/search"
 	recall := req.Pattern == "POST /v1/memory/notes/recall"
+	review := req.Pattern == "GET "+noteEvidencePath
+	purge := req.Pattern == "DELETE "+noteEvidencePath
+	if (review || purge) && req.ContentLength != 0 {
+		writeError(out, http.StatusBadRequest, "expected an empty request body")
+		return
+	}
+
 	if recall && handler.recallPolicy(req, entry.Username) == nil {
 		writeError(out, http.StatusForbidden, "direct local memory recall permission required")
 		return
@@ -187,6 +303,7 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 
 	var text, query string
 	var eligible bool
+	var sources noteSources
 	var terms map[string]bool
 	if req.Method == http.MethodPost || req.Method == http.MethodPut {
 		data, err := io.ReadAll(http.MaxBytesReader(out, req.Body, int64(handler.Runtime().RequestBytes)))
@@ -219,8 +336,9 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 			}
 		} else {
 			var input struct {
-				Text   string `json:"text"`
-				Recall bool   `json:"recall"`
+				Text    string          `json:"text"`
+				Recall  bool            `json:"recall"`
+				Sources json.RawMessage `json:"sources"`
 			}
 			if jsonv2.Unmarshal(data, &input, jsonv2.RejectUnknownMembers(true)) != nil || strings.TrimSpace(input.Text) == "" {
 				writeError(out, http.StatusBadRequest, "expected memory note text")
@@ -232,13 +350,27 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 				return
 			}
 
+			if input.Sources != nil && (jsonv2.Unmarshal(input.Sources, &sources, jsonv2.RejectUnknownMembers(true)) != nil || !sources.valid()) {
+				writeError(out, http.StatusBadRequest, "expected a sources array with a nonblank label per citation")
+				return
+			}
+
 			text, eligible = input.Text, input.Recall
 		}
 	}
 
 	var note memoryNote
+	var evidence *noteEvidence
 	var items []memoryNote
 	var matches []noteMatch
+	localEvidence := handler.localMemoryPolicy(req, entry.Username, scopeMemoryEvidence)
+	if review || purge || sources != nil {
+		if localEvidence == nil || !purge && localEvidence.Evidence == nil {
+			writeError(out, http.StatusForbidden, errEvidenceDenied.Error())
+			return
+		}
+	}
+
 	err := handler.withSessions(entry, func(index sessionIndex, owner string, now time.Time, policy SessionPolicy) (bool, error) {
 		if recall {
 			matches = index.recallNotes(owner, entry.Username, terms, *policy.Memory.Recall)
@@ -259,8 +391,20 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 			}
 
 			note = stored.Note
+			if (review || purge) && stored.Evidence == nil {
+				return false, errNoteMissing
+			}
+
 			if req.Method == http.MethodGet || req.Method == http.MethodHead {
+				if review {
+					evidence = stored.Evidence
+				}
+
 				return false, nil
+			}
+
+			if stored.Evidence != nil && (localEvidence == nil || req.Method == http.MethodPut && localEvidence.Evidence == nil) {
+				return false, errEvidenceDenied
 			}
 
 			match := req.Header.Values("If-Match")
@@ -268,19 +412,23 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 				return false, errNoteChanged
 			}
 
-			if req.Method == http.MethodDelete {
+			if purge {
+				text = note.Text
+			} else if req.Method == http.MethodDelete {
 				delete(index.Notes, id)
 				return true, nil
+			} else if stored.Evidence != nil && sources == nil {
+				return false, errEvidenceSources
 			}
 		}
 
 		note.Text, note.Recall = text, eligible
-		note.Revision, note.Updated = rand.Text(), now
-		if now.Before(note.Created) {
-			note.Updated = note.Created
+		note.Revision = rand.Text()
+		if now.After(note.Updated) {
+			note.Updated = now
 		}
 
-		return true, index.saveNote(*policy.Memory, storedNote{Owner: owner, Username: entry.Username, Note: note})
+		return true, index.saveNote(*policy.Memory, storedNote{Owner: owner, Username: entry.Username, Note: note}, sources)
 	})
 	if err != nil {
 		switch {
@@ -288,7 +436,11 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 			writeError(out, http.StatusNotFound, err.Error())
 		case errors.Is(err, errNoteChanged):
 			writeError(out, http.StatusPreconditionFailed, err.Error())
-		case errors.Is(err, errNoteQuota):
+		case errors.Is(err, errEvidenceDenied):
+			writeError(out, http.StatusForbidden, err.Error())
+		case errors.Is(err, errEvidenceSources):
+			writeError(out, http.StatusConflict, err.Error())
+		case errors.Is(err, errNoteQuota), errors.Is(err, errEvidenceQuota):
 			writeError(out, http.StatusInsufficientStorage, err.Error())
 		default:
 			sessionError(out, err)
@@ -297,7 +449,7 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 		return
 	}
 
-	if req.Method == http.MethodDelete {
+	if req.Method == http.MethodDelete && !purge {
 		out.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -314,6 +466,14 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 	}
 
 	out.Header().Set("ETag", `"`+note.Revision+`"`)
+	if review {
+		json.NewEncoder(out).Encode(struct {
+			memoryNote
+			*noteEvidence
+		}{note, evidence})
+		return
+	}
+
 	if req.Method == http.MethodPost {
 		out.Header().Set("Location", "/v1/memory/notes/"+note.ID)
 		out.WriteHeader(http.StatusCreated)

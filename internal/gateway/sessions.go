@@ -86,6 +86,11 @@ func (policy SessionPolicy) validate() error {
 			recall.MaxBytes < 1 || recall.MaxBytes > memory.MaxBytes) {
 			return errors.New("sessions.memory.recall requires positive max_results and max_bytes within the note limits")
 		}
+
+		if evidence := memory.Evidence; evidence != nil && (evidence.MaxRevisions < 1 ||
+			evidence.MaxBytes < 1 || evidence.MaxBytes > policy.QuotaBytes) {
+			return errors.New("sessions.memory.evidence requires positive max_revisions and max_bytes within the assistant quota")
+		}
 	}
 
 	if reminders := policy.Reminders; reminders != nil && (reminders.MaxReminders < 1 || reminders.MaxBytes < 1 || reminders.MaxBytes > policy.QuotaBytes) {

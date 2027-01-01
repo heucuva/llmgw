@@ -515,7 +515,7 @@ require `memory:write`. Use the listener bearer key. No session ID is needed.
 | `GET /v1/memory/notes` | Owner's IDs, revisions and timestamps in `data`, newest update first. |
 | `POST /v1/memory/notes/search` with `{"query":"SI units"}` | Same metadata for case-insensitive substring matches. No text in the URL or results. |
 | `GET /v1/memory/notes/ID` | The note including `text` and the current `ETag`. |
-| `PUT /v1/memory/notes/ID` with `{"text":"Use metric units."}` | Replace the text with the current `If-Match`; returns a new `ETag`. |
+| `PUT /v1/memory/notes/ID` with `{"text":"Use metric units."}` | Replace the text with the current `If-Match`; returns a new `ETag`. [Enrolled notes](#note-evidence-and-correction-history) also require `sources`. |
 | `DELETE /v1/memory/notes/ID` | Delete from live storage with the current `If-Match`; returns 204. |
 
 Missing or stale edit and delete preconditions return 412. Unknown and
@@ -530,6 +530,67 @@ but retains existing notes. Conversation reset, deletion, sharing, forks,
 transfers and relinking do not affect or include them. Sibling and rotated
 keys share the same owner and allowance. Once the last active key is lost,
 a reissued username cannot read the old notes, even after session recovery.
+
+### Note evidence and correction history
+
+To keep citations and earlier versions of selected notes, merge these
+settings into the existing profile and restart the listener:
+
+```yaml
+sessions:
+  memory:
+    max_notes: 100
+    max_bytes: 65536
+    evidence:
+      max_revisions: 3
+      max_bytes: 131072
+listener_access:
+  users:
+    alice: [memory:read, memory:write, memory:evidence]
+```
+
+Use a direct native loopback connection with no query string. Browser and
+forwarded requests are refused. Review requires `memory:read` and
+`memory:evidence`. Enrollment, correction, purge and deletion of an enrolled
+note also require `memory:write`.
+
+**Supplying `sources` enrolls that revision.** Use `POST /v1/memory/notes`
+to create a note or `PUT /v1/memory/notes/ID` with the current quoted
+`If-Match` to enroll an existing note:
+
+```json
+{
+  "text": "Use metric units for reports.",
+  "sources": [
+    {"label": "Reporting guide", "locator": "Section 3", "quote": "Use SI units."}
+  ]
+}
+```
+
+Only `label` is required and cannot be blank. Locators and quotes are
+owner-entered text. The gateway never opens, fetches or verifies them.
+Enrollment does not copy earlier, unapproved text into history.
+
+| Request | Result |
+| --- | --- |
+| `GET /v1/memory/notes/ID/evidence` | Current note and `ETag`, `sources` and newest-first `history`. Each prior version has `revision`, `updated_at`, `text` and `sources`. An unenrolled note returns 404. |
+| `PUT /v1/memory/notes/ID` | With the current `If-Match`, replace the entire text and citation list. Omitting `sources` on an enrolled note returns 409. `sources: []` clears current citations but keeps history enabled. |
+| `DELETE /v1/memory/notes/ID/evidence` | With an empty body and current `If-Match`, remove all citations and history, end enrollment and turn off recall. Returns the unchanged current text with a fresh revision and `ETag`. |
+| `DELETE /v1/memory/notes/ID` | With the current `If-Match`, remove the entire note, including evidence. |
+
+`max_revisions` counts **prior** versions per note. Each successful correction
+keeps the newest ones up to that count. `evidence.max_bytes` counts the
+combined UTF-8 bytes of the owner's current and historical citation fields
+and historical note text. Current note text still counts toward
+`memory.max_bytes`. If the new state after trimming exceeds a byte limit,
+the request returns 507 without changing the note or dropping history.
+
+Ordinary reads, searches, recall and model attachments never include
+citations or old versions. Each correction needs a fresh `recall: true`
+to be eligible for recall. Removing `evidence` disables review and
+correction without erasing records. Authorized local purge and whole-note
+deletion still work while `memory` is enabled. Encrypted backups can
+restore earlier citations, history and enrollment, even after a purge.
 
 ### Ranked note recall
 
@@ -563,8 +624,8 @@ listener_access:
    Browser, forwarded and query-string requests are refused.
 3. Each entry in `data` includes the complete note, its `id`, `revision`
    and `matched_terms` (here `["metric","reports"]`). To check a citation,
-   read the note by ID and compare its current revision. There is no separate
-   history of superseded text.
+   read the note by ID and compare its current revision. Only explicitly
+   [enrolled notes](#note-evidence-and-correction-history) retain prior text.
 
 Words are runs of Unicode letters or numbers. Matching ignores case. A
 note qualifies if it matches any whole query word. More distinct matches

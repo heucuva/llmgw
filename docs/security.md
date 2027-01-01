@@ -347,7 +347,8 @@ listener_access:
 | `sessions:transfer` | With read, export an [encrypted conversation](sessions.md#encrypted-transfers); import also needs write and the original vault and owner link. |
 | `sessions:delegate` | With read, write, chat and detach, explicitly start an [isolated child task](sessions.md#delegated-tasks) on an allowed agent. |
 | `memory:read` | List, search and read the owner's [private notes](sessions.md#private-notes) when enabled. Does not grant conversation access. |
-| `memory:write` | With `memory:read`, explicitly create, replace or delete the owner's notes. |
+| `memory:write` | With `memory:read`, create, replace or delete the owner's ordinary notes. Enrolled notes also require `memory:evidence` and direct native loopback. |
+| `memory:evidence` | With `memory:read`, review the owner's [citations and correction history](sessions.md#note-evidence-and-correction-history) over direct native loopback. Enrollment, correction, purge and whole-note deletion also need `memory:write`. No automatic fetching or model access. |
 | `memory:recall` | With `memory:read`, retrieve [ranked, opted-in notes](sessions.md#ranked-note-recall) over direct native loopback. Marking a revision also requires `memory:write`. |
 | `memory:attach` | With memory read and recall plus normal session send permissions, [attach exact reviewed note revisions](sessions.md#attach-notes-to-one-turn) to one direct native turn. Requires operator and per-request consent to configured routing, including remote providers. |
 | `reminders:read` | Read the owner's [private reminders](sessions.md#private-reminders) and due inbox over a direct local native connection. |

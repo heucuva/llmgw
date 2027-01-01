@@ -33,6 +33,7 @@ const (
 	scopeMemoryWrite     = "memory:write"
 	scopeMemoryRecall    = "memory:recall"
 	scopeMemoryAttach    = "memory:attach"
+	scopeMemoryEvidence  = "memory:evidence"
 	scopeReminderRead    = "reminders:read"
 	scopeReminderWrite   = "reminders:write"
 	scopeAttachmentRead  = "attachments:read"
@@ -92,8 +93,8 @@ func (config Config) listenerPermissions() (listenerPermissions, error) {
 			switch scope {
 			case scopeChat, scopeEmbeddings, scopeModels, scopeStatus, scopeProgress, scopeCache, scopeKeys, scopeRun, scopeWrite, scopeApprove,
 				scopeSessionRead, scopeSessionWrite, scopeSessionShare, scopeSessionDetach, scopeSessionQueue, scopeSessionTransfer, scopeSessionDelegate,
-				scopeMemoryRead, scopeMemoryWrite, scopeMemoryRecall, scopeMemoryAttach, scopeReminderRead, scopeReminderWrite,
-				scopeAttachmentRead, scopeAttachmentWrite,
+				scopeMemoryRead, scopeMemoryWrite, scopeMemoryRecall, scopeMemoryAttach, scopeMemoryEvidence,
+				scopeReminderRead, scopeReminderWrite, scopeAttachmentRead, scopeAttachmentWrite,
 				scopeControlRead, scopeWebChatLogin, scopeToolsRead, scopeToolsInvoke, scopeMCPRead, scopeAgentCardsRead, scopeResearchRead,
 				scopeNotifyPair, scopeNotifySend, scopeHealth:
 			default:

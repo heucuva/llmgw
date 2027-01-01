@@ -487,6 +487,10 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 				register("GET /v1/memory/notes", scopeMemoryRead, handler.serveMemoryNote)
 				register("GET /v1/memory/notes/{id}", scopeMemoryRead, handler.serveMemoryNote)
 				register("POST /v1/memory/notes/search", scopeMemoryRead, handler.serveMemoryNote)
+				if config.Sessions.Memory.Recall != nil {
+					register("POST /v1/memory/notes/recall", scopeMemoryRead, handler.serveMemoryNote)
+				}
+
 				register("POST /v1/memory/notes", scopeMemoryRead, writeNote)
 				register("PUT /v1/memory/notes/{id}", scopeMemoryRead, writeNote)
 				register("DELETE /v1/memory/notes/{id}", scopeMemoryRead, writeNote)

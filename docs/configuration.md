@@ -726,6 +726,12 @@ with positive per-owner `max_notes` and `max_bytes` plus separate listener
 scopes. Session expiry does not apply to notes. Omitting `memory` disables
 access without deleting notes or excluding them from encrypted backups.
 
+Optional [ranked note recall](sessions.md#ranked-note-recall) requires
+`sessions.memory.recall.max_results` and `sessions.memory.recall.max_bytes`.
+Both must be positive and no larger than the parent `max_notes` and
+`max_bytes`, respectively. Only explicitly marked note revisions qualify.
+Omit `recall` to disable it. Changes require a restart.
+
 Optional [private reminders](sessions.md#private-reminders) require
 `sessions.reminders` with positive per-owner `max_reminders` and `max_bytes`
 and separate listener scopes. One-time deadlines are evaluated on read.

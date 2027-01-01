@@ -74,8 +74,15 @@ func (policy SessionPolicy) validate() error {
 		return errors.New("sessions.max_control_connections must be nonnegative")
 	}
 
-	if memory := policy.Memory; memory != nil && (memory.MaxNotes < 1 || memory.MaxBytes < 1 || memory.MaxBytes > policy.QuotaBytes) {
-		return errors.New("sessions.memory requires positive max_notes and max_bytes within the assistant quota")
+	if memory := policy.Memory; memory != nil {
+		if memory.MaxNotes < 1 || memory.MaxBytes < 1 || memory.MaxBytes > policy.QuotaBytes {
+			return errors.New("sessions.memory requires positive max_notes and max_bytes within the assistant quota")
+		}
+
+		if recall := memory.Recall; recall != nil && (recall.MaxResults < 1 || recall.MaxResults > memory.MaxNotes ||
+			recall.MaxBytes < 1 || recall.MaxBytes > memory.MaxBytes) {
+			return errors.New("sessions.memory.recall requires positive max_results and max_bytes within the note limits")
+		}
 	}
 
 	if reminders := policy.Reminders; reminders != nil && (reminders.MaxReminders < 1 || reminders.MaxBytes < 1 || reminders.MaxBytes > policy.QuotaBytes) {

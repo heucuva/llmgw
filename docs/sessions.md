@@ -529,6 +529,55 @@ transfers and relinking do not affect or include them. Sibling and rotated
 keys share the same owner and allowance. Once the last active key is lost,
 a reissued username cannot read the old notes, even after session recovery.
 
+### Ranked note recall
+
+Recall returns whole private notes for **owner review only**. It does not
+read conversations, call an embedding service or model, or add text to a
+prompt. Ordinary substring search still returns metadata only.
+
+To enable recall, merge these fields into the session configuration and
+restart the listener:
+
+```yaml
+sessions:
+  memory:
+    max_notes: 100
+    max_bytes: 65536
+    recall:
+      max_results: 5
+      max_bytes: 4096
+listener_access:
+  users:
+    alice: [memory:read, memory:write, memory:recall]
+```
+
+1. Mark a note with `POST /v1/memory/notes` and
+   `{"text":"Use metric units for reports.","recall":true}`. To mark an
+   existing note, `PUT` the full text and flag to its URL with the current
+   `If-Match`. Marking requires all three scopes above.
+2. Send `POST /v1/memory/notes/recall` with `{"query":"metric reports"}`.
+   This requires `memory:read` and `memory:recall`, not write access.
+   Both marking and recall require a direct native loopback connection.
+   Browser, forwarded and query-string requests are refused.
+3. Each entry in `data` includes the complete note, its `id`, `revision`
+   and `matched_terms` (here `["metric","reports"]`). To check a citation,
+   read the note by ID and compare its current revision. There is no separate
+   history of superseded text.
+
+Words are runs of Unicode letters or numbers. Matching ignores case. A
+note qualifies if it matches any whole query word. More distinct matches
+rank first; ties use newest update first, then ascending note ID. Repetition
+does not increase rank. Notes too large for the remaining UTF-8 text budget
+are skipped, not truncated. Metadata and JSON encoding do not count toward
+that budget. No matches return an empty `data` array.
+
+**Consent applies to one revision.** Existing notes start excluded. Replacing
+a note without `recall: true` excludes the new text. Never mark secrets for
+recall. Results use the current encrypted notes, with no derived index to
+clear. Deleting a note removes it from live recall, but restoring an older
+backup can bring back the text and its eligibility. Remove `memory.recall`
+and restart to pause recall without changing stored flags.
+
 ## Private reminders
 
 Reminders are optional, private and independent of conversations. They are

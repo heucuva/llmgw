@@ -5,8 +5,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMemoryNotes(t *testing.T) {
@@ -119,6 +121,147 @@ func TestMemoryNotes(t *testing.T) {
 	call(sibling, "DELETE", path, "", current, 204)
 	call(alice, "GET", path, "", "", 404)
 	call(alice, "POST", "", original, "", 201)
+}
+
+func TestMemoryRecallRanking(t *testing.T) {
+	now := time.Now().UTC()
+	index := sessionIndex{Notes: make(map[string]storedNote)}
+	add := func(id, text string, updated time.Time) {
+		index.Notes[id] = storedNote{Owner: "owner", Username: "alice", Note: memoryNote{
+			ID: id, Text: text, Updated: updated, Recall: true,
+		}}
+	}
+	add("best", "A-b", now.Add(-time.Hour))
+	add("long", "a a a", now)
+	add("short", "\u00c9", now.Add(-time.Minute))
+	add("also", "b", now.Add(-time.Minute))
+	add("partial", "abc", now)
+	terms := map[string]bool{"a": true, "b": true, "\u00e9": true}
+	limits := MemoryRecallPolicy{MaxResults: 2, MaxBytes: 20}
+	hits := index.recallNotes("owner", "alice", terms, limits)
+	if len(hits) != 2 || hits[0].ID != "best" || hits[1].ID != "long" || !slices.Equal(hits[1].MatchedTerms, []string{"a"}) {
+		t.Fatal("distinct-word ranking, recency or result cap was not respected", hits)
+	}
+
+	limits.MaxResults, limits.MaxBytes = 5, 5
+	hits = index.recallNotes("owner", "alice", terms, limits)
+	if len(hits) != 2 || hits[0].ID != "best" || hits[1].ID != "also" {
+		t.Fatal("expected ID tie-break, skipping oversized notes and counting UTF-8 bytes", hits)
+	}
+
+	limits.MaxBytes++
+	hits = index.recallNotes("owner", "alice", terms, limits)
+	if len(hits) != 3 || hits[2].Text != "\u00c9" || !slices.Equal(hits[2].MatchedTerms, []string{"\u00e9"}) {
+		t.Fatal("whole Unicode note did not fit at the exact budget", hits)
+	}
+}
+
+func TestMemoryRecall(t *testing.T) {
+	fixture := newLibraryFixture(t, scopeMemoryRead, scopeMemoryWrite)
+	users := fixture.config.ListenerAccess.Users
+	users["alice"] = append(users["alice"], scopeMemoryRecall)
+	users["bob"] = []string{scopeMemoryRead, scopeMemoryRecall}
+	users["writer"] = []string{scopeMemoryRead, scopeMemoryWrite}
+	users["only"] = []string{scopeMemoryRecall}
+	memory := &MemoryPolicy{MaxNotes: 4, MaxBytes: 128}
+	fixture.config.Sessions.Memory = memory
+	alice := fixture.issue("alice", "desktop", false)
+	sibling := fixture.issue("alice", "mobile", false)
+	bob := fixture.issue("bob", "desktop", false)
+	writer := fixture.issue("writer", "desktop", false)
+	only := fixture.issue("only", "desktop", false)
+	request := fixture.request
+	const (
+		notes  = "/v1/memory/notes"
+		recall = notes + "/recall"
+		query  = `{"query":"METRIC reports reports"}`
+		marked = `{"text":"Metric reports","recall":true}`
+	)
+	stop := fixture.start()
+	request(alice, "POST", notes, marked, "", 403)
+	request(alice, "POST", notes, `{"text":"metric reports omitted"}`, "", 201)
+	stop()
+
+	for _, invalid := range []MemoryRecallPolicy{{MaxResults: 1}, {MaxBytes: 1}, {MaxResults: 5, MaxBytes: 1}, {MaxResults: 1, MaxBytes: 129}} {
+		memory.Recall = &invalid
+		if fixture.config.Validate() == nil {
+			t.Fatal("accepted invalid recall limits")
+		}
+	}
+
+	memory.Recall = &MemoryRecallPolicy{MaxResults: 3, MaxBytes: 64}
+	for _, ext := range []string{".json", ".yaml"} {
+		path := filepath.Join(t.TempDir(), "recall"+ext)
+		fixture.config.ExplicitDefaults = ext == ".yaml"
+		if err := fixture.config.Save(path); err != nil {
+			t.Fatal(err)
+		}
+
+		config, err := Load(path)
+		if err != nil || config.Sessions == nil || config.Sessions.Memory == nil || config.Sessions.Memory.Recall == nil ||
+			*config.Sessions.Memory.Recall != *memory.Recall {
+			t.Fatal("lost memory recall limits", err)
+		}
+	}
+
+	stop = fixture.start()
+	request(writer, "POST", notes, marked, "", 403)
+	request(writer, "POST", recall, query, "", 403)
+	request(only, "POST", recall, query, "", 403)
+	request(bob, "POST", notes, marked, "", 403)
+	for _, header := range []string{"Origin", "X-Forwarded-For", "Sec-Fetch-Site"} {
+		request(alice, "POST", notes, marked, "", 403, header)
+		request(alice, "POST", recall, query, "", 403, header)
+	}
+
+	request(alice, "POST", recall+"?q=metric", query, "", 403)
+	request(alice, "POST", recall, `{"query":"..."}`, "", 400)
+	request(alice, "POST", recall, `{"query":"metric","owner":"bob"}`, "", 400)
+	request(alice, "POST", notes, `{"text":"metric","recall":false,"recall":true}`, "", 400)
+	_, header := request(alice, "POST", notes, marked, "", 201)
+	path, tag := header.Get("Location"), header.Get("ETag")
+	stop()
+	fixture.start()
+	checkEmpty := func(key string) {
+		t.Helper()
+		if data, _ := request(key, "POST", recall, query, "", 200); !strings.Contains(data, `"data":[]`) {
+			t.Fatal("unexpected recall result", data)
+		}
+	}
+	checkEmpty(bob)
+	data, _ := request(sibling, "POST", recall, query, "", 200)
+	var result struct {
+		Data []noteMatch `json:"data"`
+	}
+	if json.Unmarshal([]byte(data), &result) != nil || len(result.Data) != 1 {
+		t.Fatal("expected only the opted-in note after restart", data)
+	}
+
+	hit := result.Data[0]
+	if hit.Text != "Metric reports" || path != notes+"/"+hit.ID || tag != `"`+hit.Revision+`"` ||
+		!slices.Equal(hit.MatchedTerms, []string{"metric", "reports"}) || strings.Contains(data, "alice") {
+		t.Fatal("incorrect recall citation or explanation", data)
+	}
+
+	const fragment = `{"query":"port"}`
+	if data, _ := request(alice, "POST", recall, fragment, "", 200); !strings.Contains(data, `"data":[]`) {
+		t.Fatal("recall matched a word fragment")
+	}
+
+	if data, _ := request(alice, "POST", notes+"/search", fragment, "", 200); !strings.Contains(data, hit.ID) || strings.Contains(data, hit.Text) {
+		t.Fatal("substring search no longer returned metadata only")
+	}
+
+	_, replaced := request(alice, "PUT", path, `{"text":"metric"}`, tag, 200)
+	request(alice, "PUT", path, marked, tag, 412)
+	checkEmpty(sibling)
+	_, opted := request(alice, "PUT", path, marked, replaced.Get("ETag"), 200)
+	if data, _ := request(sibling, "POST", recall, query, "", 200); !strings.Contains(data, opted.Get("ETag")) || strings.Contains(data, tag) {
+		t.Fatal("recall did not cite the newly approved revision")
+	}
+
+	request(sibling, "DELETE", path, "", opted.Get("ETag"), 204)
+	checkEmpty(alice)
 }
 
 func TestMemoryRetention(t *testing.T) {

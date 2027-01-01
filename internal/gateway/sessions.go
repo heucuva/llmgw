@@ -34,22 +34,28 @@ type sessionIndex struct {
 	Version     int                         `json:"version"`
 	Sessions    map[string]*storedSession   `json:"sessions"`
 	Notes       map[string]storedNote       `json:"notes,omitempty"`
+	Paused      map[string]string           `json:"memory_paused,omitempty"`
+	Private     map[string]knowledgeLibrary `json:"private_knowledge,omitempty"`
+	Groups      map[string]knowledgeLibrary `json:"shared_knowledge,omitempty"`
 	Reminders   map[string]storedReminder   `json:"reminders,omitempty"`
 	Attachments map[string]storedAttachment `json:"attachments,omitempty"`
 }
 
 type storedSession struct {
-	NoteDigests  map[string]string `json:"note_digests,omitempty"`
-	Receipt      *sessionReceipt   `json:"receipt,omitempty"`
-	Pending      *pendingTurn      `json:"pending,omitempty"`
-	ResponseID   string            `json:"response_id,omitempty"`
-	Draft        *sessionDraft     `json:"draft,omitempty"`
-	Owner        string            `json:"owner"`
-	Username     string            `json:"username"`
-	Conversation conversation      `json:"conversation"`
+	ContextStart int                       `json:"context_start,omitempty"`
+	Recalls      map[string][]memoryReason `json:"recalls,omitempty"`
+	NoteDigests  map[string]string         `json:"note_digests,omitempty"`
+	Receipt      *sessionReceipt           `json:"receipt,omitempty"`
+	Pending      *pendingTurn              `json:"pending,omitempty"`
+	ResponseID   string                    `json:"response_id,omitempty"`
+	Draft        *sessionDraft             `json:"draft,omitempty"`
+	Owner        string                    `json:"owner"`
+	Username     string                    `json:"username"`
+	Conversation conversation              `json:"conversation"`
 }
 
 type conversation struct {
+	contextStart  int
 	Parent        string        `json:"parent,omitempty"`
 	Project       string        `json:"project,omitempty"`
 	Agent         string        `json:"agent,omitempty"`
@@ -90,6 +96,10 @@ func (policy SessionPolicy) validate() error {
 		if evidence := memory.Evidence; evidence != nil && (evidence.MaxRevisions < 1 ||
 			evidence.MaxBytes < 1 || evidence.MaxBytes > policy.QuotaBytes) {
 			return errors.New("sessions.memory.evidence requires positive max_revisions and max_bytes within the assistant quota")
+		}
+
+		if err := memory.validate(policy.QuotaBytes); err != nil {
+			return err
 		}
 	}
 
@@ -151,6 +161,10 @@ func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bo
 		}
 	}
 
+	if !index.validMemory() {
+		return sessionIndex{}, false, errors.New("invalid assistant memory or knowledge state")
+	}
+
 	if index.Reminders == nil {
 		index.Reminders = make(map[string]storedReminder)
 	}
@@ -176,6 +190,11 @@ func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bo
 		}
 
 		chat := &session.Conversation
+		if session.ContextStart < 0 || session.ContextStart > len(chat.Turns) || chat.Parent != "" && session.ContextStart != 0 {
+			return sessionIndex{}, false, errors.New("invalid session context boundary")
+		}
+
+		chat.contextStart = session.ContextStart
 		if chat.Project != "" && (chat.Agent == "" || !routeName.MatchString(chat.Project)) {
 			return sessionIndex{}, false, errors.New("invalid assistant session project binding")
 		}
@@ -218,6 +237,12 @@ func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bo
 			digest, err := hex.DecodeString(fingerprint)
 			if chat.Parent != "" || !seen[turn] || err != nil || len(digest) != sha256.Size {
 				return sessionIndex{}, false, errors.New("invalid session note selection fingerprint")
+			}
+		}
+
+		for turn, reasons := range session.Recalls {
+			if session.NoteDigests[turn] == "" || !validReasons(reasons) {
+				return sessionIndex{}, false, errors.New("invalid session recall receipt")
 			}
 		}
 

@@ -744,6 +744,21 @@ authorized native clients [attach reviewed notes to one turn](sessions.md#attach
 within the recall limits. This is a separate opt-in to normal model routing,
 including any configured remote providers. Each send requires explicit consent.
 
+For [agent memory and knowledge](sessions.md#agent-memory-and-knowledge),
+`recall.allow_active` additionally enables per-turn selection and stateless
+group questions. It requires `allow_attach`. Optional `recall.embedding_space`
+references a named space with **only numeric loopback replicas**. Omitting
+it disables vector and hybrid retrieval, not keyword review.
+
+`sessions.memory.maintenance_interval` (at least `1m`) is required for
+`capture` or `knowledge`. Capture requires positive `keep_turns` and
+`draft_ttl` at least as long as the interval. Knowledge requires positive
+`max_facts`, `max_revisions` and `max_bytes` within the assistant quota.
+Each optional group lists distinct `readers` with `knowledge:read` and
+`editors` drawn from those readers with `knowledge:write`. Changes to
+these settings or listener permissions require a restart. Disabling a
+library or maintenance does not erase encrypted records or archives.
+
 Optional [private reminders](sessions.md#private-reminders) require
 `sessions.reminders` with positive per-owner `max_reminders` and `max_bytes`
 and separate listener scopes. One-time deadlines are evaluated on read.

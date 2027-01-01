@@ -483,9 +483,10 @@ and [owner recovery](#recover-an-owner) for those operations.
 
 ## Private notes
 
-Personal memory is optional. The gateway saves only notes explicitly written
-by the owner. It never creates notes from a conversation, model response,
-tool, file or planner entry. Search is local. You can [attach reviewed notes
+Personal memory is optional. The gateway saves owner-written notes by
+default when enabled. [Draft capture and knowledge imports](#agent-memory-and-knowledge)
+require additional opt-ins. It never learns from model responses, tools or
+the planner cache. Substring search is local. You can [attach reviewed notes
 to one turn](#attach-notes-to-one-turn) or copy text into a prompt yourself.
 Copied text becomes part of the request and is subject to its normal
 storage and provider policies.
@@ -525,7 +526,7 @@ counts the combined UTF-8 bytes of the owner's note text and cannot exceed
 limit returns 507; no notes are evicted. Lowering note limits still permits
 reads, replacements that do not increase text size, and deletions.
 
-Notes have **no idle expiry**. Disabling `sessions.memory` removes the routes
+Approved notes have **no idle expiry**. Disabling `sessions.memory` removes the routes
 but retains existing notes. Conversation reset, deletion, sharing, forks,
 transfers and relinking do not affect or include them. Sibling and rotated
 keys share the same owner and allowance. Once the last active key is lost,
@@ -643,7 +644,7 @@ and restart to pause recall without changing stored flags.
 
 ### Attach notes to one turn
 
-**Local recall does not send notes to models. Attaching them does.** Normal
+**Keyword review does not send notes to models. Attaching them does.** Normal
 routing applies, so configured classifiers, other processing models and
 generation providers, including remote providers, may receive the text.
 Their billing and retention policies apply. Never attach secrets.
@@ -686,6 +687,206 @@ of the ordered IDs and revisions for retry checks, not another copy of the
 notes. Retrying with changed, reordered or missing references returns 409.
 Use `GET /v1/sessions/ID/turns/TURN` to read a saved answer without resending
 the selection.
+
+## Agent memory and knowledge
+
+All additions below are optional. Merge the blocks you need into an existing
+encrypted session profile and restart. This example assumes `local-docs` is
+an existing [embedding space](configuration.md#embedding-spaces) with only
+numeric loopback replicas. Without `embedding_space`, keyword search still
+works. Without `allow_active`, review and explicit selection still work.
+
+```yaml
+sessions:
+  memory:
+    max_notes: 100
+    max_bytes: 65536
+    maintenance_interval: 30m
+    capture: {keep_turns: 12, draft_ttl: 7d}
+    recall:
+      max_results: 5
+      max_bytes: 4096
+      allow_attach: true
+      allow_active: true
+      embedding_space: local-docs
+    knowledge:
+      max_facts: 100
+      max_bytes: 262144
+      max_revisions: 3
+      groups:
+        team:
+          readers: [alice, bob]
+          editors: [alice]
+listener_access:
+  users:
+    alice: [chat, sessions:read, sessions:write, memory:read, memory:write,
+            memory:recall, memory:attach, memory:capture, knowledge:read,
+            knowledge:write, attachments:read, embeddings]
+    bob: [knowledge:read, memory:recall]
+```
+
+Use a direct native client on the listener's loopback address: no browser
+origin, proxy headers, query strings or WebChat grants. Send JSON bodies and
+the listener bearer key. Use the returned quoted `ETag` as `If-Match` for
+conditional changes. Treat every publication or model send as a disclosure.
+The gateway rejects common credential patterns in new entries and evidence,
+skips suspicious drafts and excludes detected secrets from recall. Detection
+is heuristic, not a guarantee. Do not enter credentials or sensitive material
+that should never reach the intended readers or providers.
+
+### Daily entries, preferences and drafts
+
+On normal note create or replacement, supply `kind: "daily"` with a valid
+`date: "2027-01-01"` (UTC), `kind: "preference"` without a date, or neither
+for an ordinary note. Optional `category` is an owner label up to 128 UTF-8
+bytes. Optional `agent` names an authorized agent. A bound note can be
+reviewed by its owner, but can only be sent to a session bound to that
+agent. Include all intended metadata on replacement. Use any combination
+of `kind`, `date`, `category` (case insensitive), `agent` and optional
+`query` in `POST /v1/memory/notes/search`. Results are metadata only.
+
+`POST /v1/sessions/ID/compact` with the session `If-Match` and
+`{"capture":true}` moves all but the newest `keep_turns` complete pairs
+out of future model context. It returns `context_start`, `drafts`, `excluded`
+and the session ETag. `{"capture":false}` moves the boundary without
+creating drafts. Alternatively add `"auto_capture":true` to a native turn
+to apply that window to existing pairs before generation. This is per send,
+not a persistent switch. Both paths require session and memory read/write
+plus `memory:capture`. No queued, child, WebChat or OpenAI capture.
+
+Capture creates one draft per newly excluded non-secret **user** message,
+dated at capture, not one per answer or injected reference. The encrypted
+write and boundary advance are atomic: insufficient note or assistant space
+returns 507 without advancing. Successful compaction survives a later
+inference failure; refresh the session ETag before retrying. A fork preserves
+the boundary; reset clears it. The complete transcript remains available for
+review, retry, sharing and export. Compaction is **not** erasure; importing a
+transcript creates a new session without the original private boundary.
+
+List with `POST /v1/memory/notes/search` and `{"drafts":true}`. Read by ID,
+then `PUT` the complete reviewed note with the current ETag to approve it,
+or `DELETE` it. Drafts count against note limits but never enter ordinary
+lists, ranked results or prompts. Approval does not imply `recall: true`.
+
+### Retrieval, pause and active turns
+
+- `GET /v1/memory/pause` reports `paused`. `PUT` the same path with
+  `{"paused":true}` or `{"paused":false}`. Requires `memory:read` and
+  `memory:recall`, plus `memory:write` for changes. The switch follows
+  the verified owner across keys and restarts. While paused, new recall,
+  knowledge search, group questions and even explicit note sends return
+  409. Review, correction, deletion and capture are separate. It cannot
+  retract a request already sent.
+- `POST /v1/memory/retrieve` with `{"query":"report units","mode":"hybrid"}`
+  requires `memory:read` and `memory:recall`. Only current, approved,
+  recall-enabled revisions qualify. Optional `agent` includes that agent's
+  bound notes alongside unbound notes. `kind`, `date` and `category` filter
+  notes. Add `include_knowledge: true` and `knowledge:read` to include
+  undisputed **private** facts. No group library is searched.
+- `keyword` scores the fraction of distinct query words matched. `vector`
+  uses positive cosine similarity, and `hybrid` averages the two. After
+  excluding zero matches, an exact multiword phrase adds 0.1 and a relevant
+  preference adds 0.05. Ties use newest update then ID. Responses include
+  `source` (`note` or `fact`), `id`, `revision`, matched terms, keyword
+  count, score and applicable bonuses or similarity. Use ID and revision to
+  verify against the source. No evidence fields or prior versions are sent
+  for ranking.
+- Vector modes require `embeddings` and an accessible configured local space.
+  The gateway embeds the query and eligible candidate texts in batches on
+  demand. No persistent vector cache or public embeddings HTTP hop. Normal
+  account visibility, reservations, usage, listener limits per batch, request
+  sizes and deadlines apply. An unavailable space or permission returns 403,
+  rate exhaustion 429, excessive batch bytes 413 and provider failure 502;
+  there is no silent fallback. Trust the local service independently: a
+  loopback URL alone does not control what that service logs or forwards.
+
+For active recall enable both routing switches and use the same permissions
+as [one-turn attachment](#attach-notes-to-one-turn). Example native turn:
+
+```json
+{
+  "id": "units-1",
+  "user": "Which report units should I use?",
+  "recall": {"mode": "keyword", "include_knowledge": true},
+  "allow_note_routing": true
+}
+```
+
+The question is the query and the session selects the agent. Do not combine
+`recall` with `notes` or queueing. The result and UTF-8 byte caps apply to
+whole entries. Active sends charge the serialized JSON reference array
+including IDs, revisions and escaping, not just raw text. Oversized entries
+are skipped. With no match a private turn proceeds without references.
+Only the transient user message carries the untrusted reference data;
+normal configured routing (including remote inference) and answer retention
+apply. A changed selection during ranking fails closed. A replay of an
+identical committed turn returns the saved answer without searching again.
+`GET /v1/sessions/ID/turns/TURN/recall` returns the private ranking reasons
+for still-current references with session read, memory read and recall
+permissions; facts also require `knowledge:read`. No source text or reasons
+appear automatically in session reads, transfers or shares.
+
+### Evidence libraries and group questions
+
+Use `/v1/knowledge/private` for the verified owner or
+`/v1/knowledge/groups/NAME` for one operator-defined group. Each path needs
+`knowledge:read`. Group readers are listener **usernames**, not owner links.
+Editors must also be readers. Ingestion, correction and deletion require
+`knowledge:write` and, for groups, editor membership. Removing a group
+disables access without deleting it; reusing its name reopens the same
+library. Review membership before reissuing usernames or restoring data.
+
+Append these paths to a library base:
+
+| Request | Behavior |
+| --- | --- |
+| `POST /ingest` | Atomic `facts` array, 201 with new facts in `data`. Marking for recall requires `memory:recall`. |
+| `GET /wiki` or `/wiki/TOPIC` | Ordered pages grouped by topic and key, with current claims, citations and a `conflict` flag. |
+| `GET /facts/ID` | Current fact, sources, newest-first history and ETag. |
+| `PUT /facts/ID` | With current `If-Match`, replace the entire fact at the same topic/key. Repeat `recall: true` to renew consent. Stale revision: 412. |
+| `DELETE /facts/ID` | With current `If-Match`, erase the fact, history and any linked derived note. |
+| `POST /facts/ID/derive` | **Private only**. Empty body and current `If-Match`, plus memory read/write. Create or return a read-only note mirroring this fact. Correct the fact to refresh it, or delete the note separately. It is never ranked twice. |
+| `POST /search` | `{"query":"units","mode":"keyword"}` with `memory:recall`. Only eligible facts from this library. |
+| `POST /ask` | **Group only**. Add `allow_note_routing: true` to the search body. Requires active routing enabled, `chat`, `memory:attach` and `memory:recall`. Returns cited matches and `answer`, or 404 without inference if none fit. |
+
+Example ingestion (use one or both records):
+
+```json
+{
+  "facts": [
+    {"topic":"reports","key":"units","text":"Use SI units.","recall":true,
+     "sources":[{"label":"Handbook","locator":"Section 3","quote":"Use SI."}]},
+    {"topic":"reports","key":"guide",
+     "attachment":{"id":"FILE_ID","revision":"FILE_REVISION"}}
+  ]
+}
+```
+
+Topic and key are lowercase identifiers starting with a letter (up to 64
+letters, digits, `_` or `-`). Supply pasted text with at least one labeled
+source, or an exact owned text attachment with `attachments:read` and
+attachment storage enabled. Nothing reads arbitrary files or follows links.
+An import publishes an **independent copy** of the text, filename and source
+reference to the library. Deleting the original does not remove published
+copies; forget them individually.
+
+Different current values for the same topic/key quarantine the whole claim
+from retrieval and derivation. Review the wiki, then correct or delete the
+conflicting records. The gateway never chooses the newest assertion as truth.
+Group questions are stateless. They reject session headers, agent selectors
+and private-library options. Only that group's approved facts can reach
+ranking or inference, even if the caller owns matching private memories.
+
+`max_facts` and `max_bytes` apply separately to each library. Bytes include
+topic/key, current and historical text and citation fields. `max_revisions`
+limits prior versions per fact. Derived notes also consume private note
+quota. Failed edits roll back together, including any derived refresh.
+Maintenance runs at startup and every `maintenance_interval` (minimum `1m`).
+It expires unreviewed drafts at `draft_ttl` and trims configured evidence
+and fact histories. It never sends data, calls models or expires approved
+facts. Disabling a policy retains its records and suspends its maintenance.
+Deleting data removes live matches, not already routed requests, answers,
+independent publications or [older backups](#backup-and-restore).
 
 ## Private reminders
 
@@ -867,8 +1068,9 @@ backup. Backups and restore previews can run while serving.
 ```
 
 The preview authenticates the archive, validates its format and reports counts
-for unexpired `sessions`, `notes`, `reminders` and `attachments`, whether state
-exists and a revision. Restore replaces **all four collections**, even when
+for unexpired `sessions`, `notes` (including drafts and derived notes),
+`private_facts`, `shared_facts`, `reminders` and `attachments`, whether state
+exists and a revision. Restore replaces **all collections**, even when
 their routes are disabled. An older archive missing a collection replaces it
 with an empty one. Restoring an unacknowledged overdue reminder puts it back
 in the inbox.
@@ -883,7 +1085,11 @@ The rollback file must be new and is verified before replacing existing
 state. For an empty destination, configure the restored assistant vault and
 omit `--rollback`. To revert, preview and restore the previous file using the
 same procedure. Existing backups and rollback files may retain subsequently
-deleted sessions, notes, reminders and attachments. Restoring one can bring them back.
+deleted sessions, notes, facts, history, reminders and attachments. Restoring
+one can bring them back, including prior recall consent, pause settings and
+group data. Encrypted core archives also preserve assistant state. Apply
+your retention policy to every copy, including offline and rollback files;
+live deletion and maintenance never rewrite them.
 
 ## Recover an owner
 

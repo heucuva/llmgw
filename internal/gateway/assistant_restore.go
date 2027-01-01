@@ -7,13 +7,15 @@ import (
 )
 
 type AssistantRestore struct {
-	Revision    string `json:"revision"`
-	Replacing   bool   `json:"replacing"`
-	Sessions    int    `json:"sessions"`
-	Notes       int    `json:"notes"`
-	Reminders   int    `json:"reminders"`
-	Attachments int    `json:"attachments"`
-	Applied     bool   `json:"applied"`
+	Revision     string `json:"revision"`
+	Replacing    bool   `json:"replacing"`
+	Sessions     int    `json:"sessions"`
+	Notes        int    `json:"notes"`
+	PrivateFacts int    `json:"private_facts"`
+	SharedFacts  int    `json:"shared_facts"`
+	Reminders    int    `json:"reminders"`
+	Attachments  int    `json:"attachments"`
+	Applied      bool   `json:"applied"`
 }
 
 func (policy SessionPolicy) RestoreState(store *apikey.AssistantStore, source, revision, rollback string) (AssistantRestore, error) {
@@ -22,6 +24,13 @@ func (policy SessionPolicy) RestoreState(store *apikey.AssistantStore, source, r
 		index, _, err := policy.decode(data, time.Now())
 		result.Sessions = len(index.Sessions)
 		result.Notes = len(index.Notes)
+		for _, library := range index.Private {
+			result.PrivateFacts += len(library.Facts)
+		}
+
+		for _, library := range index.Groups {
+			result.SharedFacts += len(library.Facts)
+		}
 		result.Reminders = len(index.Reminders)
 		result.Attachments = len(index.Attachments)
 		return err

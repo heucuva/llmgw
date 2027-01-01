@@ -246,6 +246,7 @@ type Handler struct {
 	http.Handler
 	sessionLock   io.Closer
 	reminders     *assistantWorker
+	maintenance   *assistantWorker
 	queue         *assistantWorker
 	webchat       *webChatAccess
 	tools         *managedRuntime
@@ -269,6 +270,7 @@ func (handler *Handler) Close() error {
 	handler.stopSessionTurns()
 	handler.queue.stop()
 	handler.reminders.stop()
+	handler.maintenance.stop()
 
 	err := handler.documents.Close()
 	if handler.tools != nil {
@@ -483,6 +485,7 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 
 			write := api.permissions.require(scopeSessionWrite, handler.serveSession)
 			if config.Sessions.Memory != nil {
+				handler.registerMemory(register, *config.Sessions.Memory)
 				writeNote := api.permissions.require(scopeMemoryWrite, handler.serveMemoryNote)
 				register("GET /v1/memory/notes", scopeMemoryRead, handler.serveMemoryNote)
 				register("GET /v1/memory/notes/{id}", scopeMemoryRead, handler.serveMemoryNote)
@@ -630,6 +633,10 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 
 		if reminders := config.Sessions.Reminders; reminders != nil && reminders.MinInterval > 0 {
 			handler.reminders = startReminderWorker(*config.Sessions, options.Assistant, options.Logger, nextReminder)
+		}
+
+		if memory := config.Sessions.Memory; memory != nil && memory.MaintenanceInterval > 0 {
+			handler.maintenance = startMemoryMaintenance(*config.Sessions, options.Assistant, options.Logger)
 		}
 
 		if config.Sessions.DetachedQueue != nil {

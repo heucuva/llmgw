@@ -277,6 +277,8 @@ func (handler *Handler) serveSession(out http.ResponseWriter, req *http.Request)
 			created := &storedSession{Owner: owner, Username: entry.Username, Conversation: chat}
 			if id != "" && !patch.Reset {
 				created.NoteDigests = index.Sessions[id].NoteDigests
+				created.ContextStart = index.Sessions[id].ContextStart
+				created.Recalls = index.Sessions[id].Recalls
 			}
 
 			index.Sessions[chat.ID] = created
@@ -285,6 +287,8 @@ func (handler *Handler) serveSession(out http.ResponseWriter, req *http.Request)
 			index.Sessions[id].ResponseID = ""
 			if patch.Reset {
 				index.Sessions[id].NoteDigests = nil
+				index.Sessions[id].ContextStart = 0
+				index.Sessions[id].Recalls = nil
 				index.Sessions[id].Draft = nil
 				index.Sessions[id].Receipt = nil
 				index.Sessions[id].Pending = nil

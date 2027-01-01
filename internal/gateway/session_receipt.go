@@ -59,6 +59,9 @@ func (policy SessionPolicy) recoverTasks(store *apikey.AssistantStore) (time.Tim
 	var next time.Time
 	err := policy.access(store, func(index sessionIndex, now time.Time) (bool, error) {
 		changed := index.holdPending(now)
+		if memory := policy.Memory; memory != nil && memory.MaintenanceInterval > 0 {
+			changed = index.maintainMemory(*memory, now) || changed
+		}
 		if reminders := policy.Reminders; reminders != nil && reminders.MinInterval > 0 {
 			var due bool
 			next, due = index.scheduleReminders(*reminders, now)

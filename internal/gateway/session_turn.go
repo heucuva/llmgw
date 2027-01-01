@@ -29,7 +29,7 @@ type turnNoteReference struct {
 	Revision string `json:"revision"`
 }
 
-func (index sessionIndex) turnNotes(owner, username string, refs []turnNoteReference, limits MemoryRecallPolicy) ([]string, error) {
+func (index sessionIndex) turnNotes(owner, username, agent string, refs []turnNoteReference, limits MemoryRecallPolicy) ([]string, error) {
 	if len(refs) > limits.MaxResults {
 		return nil, errNoteBudget
 	}
@@ -44,7 +44,8 @@ func (index sessionIndex) turnNotes(owner, username string, refs []turnNoteRefer
 
 		seen[ref.ID] = true
 		stored, ok := index.Notes[ref.ID]
-		if !ok || stored.Owner != owner || stored.Username != username || !stored.Note.Recall {
+		if !ok || stored.Owner != owner || stored.Username != username || !stored.Note.Recall || stored.Note.FactID != "" ||
+			stored.Note.Agent != "" && stored.Note.Agent != agent || memorySecret(stored.Note.Text) {
 			return nil, errNoteMissing
 		}
 
@@ -96,7 +97,7 @@ func sessionMessages(chat conversation, user string) json.RawMessage {
 		Content string `json:"content"`
 	}
 	var messages []message
-	for _, turn := range chat.Turns {
+	for _, turn := range chat.Turns[chat.contextStart:] {
 		messages = append(messages, message{"user", turn.User}, message{"assistant", turn.Assistant})
 	}
 
@@ -182,13 +183,15 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 	entry, _ := req.Context().Value(identityKey{}).(apikey.Entry)
 	id := req.PathValue("id")
 	var input struct {
-		DraftRevision    string          `json:"draft_revision"`
-		ID               string          `json:"id"`
-		User             string          `json:"user"`
-		Detach           bool            `json:"detach"`
-		Queue            bool            `json:"queue"`
-		Notes            json.RawMessage `json:"notes"`
-		AllowNoteRouting bool            `json:"allow_note_routing"`
+		DraftRevision    string           `json:"draft_revision"`
+		ID               string           `json:"id"`
+		User             string           `json:"user"`
+		Detach           bool             `json:"detach"`
+		Queue            bool             `json:"queue"`
+		Notes            json.RawMessage  `json:"notes"`
+		AllowNoteRouting bool             `json:"allow_note_routing"`
+		Recall           *memorySelection `json:"recall"`
+		AutoCapture      bool             `json:"auto_capture"`
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(out, req.Body, int64(handler.router.workers.runtime.RequestBytes)))
 	if err != nil {
@@ -209,8 +212,8 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 
 	var refs []turnNoteReference
 	var noteDigest string
-	if input.Notes != nil || input.AllowNoteRouting {
-		if input.Queue || !input.AllowNoteRouting {
+	if input.Notes != nil || input.AllowNoteRouting || input.Recall != nil {
+		if input.Queue || !input.AllowNoteRouting || input.Recall != nil && input.Notes != nil {
 			writeError(out, http.StatusBadRequest, "notes require allow_note_routing: true and cannot be queued")
 			return
 		}
@@ -223,12 +226,37 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 			return
 		}
 
-		if jsonv2.Unmarshal(input.Notes, &refs, jsonv2.RejectUnknownMembers(true)) != nil || len(refs) == 0 {
-			writeError(out, http.StatusBadRequest, errTurnNotes.Error())
+		if input.Recall != nil {
+			if err := input.Recall.validate(input.User); err != nil {
+				memoryError(out, err)
+				return
+			}
+
+			if !limits.AllowActive || handler.allowSelection(entry.Username, *input.Recall) != nil {
+				memoryError(out, errMemoryDenied)
+				return
+			}
+
+			digest := sha256.Sum256(planJSON(input.Recall))
+			noteDigest = hex.EncodeToString(digest[:])
+		} else {
+			if jsonv2.Unmarshal(input.Notes, &refs, jsonv2.RejectUnknownMembers(true)) != nil || len(refs) == 0 {
+				writeError(out, http.StatusBadRequest, errTurnNotes.Error())
+				return
+			}
+
+			digest := sha256.Sum256(planJSON(refs))
+			noteDigest = hex.EncodeToString(digest[:])
+		}
+	}
+
+	if input.AutoCapture {
+		if input.Queue || !handler.allowCapture(req, entry.Username) {
+			memoryError(out, errMemoryDenied)
 			return
 		}
 
-		digest := sha256.Sum256(planJSON(refs))
+		digest := sha256.Sum256([]byte("auto_capture:" + noteDigest))
 		noteDigest = hex.EncodeToString(digest[:])
 	}
 
@@ -283,9 +311,13 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 		}
 
 		var texts []string
+		if (len(refs) != 0 || input.Recall != nil) && index.paused(owner, entry.Username) {
+			return false, errMemoryPaused
+		}
+
 		if len(refs) != 0 {
 			var err error
-			texts, err = index.turnNotes(owner, entry.Username, refs, *policy.Memory.Recall)
+			texts, err = index.turnNotes(owner, entry.Username, chat.Agent, refs, *policy.Memory.Recall)
 			if err != nil {
 				return false, err
 			}
@@ -305,8 +337,23 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 		}
 
 		flight.noteTexts, flight.noteDigest = texts, noteDigest
+		if input.Recall != nil {
+			flight.recall = input.Recall
+			flight.candidates = index.noteCandidates(owner, entry.Username, chat.Agent, *input.Recall)
+		}
+
+		changed := false
+		if input.AutoCapture {
+			if _, err := index.compactSession(session, *policy.Memory, now, true); err != nil {
+				return false, err
+			}
+
+			changed = chat.Revision != session.Conversation.Revision
+			chat = session.Conversation
+		}
+
 		if !input.Detach {
-			return false, nil
+			return changed, nil
 		}
 
 		flight.owner = owner
@@ -334,7 +381,7 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 		writeError(out, http.StatusTooManyRequests, err.Error())
 		return
 	case err != nil:
-		sessionError(out, err)
+		memoryError(out, err)
 		return
 	}
 
@@ -363,7 +410,7 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 	}
 
 	if err != nil {
-		sessionError(out, err)
+		memoryError(out, err)
 		return
 	}
 

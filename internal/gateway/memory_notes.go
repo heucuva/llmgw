@@ -32,10 +32,13 @@ var (
 const noteEvidencePath = "/v1/memory/notes/{id}/evidence"
 
 type MemoryPolicy struct {
-	MaxNotes int                   `json:"max_notes"`
-	MaxBytes units.ByteSize        `json:"max_bytes"`
-	Recall   *MemoryRecallPolicy   `json:"recall,omitempty"`
-	Evidence *MemoryEvidencePolicy `json:"evidence,omitempty"`
+	MaxNotes            int                   `json:"max_notes"`
+	MaxBytes            units.ByteSize        `json:"max_bytes"`
+	Recall              *MemoryRecallPolicy   `json:"recall,omitempty"`
+	Evidence            *MemoryEvidencePolicy `json:"evidence,omitempty"`
+	Capture             *MemoryCapturePolicy  `json:"capture,omitempty"`
+	Knowledge           *KnowledgePolicy      `json:"knowledge,omitempty"`
+	MaintenanceInterval units.Duration        `json:"maintenance_interval,omitempty"`
 }
 
 type MemoryEvidencePolicy struct {
@@ -44,9 +47,11 @@ type MemoryEvidencePolicy struct {
 }
 
 type MemoryRecallPolicy struct {
-	MaxResults  int            `json:"max_results"`
-	MaxBytes    units.ByteSize `json:"max_bytes"`
-	AllowAttach bool           `json:"allow_attach,omitempty"`
+	MaxResults     int            `json:"max_results"`
+	MaxBytes       units.ByteSize `json:"max_bytes"`
+	AllowAttach    bool           `json:"allow_attach,omitempty"`
+	AllowActive    bool           `json:"allow_active,omitempty"`
+	EmbeddingSpace string         `json:"embedding_space,omitempty"`
 }
 
 type storedNote struct {
@@ -80,6 +85,7 @@ func (sources noteSources) size() units.ByteSize {
 }
 
 type noteRevision struct {
+	NoteOrganization
 	Revision string      `json:"revision"`
 	Updated  time.Time   `json:"updated_at"`
 	Text     string      `json:"text"`
@@ -101,6 +107,9 @@ func (evidence *noteEvidence) size() units.ByteSize {
 }
 
 type memoryNote struct {
+	NoteOrganization
+	Draft    bool      `json:"draft,omitempty"`
+	FactID   string    `json:"fact_id,omitempty"`
 	ID       string    `json:"id"`
 	Revision string    `json:"revision"`
 	Created  time.Time `json:"created_at"`
@@ -120,13 +129,17 @@ func (stored storedNote) valid(id string) bool {
 		latest := note.Updated
 		for _, prior := range evidence.History {
 			if !apikey.ValidName(prior.Revision) || seen[prior.Revision] || prior.Updated.After(latest) ||
-				prior.Updated.Before(note.Created) || strings.TrimSpace(prior.Text) == "" || !prior.Sources.valid() {
+				prior.Updated.Before(note.Created) || strings.TrimSpace(prior.Text) == "" || !prior.Sources.valid() || !prior.NoteOrganization.valid() {
 				return false
 			}
 
 			seen[prior.Revision] = true
 			latest = prior.Updated
 		}
+	}
+
+	if !note.NoteOrganization.valid() || note.Draft && (note.Kind != "daily" || note.Recall || stored.Evidence != nil || note.FactID != "") {
+		return false
 	}
 
 	return apikey.ValidName(stored.Owner) && apikey.ValidName(stored.Username) && id == note.ID && apikey.ValidName(id) &&
@@ -141,10 +154,30 @@ func compareNotes(left, right memoryNote) int {
 	return strings.Compare(left.ID, right.ID)
 }
 
-func (index sessionIndex) listNotes(owner, username, query string) []memoryNote {
+func (index sessionIndex) listNotes(owner, username, query string, filter NoteOrganization, drafts, derived bool) []memoryNote {
 	items := make([]memoryNote, 0)
+	var conflicts map[claimKey]bool
 	for _, stored := range index.Notes {
-		if stored.Owner != owner || stored.Username != username || query != "" && !strings.Contains(strings.ToLower(stored.Note.Text), query) {
+		if stored.Owner != owner || stored.Username != username || stored.Note.Draft != drafts {
+			continue
+		}
+
+		if id := stored.Note.FactID; id != "" {
+			if !derived {
+				continue
+			}
+
+			library := index.Private[owner]
+			if conflicts == nil {
+				conflicts = library.conflicts()
+			}
+
+			if conflicts[library.Facts[id].claim()] {
+				continue
+			}
+		}
+
+		if !filter.matches(stored.Note.NoteOrganization) || query != "" && !strings.Contains(strings.ToLower(stored.Note.Text), query) {
 			continue
 		}
 
@@ -169,7 +202,7 @@ func noteSeparator(char rune) bool {
 func (index sessionIndex) recallNotes(owner, username string, terms map[string]bool, limits MemoryRecallPolicy) []noteMatch {
 	matches := make([]noteMatch, 0)
 	for _, stored := range index.Notes {
-		if stored.Owner != owner || stored.Username != username || !stored.Note.Recall ||
+		if stored.Owner != owner || stored.Username != username || !stored.Note.Recall || stored.Note.FactID != "" || memorySecret(stored.Note.Text) ||
 			units.ByteSize(len(stored.Note.Text)) > limits.MaxBytes {
 			continue
 		}
@@ -234,7 +267,8 @@ func (index sessionIndex) saveNote(policy MemoryPolicy, stored storedNote, sourc
 		// Enrollment never captures text written before the first opt-in.
 		if prior := previous.Evidence; prior != nil {
 			evidence.History = append(evidence.History, noteRevision{
-				Revision: previous.Note.Revision, Updated: previous.Note.Updated, Text: previous.Note.Text, Sources: prior.Sources,
+				NoteOrganization: previous.Note.NoteOrganization,
+				Revision:         previous.Note.Revision, Updated: previous.Note.Updated, Text: previous.Note.Text, Sources: prior.Sources,
 			})
 			keep := min(len(prior.History), limits.MaxRevisions-1)
 			evidence.History = append(evidence.History, prior.History[:keep]...)
@@ -252,6 +286,10 @@ func (index sessionIndex) saveNote(policy MemoryPolicy, stored storedNote, sourc
 		}
 
 		stored.Evidence = evidence
+	}
+
+	if exists {
+		index.forgetReasons(stored.Owner, stored.Username, "note", stored.Note.ID)
 	}
 
 	index.Notes[stored.Note.ID] = stored
@@ -302,6 +340,8 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 	}
 
 	var text, query string
+	var organization NoteOrganization
+	var drafts bool
 	var eligible bool
 	var sources noteSources
 	var terms map[string]bool
@@ -315,14 +355,19 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 
 		if search || recall {
 			var input struct {
-				Query string `json:"query"`
+				NoteOrganization
+				Drafts bool   `json:"drafts"`
+				Query  string `json:"query"`
 			}
-			if !utf8.Valid(data) || codec.Decode(data, &input) != nil || strings.TrimSpace(input.Query) == "" {
+			if !utf8.Valid(data) || codec.Decode(data, &input) != nil || !input.NoteOrganization.validFilter() ||
+				recall && (input.Drafts || input.NoteOrganization != (NoteOrganization{})) ||
+				strings.TrimSpace(input.Query) == "" && !input.Drafts && input.NoteOrganization == (NoteOrganization{}) {
 				writeError(out, http.StatusBadRequest, "expected a memory search query")
 				return
 			}
 
 			query = strings.ToLower(strings.TrimSpace(input.Query))
+			organization, drafts = input.NoteOrganization, input.Drafts
 			if recall {
 				terms = make(map[string]bool)
 				for word := range strings.FieldsFuncSeq(query, noteSeparator) {
@@ -336,11 +381,13 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 			}
 		} else {
 			var input struct {
+				NoteOrganization
 				Text    string          `json:"text"`
 				Recall  bool            `json:"recall"`
 				Sources json.RawMessage `json:"sources"`
 			}
-			if jsonv2.Unmarshal(data, &input, jsonv2.RejectUnknownMembers(true)) != nil || strings.TrimSpace(input.Text) == "" {
+			if jsonv2.Unmarshal(data, &input, jsonv2.RejectUnknownMembers(true)) != nil || strings.TrimSpace(input.Text) == "" ||
+				memorySecret(input.Text) || !input.NoteOrganization.valid() {
 				writeError(out, http.StatusBadRequest, "expected memory note text")
 				return
 			}
@@ -350,12 +397,12 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 				return
 			}
 
-			if input.Sources != nil && (jsonv2.Unmarshal(input.Sources, &sources, jsonv2.RejectUnknownMembers(true)) != nil || !sources.valid()) {
+			if input.Sources != nil && (jsonv2.Unmarshal(input.Sources, &sources, jsonv2.RejectUnknownMembers(true)) != nil || !sources.valid() || sources.sensitive()) {
 				writeError(out, http.StatusBadRequest, "expected a sources array with a nonblank label per citation")
 				return
 			}
 
-			text, eligible = input.Text, input.Recall
+			text, eligible, organization = input.Text, input.Recall, input.NoteOrganization
 		}
 	}
 
@@ -364,6 +411,12 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 	var items []memoryNote
 	var matches []noteMatch
 	localEvidence := handler.localMemoryPolicy(req, entry.Username, scopeMemoryEvidence)
+	local := handler.localMemoryPolicy(req, entry.Username, scopeMemoryRead)
+	allowDerived := local != nil && local.Knowledge != nil && handler.router.permissions.allows(entry.Username, scopeKnowledgeRead)
+	if drafts && local == nil || organization.Agent != "" && !search && !handler.router.agents[organization.Agent].allows(entry.Username) {
+		writeError(out, http.StatusForbidden, "local draft access or authorized agent required")
+		return
+	}
 	if review || purge || sources != nil {
 		if localEvidence == nil || !purge && localEvidence.Evidence == nil {
 			writeError(out, http.StatusForbidden, errEvidenceDenied.Error())
@@ -373,12 +426,16 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 
 	err := handler.withSessions(entry, func(index sessionIndex, owner string, now time.Time, policy SessionPolicy) (bool, error) {
 		if recall {
+			if index.paused(owner, entry.Username) {
+				return false, errMemoryPaused
+			}
+
 			matches = index.recallNotes(owner, entry.Username, terms, *policy.Memory.Recall)
 			return false, nil
 		}
 
 		if id == "" && text == "" {
-			items = index.listNotes(owner, entry.Username, query)
+			items = index.listNotes(owner, entry.Username, query, organization, drafts, allowDerived)
 			return false, nil
 		}
 
@@ -391,6 +448,25 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 			}
 
 			note = stored.Note
+			if note.Draft && local == nil {
+				return false, errNoteMissing
+			}
+
+			if note.FactID != "" {
+				if !allowDerived {
+					return false, errNoteMissing
+				}
+
+				if req.Method == http.MethodPut {
+					return false, errDerivedNote
+				}
+
+				library := index.Private[owner]
+				if req.Method != http.MethodDelete && library.conflicts()[library.Facts[note.FactID].claim()] {
+					return false, errFactConflict
+				}
+			}
+
 			if (review || purge) && stored.Evidence == nil {
 				return false, errNoteMissing
 			}
@@ -414,7 +490,9 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 
 			if purge {
 				text = note.Text
+				organization = note.NoteOrganization
 			} else if req.Method == http.MethodDelete {
+				index.forgetReasons(owner, entry.Username, "note", id)
 				delete(index.Notes, id)
 				return true, nil
 			} else if stored.Evidence != nil && sources == nil {
@@ -422,7 +500,7 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 			}
 		}
 
-		note.Text, note.Recall = text, eligible
+		note.Text, note.Recall, note.NoteOrganization, note.Draft = text, eligible, organization, false
 		note.Revision = rand.Text()
 		if now.After(note.Updated) {
 			note.Updated = now
@@ -438,7 +516,7 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 			writeError(out, http.StatusPreconditionFailed, err.Error())
 		case errors.Is(err, errEvidenceDenied):
 			writeError(out, http.StatusForbidden, err.Error())
-		case errors.Is(err, errEvidenceSources):
+		case errors.Is(err, errEvidenceSources), errors.Is(err, errDerivedNote), errors.Is(err, errMemoryPaused), errors.Is(err, errFactConflict):
 			writeError(out, http.StatusConflict, err.Error())
 		case errors.Is(err, errNoteQuota), errors.Is(err, errEvidenceQuota):
 			writeError(out, http.StatusInsufficientStorage, err.Error())

@@ -17,6 +17,7 @@ import (
 const sessionFormat = 1
 
 type SessionPolicy struct {
+	Flows                 *HostedFlowPolicy    `json:"flows,omitempty"`
 	Work                  *WorkPolicy          `json:"work,omitempty"`
 	WebChat               *WebChatPolicy       `json:"webchat,omitempty"`
 	MaxControlConnections int                  `json:"max_control_connections,omitempty"`
@@ -32,6 +33,8 @@ type SessionPolicy struct {
 }
 
 type sessionIndex struct {
+	Flows       map[string]*hostedRun        `json:"hosted_runs,omitempty"`
+	Trees       map[string]*managedTree      `json:"managed_trees,omitempty"`
 	Links       map[string]identityLink      `json:"identity_links,omitempty"`
 	Decisions   map[string][]decisionReceipt `json:"decisions,omitempty"`
 	Work        workBoard                    `json:"work,omitempty"`
@@ -155,6 +158,14 @@ func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bo
 		return sessionIndex{}, false, errors.New("invalid or unsupported assistant state version")
 	}
 
+	if !index.validFlows() {
+		return sessionIndex{}, false, errors.New("invalid hosted workflow state")
+	}
+
+	if !index.validTrees() {
+		return sessionIndex{}, false, errors.New("invalid managed worktree")
+	}
+
 	if !index.validIdentity() {
 		return sessionIndex{}, false, errors.New("invalid assistant identity state")
 	}
@@ -200,6 +211,14 @@ func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bo
 	}
 
 	changed := false
+	for _, run := range index.Flows {
+		if run.Gate != nil && !now.Before(run.Gate.Expires) {
+			run.clearGate()
+			run.touch(flowExpired)
+			changed = true
+		}
+	}
+
 	for id, session := range index.Sessions {
 		if session == nil || !apikey.ValidName(session.Owner) || !apikey.ValidName(session.Username) {
 			return sessionIndex{}, false, errors.New("invalid assistant session owner")

@@ -367,13 +367,15 @@ listener_access:
 | `notifications:pair` | Issue, list and revoke [local notification pairings](clients.md#notification-pairing) for this exact listener key. |
 | `notifications:send` | Send explicit text only to a paired client of the same key. No automatic sends or other device capabilities. |
 | `webchat:login` | With `sessions:read`, request a [one-time WebChat sign-in](clients.md#webchat). Creating sessions or changing drafts additionally requires `sessions:write`; sending also requires `chat`. |
-| `tools:read` | List, search and describe only [registered WASI tools](configuration.md#managed-wasi-tools) that explicitly allow this username. |
-| `tools:invoke` | With `tools:read` and the individual tool allowlist, make a direct local [text filter call](clients.md#managed-tools). No model or WebChat access. |
+| `tools:read` | List, search and describe only [registered managed tools](configuration.md#managed-wasi-tools) that explicitly allow this username. |
+| `tools:invoke` | With `tools:read` and each tool's allowlist, invoke [managed commands and worktree operations](clients.md#worktrees-and-commands). Publication always needs independent approval. |
+| `flows:run` | Start, inspect, answer owner questions and resume authorized [hosted workflows](workflows.md#hosted-workflows). Does not grant tools, chat, local CLI execution or decision rights. |
+| `flows:answer` | Answer only specifically assigned hosted questions. No general run access. |
 | `workspace:read` | With `sessions:read`, preview operator-registered [project text](sessions.md#workspace-and-preference-turns). A turn additionally needs normal send permission and consent. |
 | `identity:pair` | Review, pair, confirm and revoke the owner's registered outside identities. |
 | `identity:bridge` | Redeem a pairing or send a stateless question for the exact registered bridge key and sender only. |
 | `identity:receipts` | Read the verified owner's bounded decision history. |
-| `actions:decide` | Review and decide only [protected actions](clients.md#independent-action-review) assigned to this independent listener user. Separate from sharing approvals. |
+| `actions:decide` | Review and decide only [protected actions](clients.md#independent-action-review) or hosted steps assigned to this independent listener user. Separate from sharing approvals. |
 | `mcp:read` | With `tools:read` and each tool's allowlist, read only [MCP catalog resources](clients.md#mcp-resources) over stateless loopback HTTP. No tool execution through MCP. |
 
 Invalid credentials return HTTP 401. Valid credentials without permission

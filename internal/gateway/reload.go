@@ -306,6 +306,7 @@ func (handler *Handler) replace(next Config, services map[string]*npu.Service) e
 
 		if err := policy.access(store, func(index sessionIndex, now time.Time) (bool, error) {
 			held := index.holdPending(now)
+			held = index.recoverFlows(now) || held
 			return index.Work.recover(now) || held, nil
 		}); err != nil {
 			return fmt.Errorf("hold queued sessions for reload: %w", err)

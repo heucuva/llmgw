@@ -20,6 +20,8 @@ const (
 	scopeCache           = "cache:read"
 	scopeKeys            = "keys:read"
 	scopeRun             = "workflows:run"
+	scopeFlowRun         = "flows:run"
+	scopeFlowAnswer      = "flows:answer"
 	scopeWrite           = "workflows:write"
 	scopeApprove         = "approvals:decide"
 	scopeSessionRead     = "sessions:read"
@@ -91,7 +93,7 @@ func (access ListenerAccess) InferenceLimitCoverage() (limited, total int) {
 
 func listenerScope(scope string) bool {
 	switch scope {
-	case scopeChat, scopeEmbeddings, scopeModels, scopeStatus, scopeProgress, scopeCache, scopeKeys, scopeRun, scopeWrite, scopeApprove,
+	case scopeChat, scopeEmbeddings, scopeModels, scopeStatus, scopeProgress, scopeCache, scopeKeys, scopeRun, scopeWrite, scopeApprove, scopeFlowRun, scopeFlowAnswer,
 		scopeSessionRead, scopeSessionWrite, scopeSessionShare, scopeSessionDetach, scopeSessionQueue, scopeSessionTransfer, scopeSessionDelegate,
 		scopeWorkRead, scopeWorkWrite, scopeWorkSchedule, scopeWorkEvents, scopeWorkDeliver,
 		scopeMemoryRead, scopeMemoryWrite, scopeMemoryRecall, scopeMemoryAttach, scopeMemoryEvidence,

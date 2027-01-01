@@ -2,7 +2,6 @@ package workflow
 
 import (
 	"bytes"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -12,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bluekeyes/go-gitdiff/gitdiff"
+	"github.com/heucuva/llmgw/internal/checkedfile"
 	"github.com/heucuva/llmgw/internal/codec"
 )
 
@@ -72,59 +72,8 @@ type change struct {
 	before, after []byte
 }
 
-func checkPath(root *os.Root, name string) (fs.FileInfo, error) {
-	if !filepath.IsLocal(name) || !fs.ValidPath(name) || strings.ContainsAny(name, `\:`) {
-		return nil, errors.New("edit requires a project-relative path with forward slashes")
-	}
-
-	var part string
-	var info fs.FileInfo
-	for _, element := range strings.Split(name, "/") {
-		normal := strings.ToLower(strings.TrimRight(element, " ."))
-		if normal == ".git" || normal == ".llmgw" || normal == ".env" || strings.HasPrefix(normal, ".env.") ||
-			strings.HasSuffix(normal, ".runs") || strings.HasSuffix(normal, ".vault") || strings.HasSuffix(normal, ".unlock") {
-			return nil, errors.New("cannot edit repository or workflow metadata")
-		}
-
-		part = filepath.Join(part, element)
-		var err error
-		info, err = root.Lstat(part)
-		if err != nil || info.Mode()&fs.ModeSymlink != 0 {
-			return nil, fmt.Errorf("missing or linked edit target %q", part)
-		}
-	}
-
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("not a regular file: %s", name)
-	}
-
-	return info, nil
-}
-
 func (change *change) replace(root *os.Root, before, after []byte) error {
-	name := filepath.Join(filepath.Dir(change.path), ".llmgw-"+rand.Text())
-	file, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-
-	defer root.Remove(name)
-	_, err = file.Write(after)
-	if err = errors.Join(err, file.Chmod(change.mode), file.Close()); err != nil {
-		return err
-	}
-
-	info, err := checkPath(root, change.path)
-	if err != nil || info.Size() != int64(len(before)) || info.Mode().Perm() != change.mode {
-		return fmt.Errorf("edit conflict: %s", change.path)
-	}
-
-	current, err := root.ReadFile(change.path)
-	if err != nil || !bytes.Equal(current, before) {
-		return fmt.Errorf("file changed during workflow: %s", change.path)
-	}
-
-	return root.Rename(name, change.path)
+	return checkedfile.Replace(root, change.path, change.mode, before, after)
 }
 
 func (plan *Plan) apply(step Step, text string, verify func() (string, error)) (string, error) {
@@ -160,7 +109,7 @@ func (plan *Plan) applyChecked(step Step, text string, review func([]*change) er
 
 		file := byPath[edit.Path]
 		if file == nil {
-			info, err := checkPath(root, edit.Path)
+			info, err := checkedfile.Check(root, edit.Path)
 			if err != nil {
 				return "", err
 			}

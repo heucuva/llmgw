@@ -15,10 +15,21 @@ import (
 )
 
 type ManagedTool struct {
-	Module      string   `json:"module"`
-	SHA256      string   `json:"sha256"`
-	Description string   `json:"description"`
-	Users       []string `json:"users"`
+	Kind        string       `json:"kind,omitempty"`
+	Project     string       `json:"project,omitempty"`
+	Verify      string       `json:"verify,omitempty"`
+	Command     *WASICommand `json:"command,omitempty"`
+	Module      string       `json:"module,omitempty"`
+	SHA256      string       `json:"sha256,omitempty"`
+	Description string       `json:"description"`
+	Users       []string     `json:"users"`
+}
+
+type WASICommand struct {
+	Args       []string          `json:"args,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	Mounts     []string          `json:"mounts,omitempty"`
+	Background bool              `json:"background,omitempty"`
 }
 
 func ValidateLocalPath(path string) error {

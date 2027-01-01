@@ -90,7 +90,7 @@ func (access *ListenerAccess) permitsTarget(user, action, target string) bool {
 func (config Config) applyProfiles(permissions listenerPermissions) error {
 	access := config.ListenerAccess
 	tool := func(name string) bool {
-		return config.ManagedTools != nil && config.ManagedTools.Tools[name].Module != ""
+		return config.ManagedTools != nil && config.ManagedTools.Tools[name].Description != ""
 	}
 	hook := func(name string) bool {
 		return config.Sessions != nil && config.Sessions.Work != nil && config.Sessions.Work.Webhooks[name].URL != ""

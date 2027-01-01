@@ -212,6 +212,10 @@ func (config Config) Validate() error {
 	}
 
 	if config.ManagedTools != nil {
+		if trees := config.ManagedTools.Worktrees; trees != nil && (config.Sessions == nil || trees.MaxBytes > config.Sessions.QuotaBytes) {
+			return errors.New("managed worktrees require sessions and a byte limit within the encrypted quota")
+		}
+
 		if err := config.ManagedTools.validate(config.ListenerAccess); err != nil {
 			return err
 		}
@@ -241,6 +245,10 @@ func (config Config) Validate() error {
 		}
 
 		if err := config.validateWork(); err != nil {
+			return err
+		}
+
+		if err := config.validateFlows(); err != nil {
 			return err
 		}
 

@@ -7,6 +7,8 @@ import (
 )
 
 type AssistantRestore struct {
+	Flows        int    `json:"hosted_runs,omitempty"`
+	Trees        int    `json:"managed_trees,omitempty"`
 	Revision     string `json:"revision"`
 	Replacing    bool   `json:"replacing"`
 	Sessions     int    `json:"sessions"`
@@ -28,6 +30,8 @@ func (policy SessionPolicy) RestoreState(store *apikey.AssistantStore, source, r
 		result.Sessions = len(index.Sessions)
 		result.Notes = len(index.Notes)
 		result.WorkItems = len(index.Work)
+		result.Trees = len(index.Trees)
+		result.Flows = len(index.Flows)
 		result.Links = len(index.Links)
 		for _, receipts := range index.Decisions {
 			result.Decisions += len(receipts)

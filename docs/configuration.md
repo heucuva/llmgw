@@ -984,8 +984,8 @@ interpreter, compilation, guest tables and gateway buffers also consume memory.
 `timeout` limits execution wall time. The gateway's normal request body limit
 applies to the JSON envelope in addition to the text input limit.
 
-Each invocation gets a new interpreter guest with no filesystem mounts,
-network connections, host environment, process arguments or gateway secrets.
+By default each invocation gets a new interpreter guest with no filesystem
+mounts, network connections, host environment, arguments or gateway secrets.
 Only the supplied text is delivered to stdin. No host command fallback exists.
 Modules must be trusted and operator-reviewed; the interpreter shares the
 gateway process. Do not use this as an arbitrary user-upload execution service.
@@ -997,6 +997,80 @@ include that username in the intended tools' `users` lists. For example,
 change the `reviewer` scopes above to `[tools:read, mcp:read]`. The option
 defaults to false. Restart to change the catalog or its permissions. No
 MCP client credentials, external URLs or new listening port are required.
+
+#### Managed commands and private worktrees
+
+The following additions require sessions with an unlocked assistant vault.
+Merge them into the policy above, **retaining the resource limits**. Add
+`actions:decide` to the independent reviewer's listener scopes. Configure
+[identity](security.md#access-profiles-and-pairing) with positive `ttl`,
+`max_pending`, `max_receipts` and `tools: {publish: reviewer}`. For the
+[hosted workflow example](workflows.md#hosted-workflows), give Alice
+`flows:run` as well as `tools:read` and `tools:invoke`.
+
+```yaml
+managed_tools:
+  processes: {max_handles: 8, ttl: 2m}
+  max_program_steps: 8
+  worktrees:
+    max_trees: 3
+    max_bytes: 65536
+    projects:
+      release:
+        root: 'C:\Work\Release'
+        files: {notes: docs/notes.txt}
+  tools:
+    snapshot: {kind: tree.open, project: release, users: [alice], description: Copy release notes}
+    read: {kind: tree.read, project: release, users: [alice], description: Read a copy}
+    search: {kind: tree.search, project: release, users: [alice], description: Find literal text}
+    write: {kind: tree.write, project: release, users: [alice], description: Replace a copy}
+    patch: {kind: tree.patch, project: release, users: [alice], description: Edit a copy}
+    diff: {kind: tree.diff, project: release, users: [alice], description: Compare a copy}
+    publish: {kind: tree.publish, project: release, verify: check, users: [alice], description: Publish reviewed notes}
+    drop: {kind: tree.drop, project: release, users: [alice], description: Discard a copy}
+    sequence: {kind: program, users: [alice], description: Bounded registered calls}
+    check:
+      module: 'C:\llmgw\tools\check.wasm'
+      sha256: 'REPLACE_WITH_REVIEWED_64_HEX_DIGITS'
+      description: Check text on stdin
+      users: [alice]
+    inspect:
+      module: 'C:\llmgw\tools\inspect.wasm'
+      sha256: 'REPLACE_WITH_REVIEWED_64_HEX_DIGITS'
+      project: release
+      command:
+        args: [--summary]
+        env: {FORMAT: plain}
+        mounts: [notes]
+        background: true
+      description: Inspect a snapshot
+      users: [alice]
+```
+
+`command` supplies the registered name as argv[0], fixed arguments and
+literal, nonsecret environment values. No host variables are inherited or
+expanded. A command with `project` requires explicit `mounts`: a read-only
+in-memory copy of each alias at `/ALIAS`, **not** the project directory.
+No sockets, subprocesses, uploaded code or native fallback. Background
+execution requires both `processes` and `command.background: true`.
+`max_handles` counts running and retained handles across users. The guest
+timeout still applies. Register `kind: program` only with a positive
+`max_program_steps` (maximum 128).
+
+Worktrees are owner-private encrypted snapshots, not Git checkouts.
+`max_trees` is per owner. Each tree's originals and changed copies together
+must fit `max_bytes` and the encrypted store quota. Register only trusted
+local roots and exact slash-separated paths to existing regular UTF-8
+files. No directory scans, links, repository metadata or environment
+files. Do not register credentials or mutable paths controlled by other
+tenants. The credential filter is heuristic. Changing a project binding
+invalidates its old snapshots; retain an authorized drop tool for cleanup.
+
+`tree.publish` requires a named independent reviewer. The optional `verify`
+names a separately authorized, unmounted, unprotected WASI filter. Its
+stdin is the proposed text, not a path. A nonzero exit, error or truncated
+output triggers guarded rollback. A verifier is not a host shell.
+See [managed requests](clients.md#worktrees-and-commands).
 
 ### Offline extension inspection
 

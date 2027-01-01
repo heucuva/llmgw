@@ -6,6 +6,24 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "inspect" {
+		data, err := os.ReadFile("/source")
+		if err != nil || len(os.Environ()) != 1 || os.Getenv("LABEL") != "fixed" {
+			os.Exit(4)
+		}
+
+		if _, err := os.ReadFile("/private"); err == nil {
+			os.Exit(5)
+		}
+
+		if err := os.WriteFile("/source", []byte("changed"), 0600); err == nil {
+			os.Exit(6)
+		}
+
+		os.Stdout.Write(data)
+		return
+	}
+
 	if len(os.Environ()) != 0 {
 		os.Exit(2)
 	}

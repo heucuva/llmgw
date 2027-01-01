@@ -11,6 +11,7 @@ import (
 )
 
 type reviewedAction struct {
+	Background    bool   `json:"background,omitempty"`
 	Action        string `json:"action"`
 	Target        string `json:"target"`
 	Agent         string `json:"agent,omitempty"`

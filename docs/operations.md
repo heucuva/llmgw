@@ -637,6 +637,14 @@ are not recoverable. A successful routing reload also clears them. Review
 held webhook results again before resuming; never retry uncertain sends
 automatically.
 
+Hosted workflows and private worktrees share the encrypted assistant quota.
+After restart, inspect [hosted run history](workflows.md#native-run-and-gate-protocol)
+and obtain fresh approval for pending changes. An interrupted publication
+requires manual file inspection, not replay. Discard unused private copies
+and purge terminal runs separately. Managed background handles and their
+output are memory-only and are canceled on shutdown. Managed tools and
+hosted workflow definitions require restart to change.
+
 During a drain, accepted inference requests, including streams and work
 waiting in model pools, finish under their existing limits. The gateway
 holds unstarted [detached session turns](sessions.md#queued-detached-turns)

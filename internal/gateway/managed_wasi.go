@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"testing/fstest"
 	"time"
 	"unicode/utf8"
 
@@ -23,13 +24,15 @@ var (
 )
 
 type managedRuntime struct {
-	access  *ListenerAccess
-	engine  wazero.Runtime
-	modules map[string]wazero.CompiledModule
-	policy  ManagedToolPolicy
-	mu      sync.Mutex
-	active  map[*toolOutput]context.CancelFunc
-	jobs    sync.WaitGroup
+	treeMu    sync.Mutex
+	processes map[string]*managedProcess
+	access    *ListenerAccess
+	engine    wazero.Runtime
+	modules   map[string]wazero.CompiledModule
+	policy    ManagedToolPolicy
+	mu        sync.Mutex
+	active    map[*toolOutput]context.CancelFunc
+	jobs      sync.WaitGroup
 }
 
 func newManagedRuntime(ctx context.Context, policy ManagedToolPolicy) (*managedRuntime, error) {
@@ -46,7 +49,19 @@ func newManagedRuntime(ctx context.Context, policy ManagedToolPolicy) (*managedR
 	modules := make(map[string]wazero.CompiledModule, len(policy.Tools))
 	for name, tool := range policy.Tools {
 		tool.Users = slices.Clone(tool.Users)
+		if tool.Command != nil {
+			cmd := *tool.Command
+			cmd.Args = slices.Clone(cmd.Args)
+			cmd.Env = maps.Clone(cmd.Env)
+			cmd.Mounts = slices.Clone(cmd.Mounts)
+			tool.Command = &cmd
+		}
+
 		policy.Tools[name] = tool
+		if tool.Kind != "" {
+			continue
+		}
+
 		module, err := tool.compile(ctx, engine, int64(policy.ModuleBytes))
 		if err != nil {
 			engine.Close(ctx)
@@ -66,7 +81,7 @@ func newManagedRuntime(ctx context.Context, policy ManagedToolPolicy) (*managedR
 		modules[name] = module
 	}
 
-	return &managedRuntime{engine: engine, modules: modules, policy: policy, active: make(map[*toolOutput]context.CancelFunc)}, nil
+	return &managedRuntime{engine: engine, modules: modules, policy: policy, active: make(map[*toolOutput]context.CancelFunc), processes: make(map[string]*managedProcess)}, nil
 }
 
 type toolOutput struct {
@@ -105,8 +120,12 @@ func (tools *managedRuntime) reserve(ctx context.Context, out *toolOutput) (cont
 }
 
 func (tools *managedRuntime) invoke(ctx context.Context, name, username, text string) (string, bool, error) {
+	return tools.command(ctx, name, username, text, nil)
+}
+
+func (tools *managedRuntime) command(ctx context.Context, name, username, text string, files map[string]string) (string, bool, error) {
 	tool, ok := tools.policy.Tools[name]
-	if !ok || !slices.Contains(tool.Users, username) {
+	if !ok || tools.modules[name] == nil || !slices.Contains(tool.Users, username) || !tools.access.permitsTarget(username, actionTool, name) {
 		return "", false, errToolMissing
 	}
 
@@ -126,6 +145,27 @@ func (tools *managedRuntime) invoke(ctx context.Context, name, username, text st
 	}
 
 	settings := wazero.NewModuleConfig().WithName("").WithStdin(strings.NewReader(text)).WithStdout(out)
+	if cmd := tool.Command; cmd != nil {
+		settings = settings.WithArgs(append([]string{name}, cmd.Args...)...)
+		for _, key := range slices.Sorted(maps.Keys(cmd.Env)) {
+			settings = settings.WithEnv(key, cmd.Env[key])
+		}
+
+		if len(cmd.Mounts) > 0 {
+			snapshot := make(fstest.MapFS)
+			for _, alias := range cmd.Mounts {
+				content, found := files[alias]
+				if !found {
+					return "", false, errToolMissing
+				}
+
+				snapshot[alias] = &fstest.MapFile{Data: []byte(content), Mode: 0400}
+			}
+
+			settings = settings.WithFS(snapshot)
+		}
+	}
+
 	instance, err := tools.engine.InstantiateModule(ctx, tools.modules[name], settings)
 	if instance != nil {
 		instance.Close(context.Background())
@@ -161,6 +201,11 @@ func (tools *managedRuntime) invoke(ctx context.Context, name, username, text st
 
 func (tools *managedRuntime) close() error {
 	tools.mu.Lock()
+	for _, job := range tools.processes {
+		job.stop()
+	}
+
+	clear(tools.processes)
 	for _, cancel := range tools.active {
 		cancel()
 	}

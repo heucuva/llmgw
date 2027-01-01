@@ -477,6 +477,11 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 			register("GET /v1/tools/{name}", scopeToolsRead, handler.serveManagedTool)
 			register("POST /v1/tools/search", scopeToolsRead, handler.serveManagedTool)
 			register("POST /tools/invoke", scopeToolsRead, api.permissions.require(scopeToolsInvoke, handler.serveManagedTool))
+			if config.ManagedTools.Processes != nil {
+				for _, method := range []string{"GET", "DELETE"} {
+					register(method+" /v1/tools/processes/{id}", scopeToolsRead, api.permissions.require(scopeToolsInvoke, handler.serveManagedTool))
+				}
+			}
 			if config.ManagedTools.MCPResources {
 				register("POST /mcp", scopeMCPRead, api.permissions.require(scopeToolsRead, handler.serveMCPResources))
 			}
@@ -505,6 +510,9 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 			write := api.permissions.require(scopeSessionWrite, handler.serveSession)
 			if config.Sessions.Work != nil {
 				handler.registerWork(register)
+			}
+			if config.Sessions.Flows != nil {
+				handler.registerFlows(register)
 			}
 			if config.Sessions.Memory != nil {
 				handler.registerMemory(register, *config.Sessions.Memory)

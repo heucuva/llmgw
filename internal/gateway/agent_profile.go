@@ -132,7 +132,7 @@ func (config Config) validateAgents() error {
 			}
 
 			for i, tool := range tools.Allow {
-				if config.ManagedTools == nil || config.ManagedTools.Tools[tool].Module == "" || slices.Contains(tools.Allow[:i], tool) {
+				if config.ManagedTools == nil || config.ManagedTools.Tools[tool].Description == "" || slices.Contains(tools.Allow[:i], tool) {
 					return fmt.Errorf("agents.%s.tools.allow requires unique managed tools", name)
 				}
 			}

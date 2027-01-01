@@ -321,13 +321,74 @@ successful reply is `{"result":"example","truncated":false}`. Output beyond
 `output_bytes` is discarded at a UTF-8 boundary and sets `truncated` to true.
 Treat the result as data. A failed guest returns 502 without stderr, stack
 traces or partial output. Oversized input returns 413, full capacity 429 and
-execution timeout 408. Disconnect cancels execution. No automatic retry,
-model invocation, workflow, background task or WebChat access is involved.
+execution timeout 408. Disconnect cancels foreground execution. No automatic
+retry, model-initiated execution or WebChat access is involved.
 
 To make a direct call under an agent's additional restrictions include
 `agent` and its current `agent_revision`. The caller needs chat access to
 the agent and the tool must also appear in its configured `tools.allow`.
 The rolling agent tool limit is distinct from model request limits.
+
+### Worktrees and commands
+
+Use the [registered names](configuration.md#managed-commands-and-private-worktrees),
+not kinds or file paths, as `tool` in `POST /tools/invoke`. Discovery lists
+the exact string fields required inside `args`, available aliases,
+`requires_approval` and background availability. For example:
+
+```json
+{"tool":"snapshot","args":{}}
+```
+
+Use the returned `result` as `tree`. With the example registration:
+
+| Tool | Required argument fields | Result |
+| --- | --- | --- |
+| `snapshot` | none | New owner-private tree ID |
+| `read` | `tree`, `file` | Current snapshot text |
+| `search` | `tree`, `query` | Matching aliases in name order, one per line |
+| `write` | `tree`, `file`, `text` | Tree ID after replacing the private copy |
+| `patch` | `tree`, `file`, `old`, `text` | Tree ID after replacing exactly one literal match |
+| `diff` | `tree`, `file` | JSON text with `before` and `after` |
+| `publish` | `tree`, `file` | Tree ID after [independent review](#independent-action-review) and publication |
+| `drop` | `tree` | Discarded tree ID; never deletes a host file |
+| `inspect` | `tree`, `text` | WASI stdout with only configured snapshot mounts |
+
+`file` is an alias such as `notes`. Check `truncated` before using a result.
+Only publish changes a registered host file. Review the project, alias,
+exact before/after text, mode, tree revision and optional verifier. A
+changed target or snapshot rejects the request. Each additional file needs
+a separate review. If verification fails, inspect the reported rollback
+outcome before proceeding. Concurrent external edits or a crash can prevent
+rollback. There is no multi-file transaction.
+
+On a background-enabled command, add `"background":true` outside `args`.
+HTTP 202 returns `process` and a `Location` of `/v1/tools/processes/ID`.
+Use the same listener key for `GET` status (`running`, `completed` with
+`output`, or `failed`), or `DELETE` to cancel and forget. Handles survive
+client disconnect only. Expiry, key loss or shutdown clears them without
+replay. Revocation is checked periodically; cancellation is not rollback.
+
+**Code Mode** accepts a bounded sequence, not source code. For example:
+
+```json
+{
+  "tool":"sequence","args":{},
+  "steps":[
+    {"name":"copy","tool":"snapshot","args":{}},
+    {"name":"read","tool":"read","args":{"tree":"$copy","file":"notes"}},
+    {"name":"check","tool":"check","when":{"ref":"read","equals":"ready"},"args":{"text":"$read"}}
+  ]
+}
+```
+
+`$NAME` uses the complete earlier result as data. A false condition skips
+the call. The response contains the last executed result. Each nested call
+must independently pass the user's grants, profile, optional agent limits
+and any required single-use `approval` on that step. Programs cannot invoke
+programs or launch background processes. Repeated calls, excess aggregate
+output and truncation stop execution; earlier effects remain. Keep the tree
+ID from a separate snapshot call when you need to reuse or discard it.
 
 ### Independent action review
 
@@ -353,7 +414,7 @@ restart, restore or routing reload require a new review.
 
 ## MCP resources
 
-An operator can enable a [read-only WASI catalog](configuration.md#managed-wasi-tools)
+An operator can enable a [read-only managed tool catalog](configuration.md#managed-wasi-tools)
 with `managed_tools.mcp_resources: true`. Configure a native MCP client for
 **Streamable HTTP** at `http://127.0.0.1:8080/mcp`, using the exact primary
 loopback address from `listen`. The endpoint is outside `/v1`. Use the

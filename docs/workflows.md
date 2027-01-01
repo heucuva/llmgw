@@ -4,6 +4,8 @@
 determines which kind runs, even when the names match. `llmgw workflows run`
 uses the live gateway for inference. `llmgw run` executes a local administrative
 workflow, which can run host commands. Neither falls back to the other.
+The [hosted workflow API](#hosted-workflows) is a separate, opt-in native
+service. A personal inference workflow cannot install a hosted definition.
 
 ## Setup workflow
 
@@ -231,6 +233,113 @@ Resolve unrelated pending changes separately. While the listener is stopped
 you can still edit definitions for the next start. Manual administration
 does not change the public `router.selectable` allowlist. Definitions here
 are shared profile settings, not personal workflows.
+
+## Hosted workflows
+
+Use `sessions.flows` with an unlocked assistant vault, the
+[identity policy](security.md#access-profiles-and-pairing) and authorized
+listener users. Definitions are operator configuration, not scripts, chat
+workflows or imported third-party files. Version 1 accepts a dependency
+graph of `question`, `model` and `tool` steps only. For example, merge this
+into the existing `sessions` block using the
+[managed release tools](configuration.md#managed-commands-and-private-worktrees):
+
+```yaml
+flows:
+  max_runs: 8
+  max_steps: 12
+  max_bytes: 262144
+  definitions:
+    release:
+      version: 1
+      users: [alice]
+      inputs: {change: string}
+      steps:
+        - name: confirm
+          type: question
+          prompt: Proceed with preparing release notes?
+          outputs: {proceed: boolean}
+        - name: copy
+          type: tool
+          tool: snapshot
+          depends_on: [confirm]
+          when: {ref: "$confirm.proceed", equals: "true"}
+        - name: edit
+          type: tool
+          tool: write
+          depends_on: [confirm, copy]
+          when: {ref: "$confirm.proceed", equals: "true"}
+          args: {tree: "$copy.result", file: notes, text: "$input.change"}
+        - name: release
+          type: tool
+          tool: publish
+          depends_on: [confirm, edit]
+          when: {ref: "$confirm.proceed", equals: "true"}
+          args: {tree: "$edit.result", file: notes}
+```
+
+`max_runs` counts all retained runs per owner. `max_bytes` bounds each
+serialized run within the encrypted quota. The sum of worst-case step
+iterations must fit `max_steps` (1-128). All declared fields are required,
+with no extras. Types are `string`, `integer` (signed 64-bit), `boolean`
+and `strings` (array of strings). A tool returns `result` as text; a
+truncated result fails the step. A model step has `prompt`, `outputs` and
+optional `args` like a question. It uses ordinary direct text routing with
+no session, personal memory, tools or script authority. Invalid JSON or
+wrong output types fail the step. Only the resolved prompt and selected
+arguments are sent, potentially to a configured remote provider.
+
+Arguments are literal strings, `$input.FIELD`, `$DEPENDENCY.FIELD` or
+`$item`. Use `$$` for a literal leading dollar. Reference earlier outputs
+only through declared `depends_on` edges. Conditions compare text, including
+`"true"` for a boolean. A skipped step does not produce a value; guard its
+consumers too. `for_each: "$input.items"` with `max_items: 4` runs at most
+four iterations over a `strings` field, exposing each value as `$item`.
+Each output field becomes a list of text results for executed iterations.
+There is no dynamic tool selection, shell, background command or program
+step. A fixed `reviewer` can gate any tool or model step. Protected tools
+inherit their configured reviewer; the definition cannot override that user.
+Gate `ttl` defaults to the identity TTL and cannot exceed it.
+
+### Native run and gate protocol
+
+Use direct native loopback with `flows:run`. Tool and model steps additionally
+need their normal tool and `chat` permissions. Each mutation of an existing
+run or gate requires its **current** `If-Match` ETag.
+
+1. `GET /v1/flows` lists authorized definitions and input schemas.
+   `POST /v1/flows/runs` with `{"name":"release","inputs":{"change":"Final notes"}}`
+   creates a `ready` run (201 with `Location`). Add `"dry_run":true` to
+   preview ordered steps and inputs without saving or executing. Any run
+   with a model step requires `"allow_routing":true` before execution.
+2. `GET /v1/flows/runs` lists your history. `GET /v1/flows/runs/ID` returns
+   private inputs, outputs, current state, gate and ETag. Send an empty
+   `POST /v1/flows/runs/ID/resume` to advance until the next gate or terminal
+   state. No unattended execution.
+3. At `question`, the owner posts the exact typed object, e.g.
+   `{"proceed":true}`, to `/v1/flows/runs/ID/answer`. Alternatively set
+   `responder: NAME` on that step and grant that user `flows:answer`.
+   The named responder reads and posts the answer to
+   `/v1/flows/questions/ID` using that gate's ETag.
+4. At `review`, the named independent `actions:decide` user reads
+   `GET /v1/flows/reviews/ID`. Check the actor, target, exact resolved input,
+   expiry and, for publication, original and proposed contents. Post
+   `{"approve":true}` or `{"approve":false}` to the same path and ETag.
+   Reviewers and designated respondents see the assigned gate, not private
+   run history. Denial and expiry are terminal.
+5. Fetch the updated owner ETag and resume with the submitting key. The
+   gateway rechecks both authorities, definition, policy and exact action.
+   Each approval applies once. A question or decision never executes the
+   next step itself. `POST /v1/flows/runs/ID/cancel` stops a waiting run.
+   `DELETE /v1/flows/runs/ID` purges a terminal run, not the worktree.
+
+Every executing step is checkpointed before dispatch. After restart,
+restore or routing reload an unexpired approval returns to `review`, and
+an uncertain `executing` step becomes `interrupted` and cannot be replayed.
+Already completed steps are not run again. If a definition, key or target
+changes, inspect the run and create a new one rather than bypassing the
+gate. Inspect host files after a failure or crash. Prior effects are not
+automatically undone; guarded rollback is scoped to one verified publication.
 
 ## Local workflows
 

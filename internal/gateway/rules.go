@@ -263,9 +263,10 @@ type routingFacts struct {
 
 type overflowFacts struct {
 	requestFacts
-	Label       string `expr:"label"`
-	Busy        bool   `expr:"busy"`
-	Unsupported bool   `expr:"unsupported"`
+	Label          string `expr:"label"`
+	Busy           bool   `expr:"busy"`
+	Unsupported    bool   `expr:"unsupported"`
+	QuotaExhausted bool   `expr:"quota_exhausted"`
 }
 
 type responseFacts struct {

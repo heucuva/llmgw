@@ -123,6 +123,16 @@ func (gateway *router) preflight(ctx context.Context, selected *reservation, nee
 			return request, 0, nil
 		}
 
+		if errors.Is(err, errInsufficientQuota) {
+			gateway.workers.coolQuota(selected.worker.Name)
+			selected.release()
+			if err := gateway.retryQuota(ctx, selected, needs, activity, err); err != nil {
+				return generationRequest{}, http.StatusServiceUnavailable, err
+			}
+
+			continue
+		}
+
 		selected.release()
 		if status != http.StatusRequestEntityTooLarge || !*gateway.workers.runtime.RetryContext {
 			return generationRequest{}, status, err

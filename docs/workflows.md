@@ -5,6 +5,21 @@ determines which kind runs, even when the names match. `llmgw workflows run`
 uses the live gateway for inference. `llmgw run` executes a local administrative
 workflow, which can run host commands. Neither falls back to the other.
 
+## Setup workflow
+
+`llmgw setup` runs a protected [setup workflow](configuration.md#guided-setup)
+once. It selects repair, quick edit, quick new, full edit or full new. It
+does not start the inference listener and cannot be activated through a
+project workflow, an inference request or `workflows enable`.
+
+Setup is disabled outside its run and hidden by default. In interactive
+`llmgw cli` or the signed-in browser's **Administration > Console command**,
+enter `/workflows unhide setup` to show it in that session. Use
+`/workflows hide setup` to hide it again. Showing the workflow does not
+enable it. Run `/setup` directly even when hidden, or use **Run setup**
+under **Workflows** after unhiding it. Browser commands can also be entered
+in an available Chat composer. These commands are handled locally.
+
 ## Inference workflow administration
 
 Sign in to the web console and open **Workflows > Inference**. No project

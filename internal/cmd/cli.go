@@ -41,6 +41,7 @@ type conversation struct {
 	out       io.Writer
 	status    io.Writer
 	showRoute bool
+	showSetup bool
 }
 
 func (application *app) cli() *cobra.Command {
@@ -352,6 +353,18 @@ func chatManagementCommand(name string) bool {
 }
 
 func (chat *conversation) runCommand(cmd *cobra.Command, text string) error {
+	switch text {
+	case "/workflows unhide setup", "/workflows hide setup":
+		chat.showSetup = text == "/workflows unhide setup"
+		if chat.showSetup {
+			fmt.Fprintln(chat.status, "setup (disabled) - use /setup to run once")
+		} else {
+			fmt.Fprintln(chat.status, "Setup hidden")
+		}
+
+		return nil
+	}
+
 	args, err := shellquote.Split(text)
 	if err != nil {
 		return fmt.Errorf("invalid command: %w", err)

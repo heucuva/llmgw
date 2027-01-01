@@ -445,7 +445,7 @@ func TestNPUClassifierJudge(t *testing.T) {
 		}
 
 		judge := JudgePolicy{Prompt: "Select a solver.", Ordinary: "regular", Specialist: "expert"}
-		approved := judge.approve(t.Context(), worker, "task", limits, workers.stats)
+		approved, _ := judge.approve(t.Context(), worker, "task", limits, workers.stats)
 		upstream.Close()
 		if approved != test.approve || calls.Load() != test.calls {
 			t.Fatalf("decision %q: approved=%t calls=%d",

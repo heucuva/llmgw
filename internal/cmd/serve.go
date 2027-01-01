@@ -79,6 +79,11 @@ func (application *app) run(cmd *cobra.Command, startChat func(*conversation) er
 	web, _ := cmd.Flags().GetBool("web")
 	consoleOnly, _ := cmd.Flags().GetBool("console-only")
 	config, err := gateway.Load(application.path)
+	bootstrap := consoleOnly && errors.Is(err, os.ErrNotExist)
+	if bootstrap {
+		config, err = gateway.DefaultConfig(), nil
+	}
+
 	if errors.Is(err, os.ErrNotExist) {
 		return errors.New("configuration not found; run llmgw setup --pull first")
 	}
@@ -142,6 +147,7 @@ func (application *app) run(cmd *cobra.Command, startChat func(*conversation) er
 	}
 
 	admin, key := console.NewManager(host, application.path, config, apikey.ParseLifetime, login)
+	admin.SetupOnly = bootstrap
 	if workDir != "" {
 		options := workflow.Options{Directory: workDir}
 		options.Team, _ = cmd.Flags().GetString("team")
@@ -205,6 +211,10 @@ func (application *app) run(cmd *cobra.Command, startChat func(*conversation) er
 	fmt.Fprintf(cmd.ErrOrStderr(), "Console: http://%s/\n", host)
 	if key != "" {
 		fmt.Fprintf(cmd.ErrOrStderr(), "Temporary console key: %s\n", key)
+	}
+
+	if bootstrap {
+		fmt.Fprintln(cmd.ErrOrStderr(), "No profile. Enter /setup under Administration, then restart serve.")
 	}
 
 	for {

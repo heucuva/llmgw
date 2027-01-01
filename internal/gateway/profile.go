@@ -36,19 +36,21 @@ type Settings struct {
 
 type Model struct {
 	Target
-	Name                    string   `json:"name"`
-	PricingProvider         string   `json:"pricing_provider,omitempty"`
-	Remote                  bool     `json:"remote,omitempty"`
-	Disabled                bool     `json:"disabled,omitempty"`
-	Capacity                int      `json:"capacity"`
-	APIs                    []string `json:"apis"`
-	PlanningAPI             string   `json:"planning_api,omitempty"`
-	DisableChatTools        bool     `json:"disable_chat_tools,omitempty"`
-	TokenCounter            string   `json:"token_counter,omitempty"`
-	Vision                  bool     `json:"vision,omitempty"`
-	ReasoningEfforts        []string `json:"reasoning_efforts,omitempty"`
-	FixedReasoningEffort    string   `json:"fixed_reasoning_effort,omitempty"`
-	ChatToolReasoningEffort string   `json:"chat_tool_reasoning_effort,omitempty"`
+	Name                    string         `json:"name"`
+	PricingProvider         string         `json:"pricing_provider,omitempty"`
+	Capability              int            `json:"capability,omitempty"`
+	TaskCapabilities        map[string]int `json:"task_capabilities,omitempty"`
+	Remote                  bool           `json:"remote,omitempty"`
+	Disabled                bool           `json:"disabled,omitempty"`
+	Capacity                int            `json:"capacity"`
+	APIs                    []string       `json:"apis"`
+	PlanningAPI             string         `json:"planning_api,omitempty"`
+	DisableChatTools        bool           `json:"disable_chat_tools,omitempty"`
+	TokenCounter            string         `json:"token_counter,omitempty"`
+	Vision                  bool           `json:"vision,omitempty"`
+	ReasoningEfforts        []string       `json:"reasoning_efforts,omitempty"`
+	FixedReasoningEffort    string         `json:"fixed_reasoning_effort,omitempty"`
+	ChatToolReasoningEffort string         `json:"chat_tool_reasoning_effort,omitempty"`
 	Settings
 
 	source *modelSource
@@ -182,6 +184,8 @@ func (config Config) fileSettings() any {
 		fields := model.Settings.explicit()
 		fields["name"], fields["model"], fields["base_url"] = model.Name, model.Model, model.BaseURL
 		fields["pricing_provider"] = model.PricingProvider
+		fields["capability"] = model.Capability
+		fields["task_capabilities"] = model.TaskCapabilities
 		if model.NPU != nil {
 			fields["npu"] = model.NPU.WithDefaults()
 		}
@@ -708,6 +712,21 @@ func (config Config) validatePools(port string) error {
 
 		if model.PlanningAPI != "" && model.PlanningAPI != ChatAPI && model.PlanningAPI != ResponsesAPI {
 			return fmt.Errorf("model %q: unknown planning_api %q", model.Name, model.PlanningAPI)
+		}
+
+		if model.Capability < 0 || model.Capability > 4 {
+			return fmt.Errorf("model %q: capability must be 1 through 4, or 0 for automatic", model.Name)
+		}
+
+		for task, rating := range model.TaskCapabilities {
+			_, builtin := defaultMessages.Classification.Categories[task]
+			if _, custom := config.Classification.Categories[task]; !builtin && !custom {
+				return fmt.Errorf("model %q: unknown task category %q", model.Name, task)
+			}
+
+			if rating < 1 || rating > 4 {
+				return fmt.Errorf("model %q: task_capabilities.%s must be 1 through 4", model.Name, task)
+			}
 		}
 
 		models[model.Name] = model

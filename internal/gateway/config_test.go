@@ -595,8 +595,10 @@ func TestSaveYAML(t *testing.T) {
 		"#   retry_pool: standard",
 		"#   quota_status: 402",
 		"#   quota_message: The upstream model provider",
+		"#   quota_cooldown: 5m",
 		"# rules:",
 		"# planner:",
+		"#   chat_fallback_on_invalid_input: true",
 		"#   soft_rounds: 16",
 		"#     specialist_escalation:",
 		"#       enabled: false",
@@ -1014,6 +1016,7 @@ func TestExplicitProfile(t *testing.T) {
 	config := DefaultConfig()
 	config.ExplicitDefaults = true
 	config.Planner.OutputRecoveries = new(0)
+	config.Planner.ChatInputFallback = new(false)
 	config.Runtime.FastestSamples = 3
 	config.Runtime.FastestRefresh = units.Duration(90 * time.Second)
 	config.Runtime.RetryContext = new(false)
@@ -1077,6 +1080,10 @@ func TestExplicitProfile(t *testing.T) {
 
 	if loaded.Planner.StreamUpstreamResponses == nil || !*loaded.Planner.StreamUpstreamResponses || loaded.Planner.StreamProgress == nil || *loaded.Planner.StreamProgress {
 		t.Fatal("expanded profile lost independent upstream and client streaming defaults")
+	}
+
+	if loaded.Planner.ChatInputFallback == nil || *loaded.Planner.ChatInputFallback {
+		t.Fatal("expanded profile lost the Chat fallback override")
 	}
 
 	if loaded.Planner.RedeliverInterrupted == nil || !*loaded.Planner.RedeliverInterrupted {

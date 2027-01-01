@@ -1035,8 +1035,8 @@ func TestClassifierLimitCapacity(t *testing.T) {
 }
 
 func TestClassifierPool(t *testing.T) {
-	var fail atomic.Bool
-	var calls, answers atomic.Int32
+	var fail, quota atomic.Bool
+	var calls, answers, denied atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		var body struct{ Model string }
 		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
@@ -1053,6 +1053,12 @@ func TestClassifierPool(t *testing.T) {
 
 			if fail.Swap(false) {
 				out.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+
+			if quota.Load() && body.Model == "first" {
+				denied.Add(1)
+				out.WriteHeader(http.StatusPaymentRequired)
 				return
 			}
 
@@ -1154,6 +1160,13 @@ func TestClassifierPool(t *testing.T) {
 		t.Fatalf("classifications=%d answers=%d",
 			calls.Load(),
 			answers.Load())
+	}
+
+	quota.Store(true)
+	request(http.StatusOK, "second")
+	request(http.StatusOK, "second")
+	if denied.Load() != 1 || answers.Load() != 5 || workers.classifiers.active != 0 {
+		t.Fatal("classifier failover must skip the exhausted model and release both slots")
 	}
 }
 
@@ -3057,6 +3070,166 @@ func TestProviderQuota(t *testing.T) {
 	}
 }
 
+func TestProviderQuotaFailover(t *testing.T) {
+	var primaryCalls, backupCalls, specialistCalls atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		var body struct{ Model string }
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+
+		switch body.Model {
+		case "classifier":
+			io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"standard\"}"}}]}`)
+		case "primary":
+			primaryCalls.Add(1)
+			out.WriteHeader(http.StatusTooManyRequests)
+			io.WriteString(out, `{"error":{"code":"insufficient_quota","message":"private"}}`)
+		case "backup":
+			backupCalls.Add(1)
+			if req.URL.Path == "/v1/"+ChatAPI {
+				out.WriteHeader(http.StatusPaymentRequired)
+				return
+			}
+
+			io.WriteString(out, `{"output_text":"success"}`)
+		case "specialist":
+			if primaryCalls.Load() != 1 || backupCalls.Load() != 1 {
+				t.Error("escalated before trying both ordinary workers")
+			}
+
+			specialistCalls.Add(1)
+			workflowReply(out, "specialist success")
+		default:
+			t.Errorf("unexpected model: %s", body.Model)
+		}
+	}))
+	defer backend.Close()
+	config := workloadOnlyConfig()
+	const interval = 37 * time.Second
+	config.Runtime.QuotaCooldown = units.Duration(interval)
+	config.Model("classifier").Target = Target{BaseURL: backend.URL + "/v1", Model: "classifier"}
+	config.Model(DefaultName).Target = Target{BaseURL: backend.URL + "/v1", Model: "primary"}
+	config.Model(DefaultName).Priority = new(1)
+	backup := *config.Model(DefaultName)
+	backup.Name, backup.Model, backup.Priority = "backup", "backup", new(2)
+	specialist := backup
+	specialist.Name, specialist.Model = "specialist", "specialist"
+	config.Models = append(config.Models, backup, specialist)
+	config.Pool(exceptionalPool).Classifications = []Workload{Standard}
+	config.Pool(exceptionalPool).Members = []Member{{Model: specialist.Name}}
+	group := config.Pool("standard")
+	group.Strategy = "priority"
+	group.Members = append(group.Members, Member{Model: backup.Name})
+	handler, err := NewWithOptions(config, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer handler.Close()
+	now := time.Unix(100, 0)
+	handler.router.workers.now = func() time.Time { return now }
+	for _, elapsed := range []time.Duration{0, interval - time.Nanosecond, time.Nanosecond} {
+		now = now.Add(elapsed)
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"input":"test task"}`)))
+		if out.Code != http.StatusOK || out.Header().Get(EndpointHeader) != backup.Name || out.Body.String() != `{"output_text":"success"}` {
+			t.Fatalf("expected backup response, got HTTP %d from %q: %s",
+				out.Code,
+				out.Header().Get(EndpointHeader),
+				out.Body.String())
+		}
+
+		if elapsed == interval-time.Nanosecond && primaryCalls.Load() != 1 {
+			t.Fatal("retried the primary during the configured cooldown")
+		}
+
+		if _, _, err := handler.router.workers.acquire(Simple, ResponsesAPI, requirements{}); err != errInsufficientQuota {
+			t.Fatalf("another pool must respect the same model cooldown: %v", err)
+		}
+	}
+
+	if primaryCalls.Load() != 2 || backupCalls.Load() != 3 {
+		t.Fatalf("unexpected attempts: primary=%d backup=%d", primaryCalls.Load(), backupCalls.Load())
+	}
+
+	for _, test := range []struct {
+		name     string
+		overflow []decision.Rule[bool]
+		allowed  bool
+	}{
+		{"default", nil, true},
+		{"quota only", []decision.Rule[bool]{{When: "quota_exhausted", Then: true}}, true},
+		{"busy only", []decision.Rule[bool]{{When: "busy", Then: true}}, false},
+		{"disabled", []decision.Rule[bool]{}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			primaryCalls.Store(0)
+			backupCalls.Store(0)
+			specialistCalls.Store(0)
+			profile := config
+			profile.Rules.Overflow = test.overflow
+			profile.Runtime.QuotaCooldown = units.Duration(time.Nanosecond)
+			handler, err := NewWithOptions(profile, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			defer handler.Close()
+			out := httptest.NewRecorder()
+			const input = `{"messages":[{"role":"user","content":"test task"}]}`
+			handler.ServeHTTP(out, httptest.NewRequest("POST", "/v1/"+ChatAPI, strings.NewReader(input)))
+			if primaryCalls.Load() != 1 || backupCalls.Load() != 1 || strings.Contains(out.Body.String(), "private") {
+				t.Fatal("expected one attempt per ordinary model and no provider details")
+			}
+
+			if test.allowed {
+				if out.Code != http.StatusOK || out.Header().Get(PoolHeader) != exceptionalPool || specialistCalls.Load() != 1 {
+					t.Fatalf("expected exceptional fallback: HTTP %d %s", out.Code, out.Body.String())
+				}
+			} else if out.Code != http.StatusPaymentRequired || !strings.Contains(out.Body.String(), quotaCode) || specialistCalls.Load() != 0 {
+				t.Fatalf("expected final quota error: HTTP %d %s", out.Code, out.Body.String())
+			}
+		})
+	}
+}
+
+func TestProviderQuotaStream(t *testing.T) {
+	const start = `data: {"type":"response.created"}` + "\n\n"
+	const delta = `data: {"type":"response.output_text.delta","delta":"partial"}` + "\n\n"
+	const failure = `data: {"type":"response.failed","response":{"error":{"code":"insufficient_quota"}}}` + "\n\n"
+	for _, test := range []struct {
+		name, prefix string
+		status       int
+	}{
+		{"before output", start, http.StatusPaymentRequired},
+		{"after output", start + delta, http.StatusOK},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := testGateway(t, func(out http.ResponseWriter, req *http.Request) {
+				calls.Add(1)
+				out.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(out, test.prefix+failure)
+			}, "standard", "test task", nil)
+			for _, status := range []int{test.status, http.StatusPaymentRequired} {
+				response, err := server.Client().Post(server.URL+"/v1/responses", "application/json", strings.NewReader(`{"input":"test task","stream":true}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				data, err := io.ReadAll(response.Body)
+				response.Body.Close()
+				if err != nil || response.StatusCode != status || !strings.Contains(string(data), quotaCode) ||
+					(status == http.StatusOK) != (string(data) == test.prefix+failure) || calls.Load() != 1 {
+					t.Fatalf("unexpected quota stream: HTTP %d, attempts %d, body %s", response.StatusCode, calls.Load(), data)
+				}
+			}
+		})
+	}
+}
+
 func TestProviderRateLimit(t *testing.T) {
 	const body = `{"error":{"type":"rate_limit_error","message":"provider limit"}}`
 	server := testGateway(t, func(out http.ResponseWriter, req *http.Request) {
@@ -3088,7 +3261,7 @@ func TestProviderRateLimit(t *testing.T) {
 }
 
 func TestQuotaSettings(t *testing.T) {
-	for _, settings := range []Runtime{{QuotaStatus: http.StatusBadGateway}, {QuotaMessage: new(" ")}} {
+	for _, settings := range []Runtime{{QuotaStatus: http.StatusBadGateway}, {QuotaMessage: new(" ")}, {QuotaCooldown: -1}} {
 		if settings.Validate() == nil {
 			t.Fatal("accepted invalid quota settings")
 		}

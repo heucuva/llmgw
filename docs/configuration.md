@@ -9,8 +9,10 @@ and reuse its name in several pools to share capacity across them.
 
 ## Profile files
 
-The default profile is `llmgw/config.json` under your operating system's
-user configuration directory (`%APPDATA%` on Windows). Pass `-c PATH` or
+New profiles default to `llmgw/config.yaml` under your operating system's
+user configuration directory (`%APPDATA%` on Windows). Without `-c`, llmgw
+looks for `config.yaml`, `config.yml`, then `config.json` in that directory.
+Existing JSON profiles still work without conversion. Pass `-c PATH` or
 `--config PATH` to use another file. JSON, YAML and YML use the same fields
 and validation rules. YAML accepts a single document. Command-line options
 that take JSON objects still require JSON when the file is YAML.
@@ -38,8 +40,205 @@ agent and a tool-free summary pipeline. The [Chat tier selector](planning.md#wor
 is built in and uses the profile's pool memberships.
 
 > **Before editing:** `setup` validates **and rewrites** the profile. It does
-> not preserve handwritten comments. Back up custom profiles before running
-> it. `serve` and `cli` read the profile without rewriting it.
+> not preserve handwritten comments. Guided replacement verifies a sibling
+> `.pre-setup-*.bak` first. Back up custom profiles before scripted changes.
+> `serve` and `cli` read the profile without rewriting it.
+
+## Guided setup
+
+Run `llmgw setup` (or `llmgw -c PATH setup`). Enter a choice by name or
+number. Enter accepts the displayed default. `/cancel`, closing the browser
+wizard or ending input before choosing the format leaves the profile unchanged.
+
+Use `llmgw setup --web` to open the same questions in your default browser
+without starting inference or the management console. The wizard follows
+your system theme by default. Switch between **System**, **Light** and **Dark**
+in the header from the first question onward. The step guide adapts to
+Quick, Full or Repair. Each numbered stage can contain several questions;
+checkmarks show completed stages. Select a button to choose an option, then
+press **Continue**. Each button explains what it does. **Back** returns to
+the previous question with your choice selected.
+**Review** shows the offline checks, listener access, routing and pool
+assignments. Each registered model has one row. Check any **Before serving**
+instructions, then choose **Yes** and **Continue** to select a file format.
+Offline checks do not contact providers.
+
+- **Existing format** keeps the current filename and format. This is the
+  default when a profile already exists.
+- **YAML** is the default for a new profile. **JSON** is also available.
+  The wizard shows the destination filename before saving.
+
+Press **Finish** to write the profile. Switching formats creates a verified
+backup, writes and checks the new file beside the original, then removes
+the old filename. Setup refuses to overwrite a different file at the new
+path. Use `--output` instead to keep both files. After a filename change,
+restart any running console and use the new filename with `-c` if applicable.
+
+If the browser does not open, copy the full private link printed in the terminal. Keep the terminal
+open for any credential prompts. **Finish** or **Cancel** stops the temporary
+loopback server. If you close the tab, reopen the link or press Ctrl+C in the
+terminal. `--web` cannot be combined with scripted setup options.
+
+Configuration flags such as `--pull`, `--listen`, `--admin` and `--output`
+select the scripted workflow without questions. `--non-interactive` does
+the same with defaults. These do not bypass administration or vault prompts.
+
+For an existing profile the first step checks authorization. **Repair**
+restores missing defaults, removes dangling/duplicate memberships and fills
+missing routes without re-ranking populated pools. It cannot recover broken
+syntax or invalid credentials. **Edit** starts from the saved profile;
+**new** resets settings but retains administration and listener key policies.
+Neither deletes vaults or history. A missing profile goes straight to depth
+selection.
+
+- **Quick** keeps, imports or configures models and suggests workflow pools.
+  The local classifier remains separate, even for remote providers.
+- **Full** also offers classifier settings, model capabilities, loopback
+  listener, workspace, listener and admin credentials, web console, budgets
+  and CLI API. Advanced JSON or YAML prompts cover workflow definitions, routing,
+  runtime, planner/cache, tool policies and pool overrides. Initialize new
+  administration vaults from the CLI.
+
+Full setup suggests the current working directory as the workflow project.
+For `config.yaml`, the suggested vaults are `config.yaml.vault` and
+`config.yaml.admin.vault` beside the profile. The listener unlock file defaults
+to `private/config.yaml.unlock` relative to the selected vault directory.
+Keep the unlock file out of vault backups. Enter `-` for passphrase-only
+access or, at the project prompt, to use the working directory at runtime.
+Existing paths are offered first.
+
+When listener keys are required, saving a guided setup opens the existing
+vault or creates a new one and its missing directories. If no key is active,
+setup issues a client key with the vault's default lifetime. It does not
+rotate or redisplay existing keys. Store the new key securely when it appears:
+
+- `llmgw setup` and `llmgw setup --web` print it **once in the terminal**.
+  Passphrase-only vaults use a hidden prompt there after confirmation.
+- Setup in the authenticated management console shows it **once in the save
+  dialog**. For passphrase-only vaults, use one of the terminal commands.
+
+Scripted setup does not initialize listener credentials. Use `keys init`
+and `keys create` separately for a new vault in that case.
+
+For multiline settings in the CLI, enter `---` on its own line, paste the
+JSON or YAML, then enter `...` on its own line. In the browser, paste directly
+into the text area. The pool prompt accepts a bare list or a `pools:` section.
+It replaces the whole list, so include the classifier and answering pools.
+Leave it blank to keep the proposed mapping.
+
+The review checks the configuration offline. It does not contact a provider,
+download a model or test API keys. It checks which provider variables are set
+in the setup process without displaying their values. Set any missing variables
+in the server's environment before starting it. Use `setup --pull` separately
+for local Ollama downloads.
+
+### Importing models
+
+Select **import** and enter a path, or choose a file in the browser. The CLI
+suggests a `models.json`, `models.yaml` or `models.yml` next to the profile
+when present. Use trusted files only; browser uploads go to the local admin
+console. Supported formats:
+
+- An llmgw JSON/YAML profile or `models` object (including `model_templates`),
+  or a JSON array of registrations. Template values are expanded. Matching
+  registration names replace existing models. Import does not copy a source
+  profile's admin policy, vaults, routing or remote permission.
+- An OpenClaw `models.json` with `providers`, `baseUrl` and model IDs.
+  Compatible `openai-completions`, `openai-responses` and `ollama` registrations
+  are named `provider/id`. Unsupported APIs are skipped. Use environment
+  references such as `${OPENAI_API_KEY}`. Inline `apiKey` secrets are not
+  copied; supply an environment variable name when prompted.
+
+Before you allow remote routing, the browser groups enabled remote models by
+endpoint so you can see which models share a destination. Importing a catalog
+does not contact those endpoints.
+
+### Suggested pool mappings
+
+Setup examines enabled inference workflows, their input choices, fixed
+pools, category and role routes, and workloads. It can enroll optional Chat
+tiers and keyed Agent pools. It excludes disabled models, dedicated classifier
+and exceptional registrations, and remote workers without permission.
+Edit defaults to **keep**; choose another option to remap.
+
+Automatic mapping enrolls up to **five eligible models per pool**, in
+rank order. If necessary, the last slot preserves support for a client
+API (Chat or Responses) that the higher-ranked models lack. Planner
+members use their own upstream APIs and must support tools. Explicit
+model pins and manual pool lists are not padded with backups.
+
+1. **Lowest cost** picks the cheapest eligible model that meets each task's
+   capability target. Simple work targets basic capability, standard work
+   targets general, complex work targets advanced, and maximum quality and
+   planning target expert. If no model meets a target, setup prefers the
+   strongest available fit. Known or explicitly rated planners must be
+   at least advanced at planning.
+   Setup compares standard input plus output rates. Unpriced local models
+   and private LAN IPs are treated as self-hosted; unknown public pricing
+   ranks last for the same fit. Explicit rates take precedence. LAN models
+   still require remote routing permission.
+2. **Intelligence** favors the strongest task ratings without a price
+   penalty. Estimated size and context limits break ties.
+3. **Speed** starts with smaller models and uses the gateway's measured
+   `fastest` strategy in ordinary answer pools. Planner uses priority.
+4. **Custom** accepts preferences like `prefer local`, `lowest cost`,
+   `best intelligence` or `fastest`, an exact model name, or assignments
+   such as `simple=local, complex=provider/large`. Other pools use cost.
+   Suggestions are interpreted locally, not sent to an LLM.
+
+#### Task ratings
+
+Setup uses llmgw's [task categories](routing.md#task-categories), not
+OpenRouter spending as a measure of quality. With the built-in Agent,
+**Lowest cost** and **Intelligence** compare each enabled category separately,
+including those matched by `*`. When the selected members differ from the
+tier, setup adds a workflow-only pool and saves explicit `category_pools`
+on the Agent's `execute` step. The web review shows each model registration
+once, with its highest-ranked assignments first. Expand **more pools** to
+see lower ranks, or expand a pool to see its tasks. **Before serving** lists
+each provider variable needed by active members, including backups, once.
+Existing workflow definitions, including previously saved splits,
+keep their routes on subsequent edits. Remapping re-ranks the members of
+each pool against all its tasks. Manual pool replacement discards new splits.
+
+The offline defaults are estimates informed by [Artificial Analysis' OpenAI
+evaluations](https://artificialanalysis.ai/providers/openai), not live scores.
+For example, at maximum effort Sol and Astra scored about 44% and 48% on
+FrontierCode-AA 2.0 and 60% and 66% on Terminal-Bench 4.1. Setup puts both
+in the expert coding band, so Sol wins at standard prices. AA-Briefcase and
+AutomationBench are **proxies** for planning, not direct tests of llmgw's
+planner. HLE-Diamond and Terminal-Bench-Science inform reasoning and research.
+
+| Model | General rating | Coding | Planning | Research | Reasoning |
+| --- | --- | --- | --- | --- | --- |
+| GPT-6 Luna | 1 | 1 | 1 | 1 | 1 |
+| GPT-6.1 Terra | 2 | 3 | 2 | 2 | 2 |
+| GPT-6.2 Sol | 3 | 4 | 3 | 3 | 3 |
+| GPT-6.3 Astra | 4 | 4 | 4 | 4 | 4 |
+
+Coding, planning, research and reasoning categories target expert capability.
+Other tasks use the pool's difficulty target. The planner uses
+`planning-decision-support`. The review shows the lowest rating across a
+pool's tasks. Ratings guide setup only; runtime uses the saved routes.
+
+Use 1 (basic), 2 (general), 3 (advanced) or 4 (expert). An exact task
+override takes precedence over an explicit general rating, then the bundled
+estimates. Unfamiliar models use size, reasoning and model ID hints. For
+example, these fields on a model registration describe a coding specialist:
+
+```yaml
+capability: 2
+task_capabilities:
+  implementation: 4
+  testing-verification: 4
+  planning-decision-support: 1
+```
+
+In **Full → advanced policies**, enter general ratings by registration
+name (`{"my-worker": 2}`; `0` restores automatic estimates). The next
+question replaces the task overrides for each named registration, e.g.
+`{"my-worker": {"implementation": 4}}`. Use `{"my-worker": {}}` to clear
+its task overrides. Both questions accept JSON or YAML.
 
 ### A complete local profile
 
@@ -259,7 +458,8 @@ planner:
 | `request_timeout`, `probe_timeout`, `retry_after` | 15m inference and CLI deadline, 3s CLI probe/status deadline, 1s busy response hint (rounded up to HTTP seconds). Nested deadlines cannot extend their parent. |
 | `progress_interval` | `5s` between [agent progress](clients.md#agent-progress) events, minimum `1s`. Applies to new subscriptions. Each connection lasts at most `request_timeout`. |
 | `busy_status` | HTTP `503` for unavailable gateway capacity. Set to `429` only for clients that require it. |
-| `quota_status` | HTTP `402` for [exhausted provider credits](clients.md#provider-credits). Set to `429` for OpenAI status compatibility. The error code remains `insufficient_quota`. |
+| `quota_cooldown` | `5m`. After [provider quota exhaustion](clients.md#provider-credits), skip the failed model registration across all pools for this positive duration. Independent of normal request allowances. |
+| `quota_status` | HTTP `402` for [exhausted provider credits](clients.md#provider-credits) when no permitted fallback succeeds. Set to `429` for OpenAI status compatibility. The error code remains `insufficient_quota`. |
 | `quota_message` | Explanation of the upstream credit or billing limit in JSON replies and terminal planner stream errors. Omit for the default text. Set to `""` for [clients that display their own quota warning](clients.md#provider-credits). |
 | `header_timeout`, `read_timeout`, `idle_timeout`, `header_bytes` | 5s, 1m, 2m, 1 MiB for local HTTP servers. |
 | `request_bytes`, `reply_bytes`, `event_bytes` | 16 MiB each for incoming inference, buffered planner/worker generations and CLI input events/status. |
@@ -673,8 +873,9 @@ fields to its model or member object:
   its end. `24:00` is valid only as an end. Overnight windows belong to the
   starting day: Friday `22:00-02:00` ends Saturday at 02:00.
 - New reservations skip closed or cooling workers before ranking candidates.
-  Existing streams continue. If all matching ordinary workers are closed or
-  cooling, this alone does not trigger paid overflow. A separate promotion
+  Existing streams continue. A closed schedule or spent request allowance
+  alone does not trigger paid overflow. [Provider quota exhaustion](routing.md#provider-quota-failover)
+  is a separate overflow condition. A separate promotion
   can still select an open specialist. A temporarily unavailable pool returns
   `gateway_busy`. Approve the reload after editing schedules; time boundaries need no reload.
 

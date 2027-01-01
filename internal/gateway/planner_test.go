@@ -828,6 +828,13 @@ func TestPlannerGateway(t *testing.T) {
 				t.Fatalf("missing or unsafe HTTP 200 count failure diagnostic: %s", failure)
 			}
 
+			expireQuota := func() {
+				workers := handler.router.workers
+				workers.mu.Lock()
+				defer workers.mu.Unlock()
+				now := workers.now().Add(time.Duration(workers.runtime.QuotaCooldown))
+				workers.now = func() time.Time { return now }
+			}
 			for _, upstream := range []string{openai.CountAPI, ChatAPI} {
 				reject.Store("quota:/astra/" + upstream)
 				logs.Reset()
@@ -837,6 +844,8 @@ func TestPlannerGateway(t *testing.T) {
 				}
 
 				reject.Store("/astra/" + upstream)
+				post(owner, body, http.StatusPaymentRequired)
+				expireQuota()
 				logs.Reset()
 				response := post(owner, body, http.StatusBadGateway)
 				_, reason, _ := strings.Cut(logs.String(), "stage=planner reason=")
@@ -858,6 +867,8 @@ func TestPlannerGateway(t *testing.T) {
 				if !strings.Contains(response, `"code":"insufficient_quota"`) || strings.Contains(response, "private provider text") {
 					t.Fatalf("missing quota error from %s: %s", route, response)
 				}
+
+				expireQuota()
 			}
 
 			reject.Store("/classifier/" + ChatAPI)
@@ -1307,6 +1318,90 @@ func TestProviderOutputRecovery(t *testing.T) {
 	}
 }
 
+func TestPlannerInputCompatibility(t *testing.T) {
+	for _, test := range []struct {
+		name, param               string
+		chat, disableTools, retry bool
+	}{
+		{"dual API", "input", true, false, true},
+		{"Responses only", "input", false, false, false},
+		{"Chat tools disabled", "input", true, true, false},
+		{"fallback disabled", "input", true, false, false},
+		{"unrelated parameter", "tools", true, false, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var responses, chats atomic.Int32
+			provider := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+				var body map[string]json.RawMessage
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+					t.Error(err)
+					return
+				}
+
+				switch req.URL.Path {
+				case "/" + ResponsesAPI:
+					responses.Add(1)
+					out.WriteHeader(http.StatusBadRequest)
+					fmt.Fprintf(out, `{"error":{"type":"invalid_request_error","code":"invalid_union","param":%q,"message":"private diagnostic"}}`, test.param)
+				case "/" + ChatAPI:
+					chats.Add(1)
+					if body["input"] != nil || body["include"] != nil || body["max_output_tokens"] != nil || string(body["max_completion_tokens"]) != "128" ||
+						!strings.Contains(string(body["messages"]), `"tool_call_id":"call-read_file"`) || body["tools"] == nil {
+						t.Error("Chat retry lost tool history or reused the Responses payload")
+					}
+
+					workflowReply(out, "recovered")
+				default:
+					t.Errorf("unexpected endpoint %s", req.URL.Path)
+				}
+			}))
+			defer provider.Close()
+			config := DefaultConfig()
+			if test.name == "fallback disabled" {
+				config.Planner.ChatInputFallback = new(false)
+			}
+
+			model := *config.Model(DefaultName)
+			model.Name, model.BaseURL, model.PlanningAPI = "coordinator", provider.URL, ResponsesAPI
+			model.APIs = []string{ResponsesAPI}
+			if test.chat {
+				model.APIs = append(model.APIs, ChatAPI)
+			}
+
+			model.DisableChatTools = test.disableTools
+			model.ContextTokens, model.MaxOutputTokens = 0, 128
+			config.Models = append(config.Models, model)
+			config.Pools = append(config.Pools, PoolConfig{Name: plannerPool, Members: []Member{{Model: model.Name}}})
+			gateway := router{workers: newPool(config), planning: planningPolicy{PlannerPolicy: config.Planner.withDefaults()}}
+			needs := requirements{planning: true, chatTools: true}
+			worker, release, err := gateway.workers.acquirePlanner(t.Context(), ResponsesAPI, needs)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			selected := reservation{worker: worker, release: release, facts: requestFacts{API: ResponsesAPI}}
+			call := readLoopCall("read_file", `{}`)
+			messages := []planTurn{textTurn("user", "inspect"), {Role: "assistant", ToolCalls: []functionCall{call}}, {Role: "tool", ToolCallID: call.ID, Content: planJSON("result")}}
+			body := map[string]json.RawMessage{"messages": planJSON(messages), "tools": planJSON(fileTools())}
+			turn, status, err := gateway.complete(t.Context(), &selected, body, &needs, &responseHistory{}, &requestLog{})
+			if responses.Load() != 1 || gateway.workers.models[model.Name].active != 0 {
+				t.Fatal("expected a single Responses attempt and a released reservation")
+			}
+
+			if test.retry {
+				if err != nil || status != 0 || chats.Load() != 1 || turnText(turn) != "recovered" {
+					t.Fatalf("expected one Chat recovery, got %d attempts, status %d: %v",
+						chats.Load(),
+						status,
+						err)
+				}
+			} else if err == nil || status != http.StatusBadGateway || chats.Load() != 0 {
+				t.Fatal("unexpected Chat retry for a restricted route or unrelated failure")
+			}
+		})
+	}
+}
+
 func TestResponsesPlanner(t *testing.T) {
 	var calls atomic.Int32
 	var counts atomic.Int32
@@ -1385,7 +1480,7 @@ data: {"type":"response.completed","response":{"status":"completed","output":[{"
 				t.Error("output recovery lost first-action constraint or replayed partial calls")
 			}
 
-			fmt.Fprint(out, `{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":1500,"output_tokens":16384,"output_tokens_details":{"reasoning_tokens":16384}},"output":[]}`)
+			fmt.Fprint(out, `{"status":"completed","usage":{"input_tokens":1500,"output_tokens":16384,"output_tokens_details":{"reasoning_tokens":16384}},"output":[{"type":"reasoning","summary":[]}]}`)
 		case 6:
 			input := string(body["input"])
 			if strings.Count(input, callPrefix) != 2 || !strings.Contains(input, "client data") || !strings.Contains(input, "rebuild public work") || strings.Contains(input, "opaque-test") || strings.Contains(input, "call_lookup") || body["tool_choice"] != nil {

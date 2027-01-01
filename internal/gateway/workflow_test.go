@@ -999,6 +999,59 @@ func TestAgentPlannerUpstreamStreamFailure(t *testing.T) {
 	}
 }
 
+func TestAgentQuotaFailover(t *testing.T) {
+	var plans, assignments, rejected, backups atomic.Int32
+	handler, auth := adaptivePlannerHandler(t, ResponsesAPI, func(out http.ResponseWriter, req *http.Request) {
+		switch strings.Split(req.URL.Path, "/")[1] {
+		case "coordinator":
+			plans.Add(1)
+			out.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(out, `data: {"type":"error","code":"insufficient_quota","message":"private"}`+"\n\n")
+		case "alternate":
+			if backups.Load() != 0 {
+				workflowReply(out, "finished")
+				return
+			}
+
+			workflowReply(out, "", adaptiveCall("one", "llmgw_delegate", `{"id":"inspect","task":"inspect","title":"Inspect","role":"research"}`))
+		case "small":
+			assignments.Add(1)
+			out.WriteHeader(http.StatusPaymentRequired)
+		case "builder":
+			if req.URL.Path == "/builder/"+ResponsesAPI {
+				rejected.Add(1)
+				out.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(out, `{"error":{"type":"invalid_request_error","code":"invalid_union","param":"input","message":"private"}}`)
+				return
+			}
+
+			backups.Add(1)
+			workflowReply(out, "worker result")
+		default:
+			t.Errorf("unexpected route: %s", req.URL.Path)
+		}
+	}, func(config *Config) {
+		alternate := *config.Model("coordinator")
+		alternate.Name, alternate.Model, alternate.PlanningAPI = "alternate", "alternate", ChatAPI
+		alternate.BaseURL = strings.TrimSuffix(alternate.BaseURL, "/coordinator") + "/alternate"
+		config.Models = append(config.Models, alternate)
+		config.Pool(plannerPool).Members = append(config.Pool(plannerPool).Members, Member{Model: alternate.Name})
+		config.Model("builder").PlanningAPI = ResponsesAPI
+		config.Pool("simple").Members = append(config.Pool("simple").Members, Member{Model: "builder"})
+	})
+
+	out := workflowPost(handler, auth, ResponsesAPI, map[string]any{
+		"input":  "inspect",
+		"tools":  []map[string]string{{"type": "function", "name": "runSubagent"}},
+		"stream": true,
+	}, nil)
+	stream := out.Body.String()
+	if out.Code != http.StatusOK || !strings.Contains(stream, "finished") || strings.Contains(stream, quotaCode) || strings.Contains(stream, "private") ||
+		plans.Load() != 1 || assignments.Load() != 1 || rejected.Load() != 1 || backups.Load() != 1 {
+		t.Fatalf("expected planner and component failover, got HTTP %d: %s", out.Code, stream)
+	}
+}
+
 func TestAgentQuotaStream(t *testing.T) {
 	for _, api := range []string{ChatAPI, ResponsesAPI} {
 		t.Run(api, func(t *testing.T) {

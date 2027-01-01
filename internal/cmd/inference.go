@@ -124,6 +124,10 @@ func (application *app) inferenceCommand(cmd *cobra.Command, args []string) erro
 	switch action {
 	case "workflows", "list":
 		entries := make([]map[string]any, 0, len(library.Entries))
+		if application.chat != nil && application.chat.showSetup {
+			entries = append(entries, map[string]any{"name": "setup", "status": "disabled", "builtin": true, "system": true})
+		}
+
 		for _, entry := range library.Entries {
 			entries = append(entries, map[string]any{"name": entry.Name, "status": entry.Status, "builtin": entry.Builtin, "overridden": entry.Overridden})
 		}

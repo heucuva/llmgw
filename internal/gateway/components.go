@@ -165,12 +165,40 @@ func (plan *planState) accepts(call functionCall) bool {
 }
 
 func (gateway *router) complete(ctx context.Context, selected *reservation, body map[string]json.RawMessage, needs *requirements, history *responseHistory, activity *requestLog) (planTurn, int, error) {
-	request, status, err := gateway.preflight(ctx, selected, needs, body, history, activity)
-	if err != nil {
-		return planTurn{}, status, err
-	}
+	for {
+		request, status, err := gateway.preflight(ctx, selected, needs, body, history, activity)
+		if err != nil {
+			return planTurn{}, status, err
+		}
 
-	defer selected.release()
+		turn, status, err := gateway.completeAttempt(ctx, selected, request, *needs, history, activity)
+		worker := &selected.worker
+		if errors.Is(err, errResponsesInput) && request.api == ResponsesAPI && *gateway.planning.ChatInputFallback &&
+			!worker.DisableChatTools && slices.Contains(worker.APIs, ChatAPI) {
+			if activity.logger != nil {
+				activity.printf("#%d planning_api_retry endpoint=%q pool=%q api=%s reason=invalid_union param=input",
+					activity.id,
+					worker.Name,
+					worker.Pool,
+					ChatAPI)
+			}
+
+			worker.planningAPI = ChatAPI
+			continue
+		}
+
+		selected.release()
+		if !errors.Is(err, errInsufficientQuota) {
+			return turn, status, err
+		}
+
+		if err := gateway.retryQuota(ctx, selected, needs, activity, err); err != nil {
+			return planTurn{}, http.StatusServiceUnavailable, err
+		}
+	}
+}
+
+func (gateway *router) completeAttempt(ctx context.Context, selected *reservation, request generationRequest, needs requirements, history *responseHistory, activity *requestLog) (planTurn, int, error) {
 	worker := selected.worker
 	if history.Worker != "" && history.Worker != worker.Name {
 		*history = responseHistory{}
@@ -185,9 +213,11 @@ func (gateway *router) complete(ctx context.Context, selected *reservation, body
 		selected.limits = limits
 	}
 
-	turn, status, err := gateway.generateTurn(ctx, *selected, request, *needs, activity)
+	turn, status, err := gateway.generateTurn(ctx, *selected, request, needs, activity)
 	if err == nil {
 		gateway.workers.notePrefill(worker.Name, needs.identity, selected.prefix)
+	} else if errors.Is(err, errInsufficientQuota) {
+		gateway.workers.coolQuota(worker.Name)
 	}
 
 	return turn, status, err
@@ -286,6 +316,15 @@ func (gateway *router) generateTurn(ctx context.Context, selected reservation, r
 		return planTurn{}, http.StatusBadGateway, err
 	}
 
+	var text string
+	if len(turn.ToolCalls) == 0 && (json.Unmarshal(turn.Content, &text) != nil || text == "") {
+		if api == ResponsesAPI && metrics.Usage != nil && request.budget.limit > 0 && metrics.Usage.OutputTokens >= request.budget.limit {
+			return planTurn{}, http.StatusBadRequest, request.budget.exhausted(worker, needs, data)
+		}
+
+		return planTurn{}, http.StatusBadGateway, planFailure("model returned neither text nor a tool call")
+	}
+
 	if api == ResponsesAPI && selected.limits.MinRepeats > 0 {
 		data = planJSON(map[string]any{"choices": []any{map[string]any{"message": turn}}})
 		guard := loopGuard{limits: selected.limits, readTools: gateway.readLoop.activeTools()}
@@ -295,11 +334,6 @@ func (gateway *router) generateTurn(ctx context.Context, selected reservation, r
 	}
 
 	turn.Role = "assistant"
-	var text string
-	if len(turn.ToolCalls) == 0 && (json.Unmarshal(turn.Content, &text) != nil || text == "") {
-		return planTurn{}, http.StatusBadGateway, planFailure("model returned neither text nor a tool call")
-	}
-
 	maxCalls := gateway.planning.batchLimit(body, turn.ToolCalls, needs.privateDelegation && !needs.toolCallRetry)
 	if len(turn.ToolCalls) > maxCalls {
 		if body["tools"] == nil || string(body["tool_choice"]) == `"none"` {
@@ -400,12 +434,21 @@ func (gateway *router) runComponent(ctx context.Context, owner string, plan *pla
 			return http.StatusRequestTimeout, ctx.Err()
 		}
 
+		selected = reservation{worker: worker, release: release, work: part.Work, queueAPI: plan.API}
+		selected.facts = requestFacts{API: ChatAPI, Vision: needs.vision, Effort: needs.effort}
+		if errors.Is(err, errInsufficientQuota) {
+			selected.worker = Endpoint{Name: part.Worker, Pool: part.Pool}
+			if err := gateway.retryQuota(ctx, &selected, &needs, &activity, err); err != nil {
+				return http.StatusServiceUnavailable, err
+			}
+
+			return 0, nil
+		}
+
 		if err != nil {
 			return http.StatusServiceUnavailable, err
 		}
 
-		selected = reservation{worker: worker, release: release, work: part.Work, queueAPI: plan.API}
-		selected.facts = requestFacts{API: ChatAPI, Vision: needs.vision, Effort: needs.effort}
 		needs.effort = worker.mappedEffort(needs.effort)
 		if activity.logger != nil {
 			activity.classifyInput = "resume"

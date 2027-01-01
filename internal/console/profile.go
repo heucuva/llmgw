@@ -109,6 +109,10 @@ func (console *Console) saveProfile(out http.ResponseWriter, req *http.Request) 
 	}
 
 	out.Header().Set("ETag", revision(data))
+	respond(out, console.profileSaved(config, backup))
+}
+
+func (console *Console) profileSaved(config gateway.Config, backup string) map[string]string {
 	result := map[string]string{"backup": backup}
 	if console.Profiles != nil {
 		result["state"] = console.Profiles.Check().State
@@ -118,5 +122,5 @@ func (console *Console) saveProfile(out http.ResponseWriter, req *http.Request) 
 		console.controlMu.Unlock()
 	}
 
-	respond(out, result)
+	return result
 }

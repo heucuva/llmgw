@@ -25,7 +25,7 @@ func Decode(data []byte, value any) error {
 
 func YAMLToJSON(data []byte) ([]byte, error) {
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
-	var document map[string]any
+	var document any
 	if err := decoder.Decode(&document); err != nil {
 		return nil, err
 	}

@@ -382,6 +382,21 @@ func Load(path string) (Config, error) {
 }
 
 func decodeConfig(path string, data []byte) (Config, error) {
+	config, err := DecodeForSetup(path, data)
+	if err != nil {
+		return Config{}, err
+	}
+
+	if err := config.Validate(); err != nil {
+		return Config{}, err
+	}
+
+	return config.WithPools(), nil
+}
+
+// DecodeForSetup permits repair of incomplete profiles. Never serve the
+// result or save it without validation.
+func DecodeForSetup(path string, data []byte) (Config, error) {
 	var stored struct {
 		Config
 		Templates        modelTemplates    `json:"model_templates"`
@@ -429,11 +444,11 @@ func decodeConfig(path string, data []byte) (Config, error) {
 		config.Endpoints = append(config.Endpoints, classifierEndpoint(*stored.LegacyClassifier))
 	}
 
-	if err := config.Validate(); err != nil {
+	if err := config.mixedProfile(); err != nil {
 		return Config{}, err
 	}
 
-	return config.WithPools(), nil
+	return config, nil
 }
 
 func (config Config) Save(path string) error {

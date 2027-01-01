@@ -122,8 +122,10 @@ failed call, check the [error code](operations.md#troubleshooting) first.
 
 ### Provider credits
 
-When a model provider reports exhausted credits or a billing limit, Chat
-Completions and Responses return HTTP `402 Payment Required` by default:
+When a model provider reports exhausted credits or a billing limit, llmgw
+[tries eligible alternatives](routing.md#provider-quota-failover) before
+returning an error. If none can serve the request, Chat Completions and
+Responses return HTTP `402 Payment Required` by default:
 
 ```json
 {
@@ -146,7 +148,12 @@ details, set `runtime.quota_message: ""`. The gateway sends an empty
 This affects all clients using the profile. Omit the setting to restore the
 default explanation.
 
-Once planner progress has started, HTTP `200` is already committed. Read the
+For direct streams, the gateway checks the opening events up to
+`runtime.error_bytes`. After forwarding output it can still cool the model,
+but it does not replay the request or duplicate text or tool calls.
+
+Once planner progress has started, HTTP `200` is already committed. Internal
+model calls can still fail over. If no alternative succeeds, read the
 terminal SSE error instead: Chat sends `data: {"error":{...}}` with
 `error.code`, while Responses sends `event: error` with `type: "error"` and
 `code` at the top level. Both carry `insufficient_quota`, `retryable: false`

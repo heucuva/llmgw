@@ -10,6 +10,20 @@ import (
 
 var version = "dev"
 
+func defaultProfile(dir string) (string, error) {
+	const preferred = "config.yaml"
+	for _, name := range []string{preferred, "config.yml", "config.json"} {
+		path := filepath.Join(dir, name)
+		if _, err := os.Lstat(path); err == nil {
+			return path, nil
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+	}
+
+	return filepath.Join(dir, preferred), nil
+}
+
 func Execute(ctx context.Context) error {
 	return newRoot().ExecuteContext(ctx)
 }
@@ -18,6 +32,7 @@ type app struct {
 	path            string
 	reuseOllamaOnly bool
 	chat            *conversation
+	openBrowser     func(string) error
 }
 
 type commandGroup []func() *cobra.Command
@@ -62,11 +77,11 @@ func (application *app) root() *cobra.Command {
 				return err
 			}
 
-			application.path = filepath.Join(dir, "llmgw", "config.json")
-			return nil
+			application.path, err = defaultProfile(filepath.Join(dir, "llmgw"))
+			return err
 		},
 	}
-	root.PersistentFlags().StringVarP(&application.path, "config", "c", "", "JSON or YAML configuration file (default: user config directory/llmgw/config.json)")
+	root.PersistentFlags().StringVarP(&application.path, "config", "c", "", "JSON or YAML configuration file (default: user config directory/llmgw/config.yaml; also finds config.yml and config.json)")
 	root.PersistentFlags().String("admin-key-file", "", "Private RSA PEM or generated admin key file for local administration")
 	root.PersistentFlags().Bool("admin-browser", false, "Authorize this command with an enrolled passkey or OpenID Connect in a browser")
 	root.MarkFlagsMutuallyExclusive("admin-key-file", "admin-browser")

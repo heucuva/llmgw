@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -49,8 +50,19 @@ func (workers *pool) evaluateEscalation(ctx context.Context, classifier Endpoint
 		needs.taskID = needs.scopedDigest([]byte(answer))
 	}
 
-	if action.Judge != nil && (!classifier.IsClassifier() || !workers.canEscalate(*needs) || !action.Judge.approve(ctx, classifier, facts.Text, limits, workers.stats)) {
-		return nil
+	if action.Judge != nil {
+		if !classifier.IsClassifier() || !workers.canEscalate(*needs) {
+			return nil
+		}
+
+		approved, err := action.Judge.approve(ctx, classifier, facts.Text, limits, workers.stats)
+		if errors.Is(err, errInsufficientQuota) {
+			return err
+		}
+
+		if !approved {
+			return nil
+		}
 	}
 
 	label, err := workers.policy.promotedLabel.Decide(facts)

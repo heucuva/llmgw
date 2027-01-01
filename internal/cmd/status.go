@@ -131,6 +131,10 @@ func (chat *conversation) readStatus(ctx context.Context, out io.Writer, asJSON,
 		return json.NewEncoder(out).Encode(status)
 	}
 
+	if chat.showSetup {
+		fmt.Fprintln(out, "System workflow: setup (disabled) - /setup to run once")
+	}
+
 	return writeStatus(out, status)
 }
 

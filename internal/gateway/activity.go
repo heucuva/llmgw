@@ -28,6 +28,7 @@ const (
 )
 
 var errInsufficientQuota = errors.New(quotaCode)
+var errResponsesInput = errors.New("provider rejected Responses input")
 
 type routeFailure struct {
 	error
@@ -81,7 +82,8 @@ func (failure providerFailure) insufficientQuota() bool {
 func parseProviderFailure(data []byte) providerFailure {
 	var envelope struct {
 		providerFailure
-		Error *providerFailure
+		Error    *providerFailure
+		Response struct{ Error *providerFailure }
 	}
 	if json.Unmarshal(data, &envelope) != nil {
 		return providerFailure{}
@@ -89,6 +91,10 @@ func parseProviderFailure(data []byte) providerFailure {
 
 	if envelope.Error != nil {
 		return *envelope.Error
+	}
+
+	if envelope.Type == "response.failed" && envelope.Response.Error != nil {
+		return *envelope.Response.Error
 	}
 
 	return envelope.providerFailure
@@ -102,6 +108,24 @@ func readProviderFailure(body io.Reader, limit int64) (providerFailure, io.Reade
 	}
 
 	return parseProviderFailure(data), replay
+}
+
+func readStreamFailure(body io.Reader, limit int64) (providerFailure, io.Reader) {
+	var prefix bytes.Buffer
+	reader := io.TeeReader(io.LimitReader(body, limit), &prefix)
+	var failure providerFailure
+	for event, err := range sse.Read(reader, &sse.ReadConfig{MaxEventSize: int(limit)}) {
+		if err != nil || event.Data == "[DONE]" {
+			break
+		}
+
+		failure = parseProviderFailure([]byte(event.Data))
+		if failure.Type != "response.created" && failure.Type != "response.in_progress" {
+			break
+		}
+	}
+
+	return failure, io.MultiReader(&prefix, body)
 }
 
 func upstreamRequestCause(err error) string {
@@ -165,6 +189,9 @@ func (worker Endpoint) upstreamFailure(api string, response *http.Response, caus
 
 	if response.StatusCode == http.StatusPaymentRequired || failure.insufficientQuota() {
 		cause = errInsufficientQuota
+	} else if api == ResponsesAPI && response.StatusCode == http.StatusBadRequest && failure.Type == "invalid_request_error" &&
+		failure.code() == "invalid_union" && failure.Param == "input" {
+		cause = errResponsesInput
 	}
 
 	return worker.failure(cause, reason)
@@ -200,6 +227,7 @@ type requestLog struct {
 	classifyInput  string
 	classifyError  string
 	plannerError   string
+	quotaFailed    bool
 	recovery       string
 	deliveryID     string
 	lastDenial     toolDenial
@@ -632,6 +660,7 @@ func (activity *requestLog) observe(data []byte, pending *bool) {
 	if event.Type == "response.failed" || event.Type == "response.incomplete" || event.Type == "error" ||
 		(event.Error != nil && string(event.Error) != "null") {
 		activity.stage = "stream_error"
+		activity.quotaFailed = activity.quotaFailed || parseProviderFailure(data).insufficientQuota()
 	}
 
 	if event.Usage != nil {

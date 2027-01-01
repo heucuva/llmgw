@@ -1083,6 +1083,297 @@ func TestManagedClassifierMembership(t *testing.T) {
 	}
 }
 
+func TestSetupWeb(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wizard.yaml")
+	for _, existing := range []bool{false, true} {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		opened := make(chan string, 1)
+		application := &app{openBrowser: func(address string) error {
+			opened <- address
+			return errors.New("no browser")
+		}}
+		var output strings.Builder
+		root := application.root()
+		root.SetOut(&output)
+		root.SetErr(&output)
+		root.SetArgs([]string{"-c", path, "setup", "--web"})
+		done := make(chan error, 1)
+		go func() { done <- root.ExecuteContext(ctx) }()
+
+		var address string
+		select {
+		case address = <-opened:
+		case err := <-done:
+			t.Fatalf("setup exited before opening the browser: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+
+		base, key, ok := strings.Cut(address, "#")
+		if !ok || key == "" || !strings.HasPrefix(base, "http://127.0.0.1:") {
+			t.Fatal("expected a private loopback URL")
+		}
+
+		var version string
+		request := func(method, route, body, token string, status int) string {
+			t.Helper()
+			req, err := http.NewRequestWithContext(ctx, method, base+route, strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("If-Match", version)
+			response, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			defer response.Body.Close()
+			data, err := io.ReadAll(response.Body)
+			if err != nil || response.StatusCode != status {
+				t.Fatalf("%s returned %d: %s (%v)", route, response.StatusCode, data, err)
+			}
+
+			version = response.Header.Get("ETag")
+			return string(data)
+		}
+		page := request("GET", "", "", "", http.StatusOK)
+		if !strings.Contains(page, "/wizard.js") || strings.Contains(page, "/app.js") {
+			t.Fatal("expected only the setup interface")
+		}
+
+		theme := strings.Index(page, `src="/theme.js"`)
+		if theme < 0 || theme > strings.Index(page, `href="/style.css"`) || !strings.Contains(page, `id="theme"`) {
+			t.Fatal("setup must apply the theme before loading styles and offer the theme selector")
+		}
+
+		request("GET", "theme.js", "", "", http.StatusOK)
+		request("GET", "vendor.js", "", "", http.StatusOK)
+		request("GET", "api/profile", "", key, http.StatusNotFound)
+		request("POST", "api/setup", "{}", "wrong", http.StatusUnauthorized)
+		first := request("POST", "api/setup", "{}", key, http.StatusOK)
+		if existing {
+			if !strings.Contains(first, `"id":"action"`) {
+				t.Fatal("missing existing profile choices")
+			}
+
+			request("POST", "api/setup", `{"cancel":true}`, key, http.StatusOK)
+		} else {
+			if !strings.Contains(first, `"id":"mode"`) {
+				t.Fatal("missing quick/full selection")
+			}
+
+			const confirmed = `{"answers":[{"id":"mode","value":"quick"},{"id":"source","value":"keep"},{"id":"mapping","value":"speed"},{"id":"confirm","value":"yes"}`
+			format := request("POST", "api/setup", confirmed+`]}`, key, http.StatusOK)
+			if !strings.Contains(format, `"id":"format"`) || !strings.Contains(format, `"default":"yaml"`) {
+				t.Fatal("expected a YAML-first format choice before saving")
+			}
+
+			request("POST", "api/setup", confirmed+`,{"id":"format","value":"yaml"}]}`, key, http.StatusOK)
+		}
+
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+
+		if !strings.Contains(output.String(), address) || existing != strings.Contains(output.String(), "Setup canceled") {
+			t.Fatal("missing fallback URL or incorrect setup outcome")
+		}
+
+		config, err := gateway.Load(path)
+		if err != nil || config.Pool("standard").Strategy != "fastest" {
+			t.Fatalf("expected the saved mapping: %v", err)
+		}
+	}
+}
+
+func TestSetupProfileFormat(t *testing.T) {
+	dir := t.TempDir()
+	yamlPath := filepath.Join(dir, "config.yaml")
+	jsonPath := filepath.Join(dir, "config.json")
+	run := func(want, input string) (string, error) {
+		t.Helper()
+		path, err := defaultProfile(dir)
+		if err != nil || path != want {
+			t.Fatalf("expected to discover %s, got %s: %v", want, path, err)
+		}
+
+		var out strings.Builder
+		root := newRoot()
+		root.SetIn(strings.NewReader(input))
+		root.SetOut(&out)
+		root.SetArgs([]string{"-c", path, "setup"})
+		err = root.Execute()
+		return out.String(), err
+	}
+	const confirmed = "quick\nkeep\ncost\nyes\n"
+	if text, err := run(yamlPath, confirmed); err != nil || !strings.Contains(text, "canceled") {
+		t.Fatalf("EOF at the format choice must cancel: %s (%v)", text, err)
+	}
+
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatal("saved before the format choice")
+	}
+
+	if text, err := run(yamlPath, confirmed+"json\n"); err != nil || !strings.Contains(text, "Configuration: "+jsonPath) {
+		t.Fatalf("expected JSON output: %s (%v)", text, err)
+	}
+
+	if text, err := run(jsonPath, "edit\nquick\nkeep\nkeep\nyes\n\n"); err != nil || !strings.Contains(text, "[existing]") {
+		t.Fatalf("edit should default to existing format: %s (%v)", text, err)
+	}
+
+	original, err := os.ReadFile(jsonPath)
+	if err != nil || !json.Valid(original) {
+		t.Fatalf("expected the original JSON profile: %v", err)
+	}
+
+	if text, err := run(jsonPath, "repair\nyes\nyaml\n"); err != nil || !strings.Contains(text, "Configuration: "+yamlPath) {
+		t.Fatalf("expected migration to YAML: %s (%v)", text, err)
+	}
+
+	data, err := os.ReadFile(yamlPath)
+	if err != nil || json.Valid(data) || !strings.Contains(string(data), "listen:") {
+		t.Fatalf("expected YAML output: %v", err)
+	}
+
+	if _, err := os.Stat(jsonPath); !os.IsNotExist(err) {
+		t.Fatal("old JSON file still active after migration")
+	}
+
+	if err := os.WriteFile(jsonPath, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := run(yamlPath, "repair\nyes\njson\n"); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("expected destination collision: %v", err)
+	}
+
+	for path, want := range map[string][]byte{yamlPath: data, jsonPath: original} {
+		if got, err := os.ReadFile(path); err != nil || !slices.Equal(got, want) {
+			t.Fatalf("collision changed %s: %v", path, err)
+		}
+	}
+}
+
+func TestGuidedSetup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	run := func(input string) string {
+		t.Helper()
+		var out strings.Builder
+		root := newRoot()
+		root.SetIn(strings.NewReader(input))
+		root.SetOut(&out)
+		root.SetArgs([]string{"-c", path, "setup"})
+		if err := root.Execute(); err != nil {
+			t.Fatal(err)
+		}
+
+		return out.String()
+	}
+	text := run("quick\nkeep\ncost\n")
+	if !strings.Contains(text, "standard -> local (qwen2.5:3b)") || !strings.Contains(text, "Save configuration?") {
+		t.Fatal("expected a readable pool assignment and confirmation in the terminal review")
+	}
+
+	if !strings.Contains(text, "canceled") {
+		t.Fatal("EOF must not confirm a write")
+	}
+
+	if text := run("quick\nopenai\n\n\n\n\n/cancel\n"); !strings.Contains(text, "openai: https://api.openai.com/v1") {
+		t.Fatal("expected the remote model and endpoint before routing approval")
+	}
+
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("setup wrote a partial profile")
+	}
+
+	if text := run("1\nkeep\n3\nyes\n\n"); !strings.Contains(text, "[quick-new]") {
+		t.Fatal("missing quick setup flow")
+	}
+
+	var out strings.Builder
+	chat := &conversation{status: &out}
+	root := newRoot()
+	if err := root.PersistentFlags().Set("config", path); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, step := range []struct {
+		command string
+		shown   bool
+	}{{"", false}, {"/workflows unhide setup", true}, {"/workflows hide setup", false}} {
+		if step.command != "" {
+			if err := chat.runCommand(root, step.command); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		out.Reset()
+		if err := chat.runCommand(root, "/workflows list"); err != nil {
+			t.Fatal(err)
+		}
+
+		if strings.Contains(out.String(), `"setup"`) != step.shown {
+			t.Fatalf("unexpected setup visibility after %q", step.command)
+		}
+	}
+
+	root.SetIn(strings.NewReader("repair\nyes\n\n"))
+	if err := chat.runCommand(root, "/setup"); err != nil || !strings.Contains(out.String(), "[repair]") {
+		t.Fatalf("interactive setup: %v", err)
+	}
+
+	config, err := gateway.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	config.APIKeys = &apikey.Config{Vault: path + ".vault", UnlockFile: path + ".unlock"}
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	const repair = "repair\nyes\n\n"
+	if text := run(repair); strings.Count(text, "llmgw_") != 1 || !strings.Contains(text, "Listener key setup (shown once): llmgw_") {
+		t.Fatal("guided setup must print the newly issued listener key once")
+	}
+
+	if strings.Contains(run(repair), "llmgw_") {
+		t.Fatal("guided setup must not issue another key when an active key exists")
+	}
+}
+
+func TestSetupMultilinePools(t *testing.T) {
+	const pools = `---
+pools:
+  - name: classification
+    members: [{model: classifier}]
+  - name: standard
+    capacity: 2
+    members:
+      - model: local
+...
+yes
+
+`
+	path := filepath.Join(t.TempDir(), "profile.yaml")
+	root := newRoot()
+	root.SetArgs([]string{"setup", "-c", path})
+	root.SetOut(io.Discard)
+	root.SetIn(strings.NewReader("full\nkeep\n" + strings.Repeat("\n", 11) + "cost\n" + pools))
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+
+	config, err := gateway.Load(path)
+	if err != nil || config.Pool("standard").Capacity != 2 {
+		t.Fatalf("expected multiline pool settings to survive confirmation and save: %v", err)
+	}
+}
+
 func TestSetupPlanner(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "profile.yaml")

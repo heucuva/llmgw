@@ -238,6 +238,12 @@
 
     <section id="administration" hidden>
       <div class="heading"><h1>Administration</h1><span class="muted mono profile-name"></span></div>
+      <form id="admin-command" class="server-controls" autocomplete="off">
+        <label for="command-line">Console command</label>
+        <input id="command-line" class="mono" placeholder="/command" required spellcheck="false">
+        <button>Run</button>
+        <span id="command-result" role="status"></span>
+      </form>
       <div class="server-controls">
         <div><h2>Gateway server</h2><p id="server-state" role="status"></p></div>
         <div class="actions">
@@ -266,6 +272,10 @@
           <button id="local-tab" aria-pressed="false" hidden><i data-lucide="shield-check"></i>Local commands</button>
         </div>
         <span class="mono" id="workflow-dir" hidden></span><span class="muted" id="workflow-storage" hidden></span>
+      </div>
+      <div class="server-controls" id="setup-workflow" hidden>
+        <div><h2>Setup</h2><p class="muted">System workflow &middot; Disabled outside an explicit run</p></div>
+        <button id="run-setup">Run setup</button>
       </div>
       <div class="workflow-layout" id="inference-panel">
         <div class="flow-library">

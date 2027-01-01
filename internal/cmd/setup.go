@@ -1,15 +1,22 @@
 package cmd
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
+	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/heucuva/llmgw/internal/adminauth"
 	"github.com/heucuva/llmgw/internal/codec"
 	"github.com/heucuva/llmgw/internal/gateway"
+	"github.com/heucuva/llmgw/internal/workflow/setup"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 func (application *app) setup() *cobra.Command {
@@ -19,215 +26,255 @@ func (application *app) setup() *cobra.Command {
 	var listen, classifierURL, classifierModel, workerModel, escalation, classification string
 	var modelTemplates string
 	var definitions, models, pools, remove, removePools []string
-	var allowRemote, pull, explicitDefaults bool
+	var allowRemote, pull, explicitDefaults, nonInteractive, web bool
 	cmd := &cobra.Command{
 		Use:   "setup",
-		Short: "Initialize or update the gateway configuration",
+		Short: "Run guided gateway setup (configuration flags select scripted setup)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			config, err := gateway.Load(application.path)
-			if errors.Is(err, os.ErrNotExist) && output == "" {
-				config = gateway.DefaultConfig()
-			} else if err != nil {
-				return err
-			}
-
-			previous := config.Admin
-			if err := authorizeAdmin(cmd, config); err != nil {
-				return err
-			}
-
 			flags := cmd.Flags()
-			if flags.Changed("admin") {
-				var settings adminauth.Config
-				if err := codec.Decode([]byte(adminSettings), &settings); err != nil {
-					return fmt.Errorf("--admin: %w", err)
+			configure := func(config *gateway.Config) error {
+				if flags.Changed("admin") {
+					var settings adminauth.Config
+					if err := codec.Decode([]byte(adminSettings), &settings); err != nil {
+						return fmt.Errorf("--admin: %w", err)
+					}
+
+					config.Admin = &settings
 				}
 
-				config.Admin = &settings
-			}
-
-			if flags.Changed("listen") {
-				config.Listen = listen
-			}
-
-			if flags.Changed("allow-remote") {
-				config.AllowRemote = allowRemote
-			}
-
-			if flags.Changed("explicit-defaults") {
-				config.ExplicitDefaults = explicitDefaults
-			}
-
-			if flags.Changed("runtime") {
-				if err := codec.Decode([]byte(runtimeSettings), &config.Runtime); err != nil {
-					return fmt.Errorf("--runtime: %w", err)
-				}
-			}
-
-			if flags.Changed("costs") {
-				var policy gateway.CostPolicy
-				if err := codec.Decode([]byte(costs), &policy); err != nil {
-					return fmt.Errorf("--costs: %w", err)
+				if flags.Changed("listen") {
+					config.Listen = listen
 				}
 
-				config.Costs = policy
+				if flags.Changed("allow-remote") {
+					config.AllowRemote = allowRemote
+				}
+
+				if flags.Changed("explicit-defaults") {
+					config.ExplicitDefaults = explicitDefaults
+				}
+
+				if flags.Changed("runtime") {
+					if err := codec.Decode([]byte(runtimeSettings), &config.Runtime); err != nil {
+						return fmt.Errorf("--runtime: %w", err)
+					}
+				}
+
+				if flags.Changed("costs") {
+					var policy gateway.CostPolicy
+					if err := codec.Decode([]byte(costs), &policy); err != nil {
+						return fmt.Errorf("--costs: %w", err)
+					}
+
+					config.Costs = policy
+				}
+
+				if flags.Changed("planner") {
+					if err := codec.Decode([]byte(planner), &config.Planner); err != nil {
+						return fmt.Errorf("--planner: %w", err)
+					}
+				}
+
+				if flags.Changed("reasoning-watchdog") {
+					if err := codec.Decode([]byte(watchdog), &config.Watchdog); err != nil {
+						return fmt.Errorf("--reasoning-watchdog: %w", err)
+					}
+				}
+
+				if flags.Changed("read-loop") {
+					if err := codec.Decode([]byte(readLoop), &config.ReadLoop); err != nil {
+						return fmt.Errorf("--read-loop: %w", err)
+					}
+				}
+
+				if flags.Changed("planner-cache") {
+					if err := codec.Decode([]byte(plannerCache), &config.PlannerCache); err != nil {
+						return fmt.Errorf("--planner-cache: %w", err)
+					}
+				}
+
+				if flags.Changed("classification") {
+					var policy gateway.ClassificationPolicy
+					if err := codec.Decode([]byte(classification), &policy); err != nil {
+						return fmt.Errorf("--classification: %w", err)
+					}
+
+					config.Classification = policy
+				}
+
+				if flags.Changed("escalation") {
+					var policy gateway.EscalationPolicy
+					if err := codec.Decode([]byte(escalation), &policy); err != nil {
+						return fmt.Errorf("--escalation: %w", err)
+					}
+
+					if policy.Cooldown <= 0 {
+						return errors.New("--escalation requires a positive cooldown")
+					}
+
+					group := config.Pool("exceptional")
+					group.Defaults.Cooldown, group.Defaults.Schedule = policy.Cooldown, policy.Schedule
+					group.Strategy = policy.Strategy
+				}
+
+				for _, name := range remove {
+					config.RemoveModel(name)
+				}
+
+				for _, definition := range definitions {
+					var endpoint gateway.Endpoint
+					if err := codec.Decode([]byte(definition), &endpoint); err != nil {
+						return fmt.Errorf("--endpoint: %w", err)
+					}
+
+					if err := config.SetEndpoint(endpoint); err != nil {
+						return fmt.Errorf("--endpoint: %w", err)
+					}
+				}
+
+				if flags.Changed("model-templates") || len(models) > 0 {
+					var templates []byte
+					if flags.Changed("model-templates") {
+						templates = []byte(modelTemplates)
+					}
+
+					if err := config.UpdateModels(templates, models); err != nil {
+						return err
+					}
+				}
+
+				config.Pools = slices.DeleteFunc(config.Pools, func(group gateway.PoolConfig) bool {
+					return slices.Contains(removePools, group.Name)
+				})
+				for _, definition := range pools {
+					var group gateway.PoolConfig
+					if err := codec.Decode([]byte(definition), &group); err != nil {
+						return fmt.Errorf("--pool: %w", err)
+					}
+
+					if current := config.Pool(group.Name); current != nil {
+						*current = group
+					} else {
+						config.Pools = append(config.Pools, group)
+					}
+				}
+
+				*config = config.WithPools()
+				classifiers := config.Pool("classification").Members
+				if flags.Changed("classifier-url") || flags.Changed("classifier-model") {
+					if len(classifiers) != 1 {
+						return errors.New("expected one classifier; use --model and --pool to configure the classification pool")
+					}
+
+					classifier := config.Model(classifiers[0].Model)
+					if classifier == nil {
+						return errors.New("classification pool references an unknown model")
+					}
+
+					if flags.Changed("classifier-url") {
+						classifier.BaseURL = classifierURL
+						classifier.NPU = nil
+					}
+
+					if flags.Changed("classifier-model") {
+						classifier.Model = classifierModel
+					}
+				}
+
+				if flags.Changed("worker-model") {
+					worker := config.Model(gateway.DefaultName)
+					if worker == nil || slices.ContainsFunc(classifiers, func(member gateway.Member) bool { return member.Model == gateway.DefaultName }) {
+						return errors.New("--worker-model requires an endpoint named local")
+					}
+
+					worker.Model = workerModel
+				}
+
+				return nil
 			}
 
-			if flags.Changed("planner") {
-				if err := codec.Decode([]byte(planner), &config.Planner); err != nil {
-					return fmt.Errorf("--planner: %w", err)
-				}
+			options := setup.Options{
+				Path: application.path, Output: output,
+				Authorize: func(config gateway.Config, _ []byte) error { return authorizeAdmin(cmd, config) },
+				Ask:       setupPrompt(cmd, application.path),
+				ReadPassphrase: func(create bool) ([]byte, error) {
+					cmd.PrintErrln("Listener vault:")
+					return readPassphrase(cmd, create)
+				},
+				BeforeSave: func(previous, config gateway.Config) error {
+					if pull {
+						if err := application.pullModels(cmd.Context(), config, cmd.ErrOrStderr()); err != nil {
+							return err
+						}
+					}
+
+					if flags.Changed("admin") || rotateAdmin || !reflect.DeepEqual(previous.Admin, config.Admin) {
+						return setupAdmin(cmd, previous.Admin, config.Admin, rotateAdmin)
+					}
+
+					return nil
+				},
 			}
 
-			if flags.Changed("reasoning-watchdog") {
-				if err := codec.Decode([]byte(watchdog), &config.Watchdog); err != nil {
-					return fmt.Errorf("--reasoning-watchdog: %w", err)
+			cmd.LocalFlags().VisitAll(func(flag *pflag.Flag) {
+				if flag.Changed && flag.Name != "web" && (flag.Name != "non-interactive" || nonInteractive) {
+					options.Configure = configure
 				}
-			}
-
-			if flags.Changed("read-loop") {
-				if err := codec.Decode([]byte(readLoop), &config.ReadLoop); err != nil {
-					return fmt.Errorf("--read-loop: %w", err)
-				}
-			}
-
-			if flags.Changed("planner-cache") {
-				if err := codec.Decode([]byte(plannerCache), &config.PlannerCache); err != nil {
-					return fmt.Errorf("--planner-cache: %w", err)
-				}
-			}
-
-			if flags.Changed("classification") {
-				var policy gateway.ClassificationPolicy
-				if err := codec.Decode([]byte(classification), &policy); err != nil {
-					return fmt.Errorf("--classification: %w", err)
-				}
-
-				config.Classification = policy
-			}
-
-			if flags.Changed("escalation") {
-				var policy gateway.EscalationPolicy
-				if err := codec.Decode([]byte(escalation), &policy); err != nil {
-					return fmt.Errorf("--escalation: %w", err)
-				}
-
-				if policy.Cooldown <= 0 {
-					return errors.New("--escalation requires a positive cooldown")
-				}
-
-				group := config.Pool("exceptional")
-				group.Defaults.Cooldown, group.Defaults.Schedule = policy.Cooldown, policy.Schedule
-				group.Strategy = policy.Strategy
-			}
-
-			for _, name := range remove {
-				config.RemoveModel(name)
-			}
-
-			for _, definition := range definitions {
-				var endpoint gateway.Endpoint
-				if err := codec.Decode([]byte(definition), &endpoint); err != nil {
-					return fmt.Errorf("--endpoint: %w", err)
-				}
-
-				if err := config.SetEndpoint(endpoint); err != nil {
-					return fmt.Errorf("--endpoint: %w", err)
-				}
-			}
-
-			if flags.Changed("model-templates") || len(models) > 0 {
-				var templates []byte
-				if flags.Changed("model-templates") {
-					templates = []byte(modelTemplates)
-				}
-
-				if err := config.UpdateModels(templates, models); err != nil {
-					return err
-				}
-			}
-
-			config.Pools = slices.DeleteFunc(config.Pools, func(group gateway.PoolConfig) bool {
-				return slices.Contains(removePools, group.Name)
 			})
-			for _, definition := range pools {
-				var group gateway.PoolConfig
-				if err := codec.Decode([]byte(definition), &group); err != nil {
-					return fmt.Errorf("--pool: %w", err)
+
+			var result setup.Result
+			var err error
+			if web {
+				if options.Configure != nil {
+					return errors.New("--web is interactive; omit --non-interactive and scripted setup flags")
 				}
 
-				if current := config.Pool(group.Name); current != nil {
-					*current = group
-				} else {
-					config.Pools = append(config.Pools, group)
-				}
+				result, err = application.webSetup(cmd, options)
+			} else {
+				result, err = setup.Run(cmd.Context(), options)
 			}
 
-			config = config.WithPools()
-			classifiers := config.Pool("classification").Members
-			if flags.Changed("classifier-url") || flags.Changed("classifier-model") {
-				if len(classifiers) != 1 {
-					return errors.New("expected one classifier; use --model and --pool to configure the classification pool")
-				}
-
-				classifier := config.Model(classifiers[0].Model)
-				if classifier == nil {
-					return errors.New("classification pool references an unknown model")
-				}
-
-				if flags.Changed("classifier-url") {
-					classifier.BaseURL = classifierURL
-					classifier.NPU = nil
-				}
-
-				if flags.Changed("classifier-model") {
-					classifier.Model = classifierModel
-				}
+			if errors.Is(err, setup.ErrCanceled) {
+				cmd.Println("Setup canceled. Profile unchanged.")
+				return nil
 			}
 
-			if flags.Changed("worker-model") {
-				worker := config.Model(gateway.DefaultName)
-				if worker == nil || slices.ContainsFunc(classifiers, func(member gateway.Member) bool { return member.Model == gateway.DefaultName }) {
-					return errors.New("--worker-model requires an endpoint named local")
-				}
-
-				worker.Model = workerModel
-			}
-
-			if err := config.Validate(); err != nil {
+			if err != nil {
 				return err
 			}
 
-			if pull {
-				if err := application.pullModels(cmd.Context(), config, cmd.ErrOrStderr()); err != nil {
+			if len(result.ListenerKey) != 0 {
+				defer clear(result.ListenerKey)
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Listener key %s (shown once): %s\n",
+					result.KeyName,
+					result.ListenerKey); err != nil {
 					return err
 				}
 			}
 
-			if flags.Changed("admin") || rotateAdmin {
-				if err := setupAdmin(cmd, previous, config.Admin, rotateAdmin); err != nil {
-					return err
-				}
-			}
-
-			destination, save := application.path, config.Save
-			if output != "" {
-				destination, save = output, config.SaveNew
-			}
-
-			if err := save(destination); err != nil {
-				return err
+			if result.Backup != "" {
+				cmd.Println("Backup:", result.Backup)
 			}
 
 			fmt.Fprintf(cmd.OutOrStdout(), "Configuration: %s\nAPI: http://%s/v1\nRemote routing: %t\n",
-				destination,
-				config.Listen,
-				config.AllowRemote)
+				result.Destination,
+				result.Config.Listen,
+				result.Config.AllowRemote)
+			if len(result.MissingEnvs) != 0 {
+				cmd.Println("Missing provider variables before serving:", strings.Join(result.MissingEnvs, ", "))
+			}
+
+			if application.chat != nil && output == "" && application.path != result.Destination {
+				cmd.Println("Profile filename changed. Restart the CLI with the new profile.")
+			}
+
 			return nil
 		},
 	}
 	flags := cmd.Flags()
+	flags.BoolVar(&web, "web", false, "open a temporary, wizard-only setup page in your default browser")
+	flags.BoolVar(&nonInteractive, "non-interactive", false, "use the scripted workflow with current settings or new defaults")
 	flags.StringVar(&adminSettings, "admin", "", "replace administration policy (JSON); initialize a new dedicated vault if selected")
 	flags.BoolVar(&rotateAdmin, "rotate-admin-key", false, "replace the generated admin key and print it once")
 	flags.StringVar(&output, "output", "", "convert an existing profile to a new .json, .yaml or .yml file")
@@ -255,4 +302,148 @@ func (application *app) setup() *cobra.Command {
 	cmd.MarkFlagsMutuallyExclusive("output", "pull")
 	cmd.MarkFlagsMutuallyExclusive("admin", "rotate-admin-key", "output")
 	return cmd
+}
+
+func printSetupReview(out io.Writer, review *setup.Review) {
+	fmt.Fprintf(out, "Profile checks passed (offline). Listener: %s; remote routing: %t.\n",
+		review.Listen,
+		review.AllowRemote)
+	if review.RequireKeys {
+		fmt.Fprintln(out, "Saving prepares the listener vault and issues a key if none is active.")
+		if review.Passphrase {
+			fmt.Fprintln(out, "Enter the listener vault passphrase in this terminal when prompted.")
+		}
+	} else {
+		fmt.Fprintln(out, "Listener access: all local clients (no API key).")
+	}
+
+	if review.AdminMode != "" {
+		fmt.Fprintf(out, "Administration: %s, web console: %t.\n", review.AdminMode, review.Web)
+	}
+
+	if len(review.MissingEnvs) > 0 {
+		fmt.Fprintln(out, "Set missing provider variables before serving:", strings.Join(review.MissingEnvs, ", "))
+	}
+
+	for _, note := range review.Notes {
+		fmt.Fprintln(out, note)
+	}
+
+	for _, pool := range review.Pools {
+		var names []string
+		for _, member := range pool.Members {
+			names = append(names, member.Name+" ("+member.Model+")")
+		}
+
+		fmt.Fprintf(out, "%s -> %s\n", pool.Name, strings.Join(names, ", "))
+		if len(pool.Tasks) != 0 {
+			fmt.Fprintln(out, "  Tasks:", strings.Join(pool.Tasks, ", "))
+		}
+	}
+
+	if review.Backup {
+		fmt.Fprint(out, "A verified backup will be kept before replacing this profile. ")
+	}
+}
+
+func setupPrompt(cmd *cobra.Command, path string) func(setup.Prompt) (string, error) {
+	input := bufio.NewReader(cmd.InOrStdin())
+	var catalog string
+	return func(prompt setup.Prompt) (string, error) {
+		if err := cmd.Context().Err(); err != nil {
+			return "", err
+		}
+
+		if prompt.ID == "source" {
+			for _, name := range []string{"models.json", "models.yaml", "models.yml"} {
+				candidate := filepath.Join(filepath.Dir(path), name)
+				if info, err := os.Lstat(candidate); err == nil && info.Mode().IsRegular() && candidate != path {
+					catalog = candidate
+					prompt.Title += "\nModel file found: " + catalog + " (choose import to use it)"
+					break
+				}
+			}
+		}
+
+		if prompt.ID == "file" {
+			prompt.Default = catalog
+		}
+
+		fmt.Fprintf(cmd.OutOrStdout(), "\n[%s] ", prompt.Flow)
+		if prompt.Review != nil {
+			printSetupReview(cmd.OutOrStdout(), prompt.Review)
+		}
+
+		fmt.Fprintln(cmd.OutOrStdout(), prompt.Title)
+		for _, destination := range prompt.Destinations {
+			fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", destination.Name, destination.Endpoint)
+		}
+
+		if prompt.Multiline {
+			fmt.Fprintln(cmd.OutOrStdout(), "For multiple lines, start with --- and end with ... on separate lines.")
+		}
+
+		for index, option := range prompt.ChoiceButtons {
+			fmt.Fprintf(cmd.OutOrStdout(), "  %d. %s: %s\n",
+				index+1,
+				option.Value,
+				option.Description)
+		}
+
+		if prompt.Default != "" {
+			fmt.Fprintf(cmd.OutOrStdout(), "[%s] ", prompt.Default)
+		}
+
+		readLine := func() (string, error) {
+			line, err := input.ReadString('\n')
+			if err == io.EOF && line == "" || strings.TrimSpace(line) == "/cancel" {
+				return "", setup.ErrCanceled
+			}
+
+			if err != nil && err != io.EOF {
+				return "", err
+			}
+
+			return line, nil
+		}
+
+		fmt.Fprint(cmd.OutOrStdout(), "> ")
+		line, err := readLine()
+		if err != nil {
+			return "", err
+		}
+
+		value := strings.TrimSpace(line)
+		if prompt.Multiline && (value == "---" || value == "pools:" || strings.HasPrefix(value, "- ")) {
+			var block strings.Builder
+			if value != "---" {
+				block.WriteString(line)
+				fmt.Fprintln(cmd.OutOrStdout(), "End with ... on a separate line.")
+			}
+
+			for {
+				line, err := readLine()
+				if err != nil {
+					return "", err
+				}
+
+				if strings.TrimSpace(line) == "..." {
+					return block.String(), nil
+				}
+
+				block.WriteString(line)
+			}
+		}
+
+		if prompt.ID == "file" {
+			if value == "" {
+				value = prompt.Default
+			}
+
+			data, err := os.ReadFile(strings.Trim(value, `"'`))
+			return string(data), err
+		}
+
+		return value, nil
+	}
 }

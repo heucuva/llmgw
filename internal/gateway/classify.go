@@ -335,7 +335,7 @@ func decisionFormat[Name ~string](name, field string, labels []Name) decisionSch
 	return schema
 }
 
-func (judge JudgePolicy) approve(ctx context.Context, worker Endpoint, text string, limits ClassifierLimits, stats *statistics) bool {
+func (judge JudgePolicy) approve(ctx context.Context, worker Endpoint, text string, limits ClassifierLimits, stats *statistics) (bool, error) {
 	messages := []map[string]string{{"role": "system", "content": judge.Prompt}}
 	for _, example := range judge.Examples {
 		decision, _ := json.Marshal(map[string]string{"solver": example.Solver})
@@ -347,7 +347,8 @@ func (judge JudgePolicy) approve(ctx context.Context, worker Endpoint, text stri
 	messages = append(messages, map[string]string{"role": "user", "content": text})
 	format := decisionFormat("solver", "solver", []string{judge.Ordinary, judge.Specialist})
 	var result struct{ Solver string }
-	return worker.classifierResult(ctx, messages, format, &result, limits, stats, nil) == nil && result.Solver == judge.Specialist
+	err := worker.classifierResult(ctx, messages, format, &result, limits, stats, nil)
+	return err == nil && result.Solver == judge.Specialist, err
 }
 
 func (worker Endpoint) classifierResult(ctx context.Context, messages []map[string]string, schema decisionSchema, result any, limits ClassifierLimits, stats *statistics, activity *requestLog) error {

@@ -52,7 +52,7 @@ terminal, then run `serve` in one and `cli` in the other. Replace the example
 profile path with your own; the default Windows profile is shown here:
 
 ```powershell
-$pool = Join-Path $env:APPDATA 'llmgw\config.json'
+$pool = Join-Path $env:APPDATA 'llmgw\config.yaml'
 $bin = (Resolve-Path '.\build\out\bin\Release').Path
 .\llmgw.exe --config $pool serve --request-usage --classifier-npu xdna1 --npu-bin $bin
 .\llmgw.exe --config $pool cli --classifier-npu xdna1 --npu-bin $bin

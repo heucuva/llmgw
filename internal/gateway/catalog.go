@@ -22,6 +22,21 @@ func builtinWorkflows() map[string]WorkflowDefinition {
 	}
 }
 
+// SuggestedWorkflows includes optional built-in routes before enrollment
+// filters out pools that setup has not created yet.
+func (config Config) SuggestedWorkflows() map[string]WorkflowDefinition {
+	definitions := builtinWorkflows()
+	for name, definition := range config.Workflows {
+		if definition.Disabled || definition.Deleted {
+			delete(definitions, name)
+		} else {
+			definitions[name] = definition
+		}
+	}
+
+	return definitions
+}
+
 func (config Config) enrolledBuiltins() map[string]WorkflowDefinition {
 	if config.Endpoints != nil {
 		config = config.WithPools()

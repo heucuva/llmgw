@@ -26,7 +26,7 @@ func (application *app) workflowCommands(root *cobra.Command) {
 		cmd := &cobra.Command{Use: use, Short: short, Args: check}
 		cmd.RunE = func(cmd *cobra.Command, args []string) error {
 			options.Profile = application.path
-			return runWorkflowCommand(cmd, args, options)
+			return runWorkflowCommand(cmd, args, options, application.chat != nil && application.chat.showSetup)
 		}
 
 		workflowFlags(cmd, &options)
@@ -64,7 +64,7 @@ func (application *app) workflowCommands(root *cobra.Command) {
 		&cobra.Command{Use: "list", Args: cobra.NoArgs, Short: "List saved runs", RunE: runs.RunE})
 }
 
-func runWorkflowCommand(cmd *cobra.Command, args []string, options workflow.Options) error {
+func runWorkflowCommand(cmd *cobra.Command, args []string, options workflow.Options, showSetup bool) error {
 	format, _ := cmd.Flags().GetString("output")
 	if format != "console" && format != "json" && format != "quiet" {
 		return errors.New("expected --output console, json or quiet")
@@ -185,6 +185,10 @@ func runWorkflowCommand(cmd *cobra.Command, args []string, options workflow.Opti
 	switch cmd.Name() {
 	case "workflows":
 		names := runner.Names()
+		if showSetup {
+			names = append(names, "setup (system, disabled)")
+		}
+
 		for _, entry := range config.WorkflowCatalog() {
 			if entry.Status != "deleted" {
 				names = append(names, entry.Name)

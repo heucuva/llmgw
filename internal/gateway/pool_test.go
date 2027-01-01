@@ -1197,6 +1197,48 @@ func TestPoolTimersAndStrategy(t *testing.T) {
 	}
 }
 
+func TestQuotaRetryPrefersCurrentPool(t *testing.T) {
+	config := DefaultConfig()
+	primary := *config.Model(DefaultName)
+	primary.Name = "primary"
+	backup := primary
+	backup.Name = "backup"
+	config.Models = append(config.Models, primary, backup)
+	config.Pool("simple").Classifications = []Workload{Simple, Standard}
+	config.Pool("simple").Priority = 10
+	group := config.Pool("standard")
+	group.Priority = 20
+	group.Members = []Member{{Model: primary.Name}, {Model: backup.Name}}
+	workers := newPool(config)
+	_, unblock, err := workers.acquire(Simple, ChatAPI, requirements{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	worker, release, err := workers.acquire(Standard, ChatAPI, requirements{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unblock()
+	workers.coolQuota(worker.Name)
+	release()
+	previous := reservation{worker: worker, facts: requestFacts{API: ChatAPI}, work: Standard}
+	needs := requirements{quotaRetry: &quotaRetry{rejected: map[string]bool{worker.Name: true}, overflow: true}}
+	next, err := workers.reselect(t.Context(), previous, needs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer next.release()
+	if next.worker.Pool != group.Name || next.worker.Name == worker.Name {
+		t.Fatalf("wanted backup in %s, got %s in %s",
+			group.Name,
+			next.worker.Name,
+			next.worker.Pool)
+	}
+}
+
 func TestCustomOverflow(t *testing.T) {
 	config := DefaultConfig()
 	config.Classification.Labels = map[Workload]Label{"research": {Description: "Compare evidence"}}
@@ -1233,6 +1275,21 @@ func TestCustomOverflow(t *testing.T) {
 	if _, _, err := workers.acquire("research", ChatAPI, requirements{taskID: [sha256.Size]byte{1}}); err != ErrBusy {
 		t.Fatal("custom classification bypassed the shared cooldown")
 	}
+
+	group.Classifications = []Workload{Complex}
+	workers = newPool(config)
+	workers.coolQuota(DefaultName)
+	if _, _, err := workers.acquire(Complex, ChatAPI, requirements{targetPool: "complex"}); err != errInsufficientQuota {
+		t.Fatalf("fixed stage escaped to a specialist after a quota failure: %v", err)
+	}
+
+	category := requirements{targetPool: "complex", categoryStep: &WorkflowStep{}}
+	worker, release, err = workers.acquire(Complex, ChatAPI, category)
+	if err != nil || !worker.Exceptional {
+		t.Fatalf("eligible quota-exhausted category did not overflow: %v", err)
+	}
+
+	release()
 }
 
 func TestRouting(t *testing.T) {

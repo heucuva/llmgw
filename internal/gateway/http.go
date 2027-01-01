@@ -538,7 +538,8 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	for attempt := 1; ; attempt++ {
+	attempt := 1
+	for {
 		activity.stage = "budget"
 		request, status, err := gateway.preflight(ctx, &selected, &needs, body, nil, &activity)
 		out.Header().Set(EndpointHeader, selected.worker.Name)
@@ -567,6 +568,15 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 			return
 		}
 
+		if errors.Is(stall, errInsufficientQuota) {
+			if err := gateway.retryQuota(ctx, &selected, &needs, &activity, stall); err != nil {
+				gateway.writeRouteError(&activity, http.StatusServiceUnavailable, err)
+				return
+			}
+
+			continue
+		}
+
 		next, status, err := gateway.afterStall(ctx, selected, attempt, stall, &needs, &activity)
 		if err == stall {
 			if err == errResponseLoop {
@@ -590,6 +600,7 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 		}
 
 		selected = next
+		attempt++
 	}
 }
 
@@ -727,7 +738,7 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 			return reservation{}, http.StatusRequestTimeout, ctx.Err()
 		}
 
-		if errors.Is(err, ErrBusy) {
+		if errors.Is(err, ErrBusy) || errors.Is(err, errInsufficientQuota) {
 			return reservation{}, http.StatusServiceUnavailable, err
 		}
 
@@ -736,6 +747,33 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 		}
 
 		activity.classifier = classifier.Name
+	}
+
+	var failed *quotaRetry
+	decide := func(run func() error) error {
+		for {
+			cause := run()
+			if !errors.Is(cause, errInsufficientQuota) {
+				return cause
+			}
+
+			gateway.workers.coolQuota(classifier.Name)
+			releaseClassifier()
+			if failed == nil {
+				failed = &quotaRetry{rejected: make(map[string]bool)}
+			}
+
+			failed.rejected[classifier.Name] = true
+			retry := requirements{retry: !classifier.IsClassifier(), quotaRetry: failed}
+			next, release, err := gateway.workers.acquireWorker(ctx, Classification, ChatAPI, queueFacts, retry)
+			if err != nil {
+				releaseClassifier = func() {}
+				return cause
+			}
+
+			classifier, releaseClassifier = next, release
+			activity.classifier = next.Name
+		}
 	}
 
 	routeTask := needs.category == "" && (gateway.workers.rules.category != nil || gateway.workers.policy.route.Enabled())
@@ -747,8 +785,13 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 		}
 	}
 
+	category := func() error {
+		result, err := gateway.workers.taskCategory(ctx, classifier, classifierInput.mode, &input, activity)
+		needs.category = result
+		return err
+	}
 	if routeTask && needs.categoryStep != nil && gateway.workers.rules.category != nil {
-		needs.category, err = gateway.workers.taskCategory(ctx, classifier, classifierInput.mode, &input, activity)
+		err = decide(category)
 		if pool := needs.categoryStep.CategoryPool(needs.category); pool != "" {
 			needs.targetPool, work = pool, Workload(pool)
 			activity.classifyInput = "category"
@@ -758,7 +801,12 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 	classify := err == nil && work == ""
 	if classify {
 		activity.classifyInput = classifierInput.mode
-		work, err = gateway.workers.classify(ctx, classifier, classifierInput, facts, activity)
+		workload := func() error {
+			result, err := gateway.workers.classify(ctx, classifier, classifierInput, facts, activity)
+			work = result
+			return err
+		}
+		err = decide(workload)
 		if (err == errClassifierContext || err == errClassifierLength || retryNPUDecision(err)) && ctx.Err() == nil {
 			releaseClassifier()
 			retryPool := gateway.workers.retry.Name
@@ -788,7 +836,7 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 
 			activity.classifier = classifier.Name
 			gateway.workers.notePrefill(classifier.Name, "", historyKey{})
-			work, err = gateway.workers.classify(ctx, classifier, classifierInput, facts, activity)
+			err = decide(workload)
 		}
 	}
 
@@ -796,7 +844,7 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 	if err == nil && routeTask {
 		input.Label = string(work)
 		if needs.category == "" {
-			needs.category, err = gateway.workers.taskCategory(ctx, classifier, classifierInput.mode, &input, activity)
+			err = decide(category)
 		}
 
 		if err == nil {
@@ -877,8 +925,11 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 	}
 
 	if api == ChatAPI && gateway.workers.exceptional != nil {
-		judge := classifierFacts{facts, classifier.Name, classifierInput.mode, "judge"}
-		if err := gateway.workers.evaluateEscalation(ctx, classifier, judge, body["messages"], task.user, work, needs); err != nil {
+		judge := func() error {
+			input := classifierFacts{facts, classifier.Name, classifierInput.mode, "judge"}
+			return gateway.workers.evaluateEscalation(ctx, classifier, input, body["messages"], task.user, work, needs)
+		}
+		if err := decide(judge); err != nil && !errors.Is(err, errInsufficientQuota) {
 			releaseClassifier()
 			return reservation{}, http.StatusInternalServerError, errors.New("exceptional routing rule failed")
 		}
@@ -923,6 +974,36 @@ func (gateway *router) reserveAnswer(ctx context.Context, body map[string]json.R
 	return selected, 0, nil
 }
 
+func (gateway *router) retryQuota(ctx context.Context, selected *reservation, needs *requirements, activity *requestLog, cause error) error {
+	previous := selected.worker.Name
+	if needs.quotaRetry == nil {
+		needs.quotaRetry = &quotaRetry{rejected: make(map[string]bool), overflow: !needs.planning || activity.component}
+	}
+
+	needs.quotaRetry.rejected[previous] = true
+	next, err := gateway.workers.reselect(ctx, *selected, *needs)
+	if err != nil {
+		if errors.Is(err, ErrUnsupported) || errors.Is(err, errInsufficientQuota) {
+			return cause
+		}
+
+		return err
+	}
+
+	if activity.logger != nil {
+		activity.printf("#%d quota_retry previous=%q pool=%q endpoint=%q",
+			activity.id,
+			previous,
+			next.worker.Pool,
+			next.worker.Name)
+	}
+
+	*selected = next
+	selected.limits = LoopLimits{}
+	needs.effort = next.worker.mappedEffort(next.facts.Effort)
+	return nil
+}
+
 func (gateway *router) forward(ctx context.Context, out http.ResponseWriter, request generationRequest, needs requirements, selected reservation, activity *requestLog) (stall error) {
 	defer selected.release()
 	worker := selected.worker
@@ -943,6 +1024,10 @@ func (gateway *router) forward(ctx context.Context, out http.ResponseWriter, req
 	}
 
 	defer func() {
+		if errors.Is(stall, errInsufficientQuota) || activity.quotaFailed {
+			gateway.workers.coolQuota(worker.Name)
+		}
+
 		if ctx.Err() != context.Canceled {
 			success := ctx.Err() == nil && activity.status == http.StatusOK && activity.stage == "upstream" &&
 				activity.answerSeen && !activity.incomplete
@@ -951,6 +1036,10 @@ func (gateway *router) forward(ctx context.Context, out http.ResponseWriter, req
 
 		gateway.workers.stats.generation(worker.Name, worker.Pool, start, activity.usage)
 	}()
+
+	if errors.Is(err, errInsufficientQuota) {
+		return err
+	}
 
 	if err == errReasoningStalled {
 		activity.stage = "reasoning_watchdog"
@@ -975,12 +1064,17 @@ func (gateway *router) forward(ctx context.Context, out http.ResponseWriter, req
 	}
 
 	var source io.Reader = response.Body
-	if response.StatusCode >= http.StatusBadRequest {
+	if response.StatusCode >= http.StatusBadRequest || response.StatusCode == http.StatusOK {
 		var failure providerFailure
-		failure, source = readProviderFailure(source, int64(gateway.workers.runtime.ErrorBytes))
+		limit := int64(gateway.workers.runtime.ErrorBytes)
+		if streaming && response.StatusCode == http.StatusOK {
+			failure, source = readStreamFailure(source, limit)
+		} else if response.StatusCode != http.StatusOK || response.ContentLength <= limit {
+			failure, source = readProviderFailure(source, limit)
+		}
+
 		if response.StatusCode == http.StatusPaymentRequired || failure.insufficientQuota() {
-			gateway.writeRouteError(activity, http.StatusPaymentRequired, errInsufficientQuota)
-			return
+			return errInsufficientQuota
 		}
 	}
 

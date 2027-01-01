@@ -201,6 +201,23 @@ func profileRates(cards map[string]TokenRates, model Model) (TokenRates, bool) {
 	return price, ok
 }
 
+// StandardRates resolves the same prices as usage accounting without
+// requiring the user to enable the ledger.
+func (config Config) StandardRates() (map[string]TokenRates, error) {
+	config.Costs.Enabled = true
+	ledger, err := newCostLedger(config)
+	if err != nil {
+		return nil, err
+	}
+
+	prices := make(map[string]TokenRates, len(ledger.rates))
+	for name, card := range ledger.rates {
+		prices[name] = card.standard
+	}
+
+	return prices, nil
+}
+
 func newCostLedger(config Config) (*costLedger, error) {
 	if !config.Costs.Enabled {
 		return nil, nil

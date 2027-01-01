@@ -17,9 +17,280 @@ import (
 	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/gateway"
 	"github.com/heucuva/llmgw/internal/workflow"
+	"github.com/heucuva/llmgw/internal/workflow/setup"
 )
 
 const testHost = "127.0.0.1:8081"
+
+func TestSetupWorkflow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "profile.yaml")
+	config := gateway.DefaultConfig()
+	config.APIKeys = &apikey.Config{Vault: path + ".vault", UnlockFile: path + ".unlock"}
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	console, key := New(testHost, path, nil, nil, nil, time.ParseDuration)
+	var answers []map[string]string
+	request := func(auth, etag string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		data, err := json.Marshal(map[string]any{"answers": answers})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req := httptest.NewRequest("POST", "http://"+testHost+"/api/setup", bytes.NewReader(data))
+		req.Header.Set("Authorization", "Bearer "+auth)
+		req.Header.Set("If-Match", etag)
+		out := httptest.NewRecorder()
+		console.ServeHTTP(out, req)
+		if out.Code != status {
+			t.Fatalf("setup: %d %s", out.Code, out.Body)
+		}
+
+		return out
+	}
+	readPrompt := func(out *httptest.ResponseRecorder) setup.Prompt {
+		t.Helper()
+		var response struct {
+			Prompt setup.Prompt `json:"prompt"`
+		}
+		if err := json.Unmarshal(out.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+
+		prompt := response.Prompt
+		if len(prompt.ChoiceButtons) < 2 {
+			t.Fatalf("%s: expected workflow selection buttons", prompt.ID)
+		}
+
+		seen := make(map[string]bool)
+		for _, button := range prompt.ChoiceButtons {
+			if button.Value == "" || button.Label == "" || button.Description == "" || seen[button.Value] {
+				t.Fatalf("%s: incomplete or duplicate choice %+v", prompt.ID, button)
+			}
+
+			seen[button.Value] = true
+		}
+
+		if !seen[prompt.Default] {
+			t.Fatalf("%s: no button for default %q", prompt.ID, prompt.Default)
+		}
+
+		return prompt
+	}
+	request("invalid", "", http.StatusUnauthorized)
+	start := request(key, "", http.StatusOK)
+	version := start.Header().Get("ETag")
+	action := readPrompt(start)
+	if version == "" || action.ID != "action" || action.Default != "edit" {
+		t.Fatal("expected profile detection")
+	}
+
+	answers = []map[string]string{{"id": "action", "value": action.ChoiceButtons[0].Label}}
+	request(key, version, http.StatusUnprocessableEntity)
+	answers = []map[string]string{{"id": "action", "value": "repair"}}
+	repair := readPrompt(request(key, version, http.StatusOK))
+	if repair.Stage != "review" || repair.Default != "no" {
+		t.Fatal("repair should skip configuration stages and go straight to review")
+	}
+
+	answers = []map[string]string{{"id": "action", "value": "edit"}, {"id": "mode", "value": "full"}}
+	if models := readPrompt(request(key, version, http.StatusOK)); models.Stage != "models" {
+		t.Fatal("full setup should begin with the model stage")
+	}
+
+	answers = append(answers, map[string]string{"id": "source", "value": "custom"}, map[string]string{"id": "name", "value": "other"})
+	if settings := request(key, version, http.StatusOK); !strings.Contains(settings.Body.String(), `"stage":"models"`) {
+		t.Fatal("conditional provider questions should stay in the model stage")
+	}
+
+	answers = []map[string]string{
+		{"id": "action", "value": "new"},
+		{"id": "mode", "value": "quick"},
+		{"id": "source", "value": "import"},
+		{"id": "file", "value": `[
+			{"name":"first","model":"a","base_url":"https://example.org/v1","remote":true},
+			{"name":"local","model":"b","base_url":"http://localhost:11434/v1"},
+			{"name":"disabled","model":"c","base_url":"https://unused.example/v1","remote":true,"disabled":true},
+			{"name":"second","model":"d","base_url":"https://example.org/v1","remote":true}
+		]`},
+	}
+	routing := readPrompt(request(key, version, http.StatusOK))
+	if routing.ID != "remote" || routing.Default != "no" || strings.Contains(routing.Title, "\n") ||
+		len(routing.Destinations) != 2 || routing.Destinations[0].Name != "first" || routing.Destinations[1].Name != "second" ||
+		routing.Destinations[0].Endpoint != "https://example.org/v1" || routing.Destinations[1].Endpoint != routing.Destinations[0].Endpoint {
+		t.Fatalf("expected only enabled remote models with their shared endpoint: %+v", routing)
+	}
+
+	t.Setenv("SETUP_TEST_KEY", "not-for-the-preview")
+	answers = []map[string]string{
+		{"id": "action", "value": "new"},
+		{"id": "mode", "value": "quick"},
+		{"id": "source", "value": "import"},
+		{"id": "file", "value": `[{"name":"local","model":"chosen","capacity":1,"apis":["chat/completions"],"base_url":"http://localhost:11434/v1","key_env":"SETUP_TEST_KEY"}]`},
+		{"id": "mapping", "value": "speed"},
+	}
+	request(key, "", http.StatusPreconditionFailed)
+	preview := request(key, version, http.StatusOK)
+	prompt := readPrompt(preview)
+	review := prompt.Review
+	if prompt.ID != "confirm" || prompt.Stage != "review" || prompt.Default != "no" ||
+		strings.Contains(prompt.Title, "\n") || review == nil || !review.Backup {
+		t.Fatal("expected a separate review and opt-in confirmation before replacing the profile")
+	}
+
+	if len(review.KeyEnvs) != 1 || review.KeyEnvs[0] != "SETUP_TEST_KEY" || len(review.MissingEnvs) != 0 ||
+		!review.RequireKeys || strings.Contains(preview.Body.String(), "listener_key") ||
+		strings.Contains(preview.Body.String(), "not-for-the-preview") || strings.Contains(preview.Body.String(), "base_url") {
+		t.Fatal("review should expose environment variable names, not credentials or provider configuration")
+	}
+
+	var standard []setup.ReviewModel
+	for _, pool := range review.Pools {
+		if pool.Name == "standard" {
+			standard = pool.Members
+		}
+	}
+
+	if len(standard) != 1 || standard[0].Name != "local" || standard[0].Model != "chosen" {
+		t.Fatalf("expected the pending pool assignment, got %+v", standard)
+	}
+
+	original, err := os.ReadFile(path)
+	if err != nil || revision(original) != version {
+		t.Fatal("preview wrote the profile")
+	}
+
+	answers = append(answers, map[string]string{"id": "confirm", "value": "yes"})
+	format := readPrompt(request(key, version, http.StatusOK))
+	if format.ID != "format" || format.Stage != "review" || format.Default != "existing" || len(format.ChoiceButtons) != 3 {
+		t.Fatalf("expected existing, YAML and JSON choices: %+v", format)
+	}
+
+	if files, err := os.ReadDir(filepath.Dir(path)); err != nil || len(files) != 1 {
+		t.Fatal("confirmation must not create a backup or write a profile before format selection")
+	}
+
+	t.Setenv("SETUP_TEST_KEY", "")
+	answers = append(answers, map[string]string{"id": "format", "value": "existing"})
+	saved := request(key, version, http.StatusOK)
+	if !strings.Contains(saved.Body.String(), ".pre-setup-") {
+		t.Fatal("missing backup")
+	}
+
+	var result struct {
+		ListenerKey string   `json:"listener_key"`
+		MissingEnvs []string `json:"missing_envs"`
+	}
+	if err := json.Unmarshal(saved.Body.Bytes(), &result); err != nil || saved.Header().Get("Cache-Control") != "no-store" ||
+		len(result.MissingEnvs) != 1 || result.MissingEnvs[0] != "SETUP_TEST_KEY" {
+		t.Fatal("expected an uncached setup result with missing provider variables")
+	}
+
+	store, err := config.APIKeys.Open(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.Authenticate(result.ListenerKey); err != nil {
+		t.Fatal("the console did not return a usable initial listener key")
+	}
+
+	request(key, version, http.StatusPreconditionFailed)
+	profile, err := gateway.Load(path)
+	if err != nil || profile.Model("local").Model != "chosen" || profile.Pool("standard").Strategy != "fastest" {
+		t.Fatalf("missing saved configuration: %v", err)
+	}
+
+	path = filepath.Join(t.TempDir(), "first.json")
+	console, key = New(testHost, path, nil, nil, nil, time.ParseDuration)
+	console.SetupOnly = true
+	fresh := answers[1 : len(answers)-1]
+	answers = nil
+	start = request(key, "", http.StatusOK)
+	if mode := readPrompt(start); mode.ID != "mode" || mode.Default != "quick" {
+		t.Fatal("first run should go directly to mode selection")
+	}
+
+	answers = fresh
+	format = readPrompt(request(key, start.Header().Get("ETag"), http.StatusOK))
+	if format.ID != "format" || format.Default != "yaml" || len(format.ChoiceButtons) != 2 {
+		t.Fatalf("expected YAML and JSON choices for a new profile: %+v", format)
+	}
+
+	answers = append(answers, map[string]string{"id": "format", "value": ""})
+	saved = request(key, start.Header().Get("ETag"), http.StatusOK)
+	if !strings.Contains(saved.Body.String(), `"file":"first.yaml"`) {
+		t.Fatalf("missing saved filename: %s", saved.Body)
+	}
+
+	if _, err := gateway.Load(filepath.Join(filepath.Dir(path), "first.yaml")); err != nil {
+		t.Fatal(err)
+	}
+
+	request(key, start.Header().Get("ETag"), http.StatusConflict)
+	req := httptest.NewRequest("GET", "http://"+testHost+"/api/profile", nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	out := httptest.NewRecorder()
+	console.ServeHTTP(out, req)
+	if out.Code != http.StatusConflict {
+		t.Fatal("bootstrap key must not grant access to a saved profile")
+	}
+}
+
+func TestSetupWizardPassphrase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "profile.yaml")
+	config := gateway.DefaultConfig()
+	config.APIKeys = &apikey.Config{Vault: path + ".vault"}
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	const passphrase = "test wizard passphrase"
+	var prompts int
+	wizard, err := NewSetupWizard(testHost, setup.Options{
+		Path:      path,
+		Authorize: func(gateway.Config, []byte) error { return nil },
+		ReadPassphrase: func(create bool) ([]byte, error) {
+			if !create {
+				t.Fatal("expected a new vault prompt")
+			}
+
+			prompts++
+			return []byte(passphrase), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	base, key, _ := strings.Cut(wizard.URL, "#")
+	request := func(answers string) string {
+		t.Helper()
+		req := httptest.NewRequest("POST", base+"api/setup", strings.NewReader(answers))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("If-Match", wizard.version)
+		out := httptest.NewRecorder()
+		wizard.Handler.ServeHTTP(out, req)
+		body := out.Body.String()
+		if out.Code != http.StatusOK || strings.Contains(body, passphrase) || strings.Contains(body, "listener_key") || strings.Contains(body, "llmgw_") {
+			t.Fatalf("expected a successful wizard response without credentials, status %d", out.Code)
+		}
+
+		return body
+	}
+	const repair = `{"answers":[{"id":"action","value":"repair"}`
+	if review := request(repair + `]}`); !strings.Contains(review, `"passphrase":true`) || prompts != 0 {
+		t.Fatal("review must announce the terminal prompt without reading a passphrase")
+	}
+
+	saved := request(repair + `,{"id":"confirm","value":"yes"},{"id":"format","value":"existing"}]}`)
+	defer clear(wizard.Result.ListenerKey)
+	if prompts != 1 || len(wizard.Result.ListenerKey) == 0 || !strings.Contains(saved, `"key_name":"setup"`) {
+		t.Fatal("expected one terminal prompt and a terminal-only listener key on save")
+	}
+}
 
 func TestInferenceWorkflows(t *testing.T) {
 	dir := t.TempDir()

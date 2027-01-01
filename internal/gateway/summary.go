@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"slices"
@@ -307,7 +308,11 @@ func (gateway *router) summarize(ctx context.Context, selected reservation, need
 
 		return nil
 	}
-	defer release()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 
 	viewID := rand.Text()
 	defer gateway.working.Delete(viewID)
@@ -327,14 +332,14 @@ func (gateway *router) summarize(ctx context.Context, selected reservation, need
 		}
 	}
 
-	for index := range specialist.MaxEditRounds {
-		round := index + 1
+	fresh := true
+	for round := 1; round <= specialist.MaxEditRounds; {
 		if ctx.Err() != nil || source.count == 0 {
 			logState("failed", round)
 			return nil
 		}
 
-		rounds := gateway.workers.compactorRounds(&worker, round, specialist.MaxEditRounds)
+		rounds := gateway.workers.compactorRounds(&worker, fresh, specialist.MaxEditRounds-round+1)
 		if rounds == 0 {
 			logState("unavailable", round)
 			return nil
@@ -351,6 +356,24 @@ func (gateway *router) summarize(ctx context.Context, selected reservation, need
 		logState("compacting", round)
 		remaining := specialist.MaxEdits - edits
 		batch, failure := gateway.editContext(ctx, worker, input, source, policy, remaining, rounds, activity)
+		if failure == quotaCode {
+			logState(failure, round)
+			gateway.workers.coolQuota(worker.Name)
+			release()
+			if input.quotaRetry == nil {
+				input.quotaRetry = &quotaRetry{rejected: make(map[string]bool)}
+			}
+
+			input.quotaRetry.rejected[worker.Name] = true
+			worker, release, err = gateway.workers.acquireCompactor(input)
+			if err != nil {
+				return nil
+			}
+
+			fresh = true
+			continue
+		}
+
 		if failure != "" {
 			logState(failure, round)
 			return nil
@@ -396,6 +419,8 @@ func (gateway *router) summarize(ctx context.Context, selected reservation, need
 		}
 
 		source = policy.summarySource(api, candidate, batch.Read)
+		fresh = false
+		round++
 	}
 
 	return nil
@@ -415,11 +440,19 @@ func (gateway *router) editContext(ctx context.Context, worker Endpoint, input r
 		"store":                 planJSON(false),
 	}}
 	if _, err := request.prepare(ctx, worker, worker.mappedEffort(""), nil); err != nil {
+		if errors.Is(err, errInsufficientQuota) {
+			return contextBatch{}, quotaCode
+		}
+
 		return contextBatch{}, "budget_failed"
 	}
 
 	specialist := reservation{worker: worker, compacting: true}
 	turn, _, err := gateway.generateTurn(ctx, specialist, request, input, activity)
+	if errors.Is(err, errInsufficientQuota) {
+		return contextBatch{}, quotaCode
+	}
+
 	if err != nil || ctx.Err() != nil {
 		return contextBatch{}, "failed"
 	}

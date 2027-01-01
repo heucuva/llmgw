@@ -100,6 +100,73 @@ func TestExceptionalTask(t *testing.T) {
 	}
 }
 
+func TestJudgeQuotaFailover(t *testing.T) {
+	var classifications, judgments atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		var body struct {
+			Model  string
+			Format json.RawMessage `json:"response_format"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+
+		switch {
+		case strings.Contains(string(body.Format), `"workload"`):
+			classifications.Add(1)
+			workflowReply(out, `{"workload":"complex"}`)
+		case strings.Contains(string(body.Format), `"solver"`):
+			judgments.Add(1)
+			if body.Model == "classifier" {
+				out.WriteHeader(http.StatusPaymentRequired)
+				return
+			}
+
+			workflowReply(out, `{"solver":"specialist"}`)
+		default:
+			workflowReply(out, "done")
+		}
+	}))
+	defer upstream.Close()
+	config := workloadOnlyConfig()
+	config.Model("classifier").Target = Target{BaseURL: upstream.URL, Model: "classifier"}
+	config.Model(DefaultName).Target = Target{BaseURL: upstream.URL, Model: "ordinary"}
+	specialist := *config.Model(DefaultName)
+	specialist.Name, specialist.Model = "specialist", "specialist"
+	config.Models = append(config.Models, specialist)
+	config.Pool(exceptionalPool).Members = []Member{{Model: specialist.Name}}
+	for _, want := range []string{"complex", exceptionalPool} {
+		classifications.Store(0)
+		judgments.Store(0)
+		if want == exceptionalPool {
+			backup := *config.Model("classifier")
+			backup.Name, backup.Model = "backup", "backup"
+			config.Models = append(config.Models, backup)
+			group := config.Pool(classifierPool)
+			group.Members = append(group.Members, Member{Model: backup.Name})
+		}
+
+		handler, err := NewWithOptions(config, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		out := httptest.NewRecorder()
+		body := `{"messages":[{"role":"user","content":"` + exceptionalTask + `"}]}`
+		handler.ServeHTTP(out, httptest.NewRequest(http.MethodPost, "/v1/"+ChatAPI, strings.NewReader(body)))
+		handler.Close()
+		if out.Code != http.StatusOK || out.Header().Get(PoolHeader) != want || classifications.Load() != 1 || int(judgments.Load()) != len(config.Pool(classifierPool).Members) {
+			t.Fatalf("wanted %s, got HTTP %d pool=%q classifications=%d judgments=%d",
+				want,
+				out.Code,
+				out.Header().Get(PoolHeader),
+				classifications.Load(),
+				judgments.Load())
+		}
+	}
+}
+
 func TestEscalationHTTP(t *testing.T) {
 	config, err := Load("../../examples/qwen4/pool.json")
 	if err != nil {
@@ -315,6 +382,7 @@ func TestCompactionEscalation(t *testing.T) {
 	}{
 		{"chat", ChatAPI, http.StatusOK, 5, 1},
 		{"named editor", ChatAPI, http.StatusOK, 5, 1},
+		{"quota", ChatAPI, http.StatusOK, 5, 1},
 		{"source denied", ChatAPI, http.StatusRequestEntityTooLarge, 4, 0},
 		{"destination denied", ChatAPI, http.StatusRequestEntityTooLarge, 4, 0},
 		{"local editor only", ChatAPI, http.StatusRequestEntityTooLarge, 4, 0},
@@ -345,7 +413,7 @@ func TestCompactionEscalation(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			var counts, calls, generations atomic.Int32
+			var counts, calls, generations, denied atomic.Int32
 			var handler *Handler
 			wantPool := exceptionalPool
 			if test.name == "named editor" {
@@ -392,6 +460,9 @@ func TestCompactionEscalation(t *testing.T) {
 					}
 
 					fmt.Fprintf(out, `{"input_tokens":%d}`, 300000-count)
+				case "/depleted/" + openai.CountAPI:
+					denied.Add(1)
+					out.WriteHeader(http.StatusPaymentRequired)
 				case "/special/" + openai.CountAPI:
 					if test.name == "specialist over budget" {
 						io.WriteString(out, `{"input_tokens":300000}`)
@@ -519,6 +590,14 @@ func TestCompactionEscalation(t *testing.T) {
 			config.ReadLoop.CacheView = cacheViewPreview
 			specialist := &config.Planner.Compaction.SpecialistEscalation
 			switch test.name {
+			case "quota":
+				depleted := special
+				depleted.Name, depleted.BaseURL = "depleted", server.URL+"/depleted"
+				config.Models = append(config.Models, depleted)
+				group := config.Pool(exceptionalPool)
+				group.Defaults.CooldownRequests = new(2)
+				group.Strategy = roundRobinStrategy
+				group.Members = []Member{{Model: depleted.Name}, {Model: special.Name}}
 			case "named editor":
 				config.Pool(exceptionalPool).Members = nil
 				config.Pools = append(config.Pools, PoolConfig{Name: wantPool, Classifications: []Workload{}, Members: []Member{{Model: special.Name}}})
@@ -607,6 +686,10 @@ func TestCompactionEscalation(t *testing.T) {
 				}
 			}
 
+			if test.name == "quota" && (denied.Load() != 1 || !workers.now().Before(workers.models["depleted"].quotaUntil)) {
+				t.Error("expected a single failed editor attempt and a model cooldown")
+			}
+
 			if strings.Contains(logs.String()+out.Body.String(), "private") || len(handler.AdminProgress()) != 0 || handler.CacheUsage().Documents != 0 {
 				t.Error("leaked specialist content, progress or temporary document")
 			}
@@ -644,7 +727,7 @@ func TestCompactionPoolOrder(t *testing.T) {
 	workers := newPool(config)
 	var needs requirements
 	first, release, err := workers.acquireCompactor(needs)
-	if err != nil || first.Pool != "simple" || workers.compactorRounds(&first, 1, 4) != 2 || workers.compactorRounds(&first, 2, 4) != 1 {
+	if err != nil || first.Pool != "simple" || workers.compactorRounds(&first, true, 4) != 2 || workers.compactorRounds(&first, false, 3) != 1 {
 		t.Fatalf("first destination or allowance incorrect: %q, %v", first.Pool, err)
 	}
 
@@ -655,7 +738,7 @@ func TestCompactionPoolOrder(t *testing.T) {
 
 	needs.taskID[0]++
 	fallback, release, err := workers.acquireCompactor(needs)
-	if err != nil || fallback.Pool != "standard" || workers.compactorRounds(&fallback, 1, 4) != 4 {
+	if err != nil || fallback.Pool != "standard" || workers.compactorRounds(&fallback, true, 4) != 4 {
 		t.Fatalf("cooling primary did not yield to next destination: %q, %v", fallback.Pool, err)
 	}
 

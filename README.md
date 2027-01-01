@@ -40,10 +40,17 @@ you can use the included portable installer instead:
 
 ### 2. Start the gateway
 
-On a fresh installation, `setup --pull` creates a profile and downloads
+Run `llmgw setup` for [guided setup](docs/configuration.md#guided-setup).
+Choose quick or full setup, import a model catalog if you have one, then
+review the proposed workflow pools. After **Yes**, choose the save format.
+New profiles default to YAML. Existing profiles keep their format by default
+and also offer repair, edit and start anew. For a standalone browser wizard, run `llmgw setup --web`.
+It opens your default browser and prints a private link as a fallback.
+
+For a scripted local installation, `setup --pull` creates a profile and downloads
 `qwen2.5:0.5b` for classification and `qwen2.5:3b` for answers (about 2.3 GB
-total). Omit `--pull` to write the profile without downloading models.
-Already have a profile? `setup` updates it. Use `-c PATH` on **every**
+total). Use `setup --non-interactive` for defaults without downloading.
+Use `-c PATH` on **every**
 command to work with a [separate profile](docs/configuration.md#profile-files).
 
 **Windows (PowerShell)**

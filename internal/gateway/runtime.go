@@ -46,6 +46,7 @@ type Runtime struct {
 	BusyStatus            int            `json:"busy_status,omitempty"`
 	QuotaStatus           int            `json:"quota_status,omitempty"`
 	QuotaMessage          *string        `json:"quota_message,omitempty"`
+	QuotaCooldown         units.Duration `json:"quota_cooldown,omitempty"`
 	RequestBytes          units.ByteSize `json:"request_bytes,omitempty"`
 	ReplyBytes            units.ByteSize `json:"reply_bytes,omitempty"`
 	MetricBytes           units.ByteSize `json:"metric_bytes,omitempty"`
@@ -123,6 +124,7 @@ func (settings Runtime) WithDefaults() Runtime {
 	settings.RetryAfter = cmp.Or(settings.RetryAfter, units.Duration(time.Second))
 	settings.BusyStatus = cmp.Or(settings.BusyStatus, http.StatusServiceUnavailable)
 	settings.QuotaStatus = cmp.Or(settings.QuotaStatus, http.StatusPaymentRequired)
+	settings.QuotaCooldown = cmp.Or(settings.QuotaCooldown, units.Duration(5*time.Minute))
 	if settings.QuotaMessage == nil {
 		settings.QuotaMessage = new(defaultMessages.QuotaMessage)
 	}
@@ -203,6 +205,10 @@ func (settings Runtime) Validate() error {
 
 	if settings.QuotaStatus != http.StatusPaymentRequired && settings.QuotaStatus != http.StatusTooManyRequests {
 		return errors.New("runtime.quota_status must be 402 or 429")
+	}
+
+	if settings.QuotaCooldown < 0 {
+		return errors.New("runtime.quota_cooldown must be positive")
 	}
 
 	if *settings.QuotaMessage != "" && strings.TrimSpace(*settings.QuotaMessage) == "" {

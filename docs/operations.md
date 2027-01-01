@@ -161,6 +161,14 @@ only the console and wait for **Administration > Start**, use this instead:
 .\llmgw.exe serve --console-only --request-usage
 ```
 
+With no profile, `serve --console-only` starts a first-run console instead.
+Sign in with the printed temporary key, then enter `/setup` in
+**Administration > Console command**. After [guided setup](configuration.md#guided-setup)
+saves the profile, stop that console and start `serve` again. The first-run
+key cannot manage the saved profile. For an existing profile, reload or
+restart after setup. Changes to administration or the profile filename
+require a fresh `serve`. Update `-c` if the file extension changed.
+
 Open the address printed at startup and use the configured
 [administration sign-in](security.md#administration-sign-in). Use `--web-port 0` for an
 automatically assigned port. The console binds only to `127.0.0.1` and is off
@@ -215,7 +223,8 @@ tabs for this console address. Select **System** to resume automatic changes.
   Live changes apply immediately. Review pending changes before reloading.
 - **API keys** lists metadata and creates, rotates or deletes scoped keys in
   the running vault. Changes apply immediately. New tokens appear once.
-  Legacy v1 remains read-only. Initialize, upgrade or rekey vaults via the CLI.
+  [Guided setup](configuration.md#guided-setup) can initialize a new listener
+  vault. Legacy v1 remains read-only. Upgrade or rekey vaults via the CLI.
 - **Workflows** combines [inference workflows](workflows.md#inference-workflow-administration)
   and chat. Select `chat` for a streaming conversation or `agent` for a planner
   run. Old `#chat` links open `chat` here. On keyed profiles both views require
@@ -464,9 +473,15 @@ Example output:
 - Provider HTTP `402` or an explicit error code or type of `insufficient_quota`,
   `billing_hard_limit_reached`, `insufficient_credits`, `credits_exhausted`,
   `budget_exceeded` or `user_budget_exceeded` identifies a billing or budget
-  limit. The gateway uses `runtime.quota_message`
-  instead of forwarding the provider's private error text. A `429` alone
-  does not identify exhausted credits.
+  limit. The registration is skipped for `runtime.quota_cooldown` (default
+  `5m`). Look for `quota_retry` with the previous endpoint and the replacement
+  pool and endpoint. If [failover](routing.md#provider-quota-failover) is
+  exhausted, the gateway uses `runtime.quota_message` for its final error.
+  A `429` alone does not identify exhausted credits.
+- `planning_api_retry` means the model rejected Responses `input` with HTTP
+  `400 invalid_union`. The gateway is retrying the planned turn via Chat
+  Completions on that same model. This [compatibility retry](planning.md#upstream-api)
+  does not put the model on quota cooldown.
 - `context_compaction` with `trigger=input state=compacting` appears before
   each pass. `pass=1/3` means the first of up to three passes. With a local
   tokenizer, [omission fallback](planning.md#context-compaction) can raise

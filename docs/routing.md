@@ -20,8 +20,8 @@ rules. With no concrete pool, llmgw makes three decisions:
   members before applying the [selection strategy](configuration.md#pools-and-overrides).
 3. **Reserve a worker.** The gateway checks [token budgets](configuration.md#token-budgets)
   before generation. If eligible slots are occupied, the [queue policy](#waiting-for-capacity)
-  determines how long to wait. An upstream error does not automatically
-  move the request to a more expensive provider.
+  determines how long to wait. [Exhausted provider credits](#provider-quota-failover)
+  can trigger failover before the gateway forwards an answer.
 
 An optional [planner](planning.md) can split a task into smaller requests.
 An [exceptional pool](#exceptional-pool) handles separately authorized Chat
@@ -193,7 +193,7 @@ the requested `effort`. The stages have these additional inputs and actions:
 | `specialty` | Routing facts below | A specialty name. Under `specialization`, prefer exceptional members listing that name. |
 | `escalation` | Routing facts below | `{promote: reason}` or `{skip: true}`. Optional `deduplicate_by: answer` identifies repeats by the prior answer instead of the task. An optional `judge` requires a second local decision. |
 | `promoted_label` | Routing facts below | An enabled classification to report after successful promotion. No match keeps the original classification. |
-| `overflow` | `label`, `busy`, `unsupported` | `true` permits capacity overflow for an eligible label. `false` or no match denies it. |
+| `overflow` | `label`, `busy`, `unsupported`, `quota_exhausted` | `true` permits overflow for an eligible label. `false` or no match denies it. |
 | `response_loop` | `label`, `endpoint` (registry name), `model` (provider ID) | `min_repeats`, `min_runes`, `similarity`, `retry_window`. No match disables inspection. |
 
 ### Waiting for capacity
@@ -398,6 +398,42 @@ KV cache precision. In local testing `q4_0` caused incorrect labels even for
 short inputs; `q8_0` passed the same calibration. `OLLAMA_KV_CACHE_TYPE`
 affects all models on that Ollama server, including large-context workers.
 
+## Provider quota failover
+
+An upstream HTTP `402` or recognized [billing error](clients.md#provider-credits)
+puts that model registration on cooldown across all its pools. A plain `429`
+does not. The gateway tries a compatible member of the same pool first, then
+other eligible ordinary pools. It uses the pool's normal selection strategy
+and the replacement model's input and output limits. A failed
+registration is not tried twice for the same operation, even if the cooldown
+expires. Unrelated registrations, including others at the same provider, stay
+eligible. The configured duration applies to subsequent requests too.
+
+Once ordinary candidates are exhausted, eligible Chat routes can use the
+[exceptional pool](#exceptional-pool). The default `rules.overflow` condition
+is `busy || unsupported || quota_exhausted`. An explicit rule list replaces
+that default. For example, to allow only quota overflow and cool a failed
+registration for 30 minutes:
+
+```yaml
+runtime:
+  quota_cooldown: 30m
+rules:
+  overflow:
+    - when: quota_exhausted
+      then: true
+```
+
+The exceptional pool must still accept the workload label. Agent category
+routes use their mapped pool name as the label. Fixed `pool` or `pool_from`
+stages, the planner and classifiers fail over within their own pools only.
+If an optional escalation judge runs out of alternatives, the ordinary route
+remains available. Context editors retry only the unfinished round within the
+configured compaction pools, subject to the same edit and request limits.
+`rules.overflow: []` disables automatic exceptional fallback, not retries
+inside the ordinary pools. Existing locality, capability, schedule, request
+allowance and task repeat protections still apply.
+
 ## Exceptional pool
 
 Models in the `exceptional` pool must support `chat/completions` but may
@@ -412,7 +448,8 @@ The request must match both evidence checks and the local judge must choose
 `specialist`. A retry after a detected response loop, three identical tool
 rounds, an explicit `[rescue]` or a retry after three identical long answers
 can request a specialist without the judge. `rules.overflow: []` prevents a
-busy or unsupported pool from triggering overflow but keeps these recoveries.
+busy, unsupported or quota-exhausted pool from triggering overflow but keeps
+these recoveries.
 On promotion, `simple`, `standard`, `agent-simple` and `agent-standard` report
 `complex` when that label is enabled. Omit `rules.escalation` and
 `rules.promoted_label` to inherit these defaults.
@@ -422,8 +459,8 @@ one 15-minute cooldown across
 [rescues, stalls, exceptional first turns and overflow](../examples/qwen4/README.md#optional-rare-escalation).
 Repeat protection always spans the whole exceptional pool.
 Ordinary overflow tries all eligible normal pools first regardless of the
-specialists' priorities. A promotion reverses that order. A failed upstream
-request is not replayed on another provider.
+specialists' priorities. A promotion reverses that order. Other upstream
+errors do not trigger quota failover.
 
 The optional [input compaction fallback](planning.md#specialist-summaries)
 has its own `planner.compaction.specialist_escalation` settings. `enabled`

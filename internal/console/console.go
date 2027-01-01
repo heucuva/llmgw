@@ -23,6 +23,7 @@ import (
 var files embed.FS
 
 type Console struct {
+	SetupOnly    bool
 	Profiles     *gateway.Profiles
 	CheckRestart func() error
 	bindings     sync.RWMutex
@@ -37,6 +38,7 @@ type Console struct {
 	login        *adminauth.Login
 	profile      string
 	profileMu    sync.Mutex
+	setupSaved   bool
 	settingsMu   sync.Mutex
 	selectable   bool
 	settingsFile string
@@ -46,6 +48,7 @@ type Console struct {
 	lifetime     func(string) (time.Duration, error)
 	api          http.ServeMux
 	workflows    *workflowControl
+	wizard       *SetupWizard
 }
 
 func New(host, path string, handler *gateway.Handler, store *apikey.Store, config *apikey.Config, lifetime func(string) (time.Duration, error)) (*Console, string) {
@@ -74,6 +77,7 @@ func newConsole(host, path string, handler *gateway.Handler, store *apikey.Store
 	console.api.HandleFunc("GET /api/cache/{ref}", console.cache)
 	console.api.HandleFunc("GET /api/profile", console.readProfile)
 	console.api.HandleFunc("PUT /api/profile", console.saveProfile)
+	console.api.HandleFunc("POST /api/setup", console.setup)
 	console.api.HandleFunc("POST /api/reload", console.reload)
 	console.api.HandleFunc("POST /api/start", console.control(Start))
 	console.api.HandleFunc("POST /api/stop", console.control(Stop))
@@ -209,6 +213,11 @@ func (console *Console) ServeHTTP(out http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	if console.wizard != nil {
+		console.serveWizard(out, req)
+		return
+	}
+
 	if strings.HasPrefix(req.URL.Path, "/auth/") {
 		if console.login != nil {
 			console.login.ServeHTTP(out, req)
@@ -237,6 +246,13 @@ func (console *Console) ServeHTTP(out http.ResponseWriter, req *http.Request) {
 	}
 
 	req.Header.Del("Authorization")
+	// A first-run console has no saved administration policy. Its temporary
+	// key must not grant access to a profile created while it was open.
+	if console.SetupOnly && req.URL.Path != "/api/status" && req.URL.Path != "/api/setup" {
+		http.Error(out, "Create the profile with /setup, then restart serve", http.StatusConflict)
+		return
+	}
+
 	console.bindings.RLock()
 	defer console.bindings.RUnlock()
 	if req.URL.Path == "/api/workflows" || strings.HasPrefix(req.URL.Path, "/api/workflows/") {
@@ -313,6 +329,7 @@ func (console *Console) status(out http.ResponseWriter, req *http.Request) {
 		Progress     []gateway.RequestProgress `json:"progress"`
 		Cache        documents.Usage           `json:"cache"`
 		State        string                    `json:"server_state"`
+		SetupOnly    bool                      `json:"setup_only,omitempty"`
 		Listen       string                    `json:"listen"`
 		Revision     string                    `json:"profile_revision,omitempty"`
 		Profile      string                    `json:"profile"`
@@ -323,7 +340,7 @@ func (console *Console) status(out http.ResponseWriter, req *http.Request) {
 		ScrollMargin int                       `json:"scroll_margin"`
 	}{
 		Status: status, Revision: status.Change.Revision, Profile: filepath.Base(console.profile), Keyed: keyed,
-		State: state, Listen: listen, Cache: cache, Progress: progress,
+		State: state, SetupOnly: console.SetupOnly, Listen: listen, Cache: cache, Progress: progress,
 		Workflows:    console.workflows != nil,
 		RefreshMS:    time.Duration(settings.RefreshInterval).Milliseconds(),
 		TimeoutMS:    time.Duration(settings.RefreshTimeout).Milliseconds(),

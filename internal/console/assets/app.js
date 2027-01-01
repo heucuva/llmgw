@@ -3,6 +3,7 @@ import { cacheDetails, cacheTables, dashboard, resetGraphs } from './dashboard.j
 import { signIn } from './signin.js';
 import { workflowView } from './workflows.js';
 import { inferenceView } from './inference.js';
+import { setupCommands } from './setup.js';
 
 const byID = id => document.getElementById(id);
 const show = (id, visible) => { byID(id).hidden = !visible; };
@@ -266,6 +267,8 @@ byID('apply-profile').onclick = async () => {
   }
 };
 function dirty() { return revision && initial !== source.value; }
+const setupCommand = setupCommands({ api, byID, element, show, text, dirty, copyKey,
+  saved: () => { revision = undefined; refresh().catch(report); } });
 function lineNumbers() {
   const count = source.value.split('\n').length;
   text('lines', Array.from({ length: count }, (_, index) => index + 1).join('\n'));
@@ -382,15 +385,16 @@ byID('create').onclick = () => openKey('create');
 byID('close-dialog').onclick = () => dialog.close();
 dialog.onclose = () => { byID('token').value = ''; keyForm.reset(); };
 dialog.oncancel = event => { if (byID('issue').disabled) event.preventDefault(); };
-byID('copy').onclick = async () => {
+async function copyKey(input, status) {
   try {
-    await navigator.clipboard.writeText(byID('token').value);
-    text('warning', 'Copied');
+    await navigator.clipboard.writeText(input.value);
+    status.textContent = 'Copied';
   } catch {
-    byID('token').select();
-    text('warning', 'Clipboard unavailable. Key selected.');
+    input.select();
+    status.textContent = 'Clipboard unavailable. Key selected.';
   }
-};
+}
+byID('copy').onclick = () => copyKey(byID('token'), byID('warning'));
 keyForm.onsubmit = async event => {
   event.preventDefault();
   if (byID('issue').hidden || byID('issue').disabled) return;
@@ -474,6 +478,11 @@ async function readReply(response, output) {
 byID('composer').onsubmit = async event => {
   event.preventDefault();
   const prompt = message.value.trim();
+  if (setupCommand(prompt)) {
+    message.value = '';
+    return;
+  }
+
   if (!prompt || generation || byID('send').disabled) return;
   const messages = [...history, { role: 'user', content: prompt }];
   const headers = { 'Content-Type': 'application/json', 'If-Match': inference.revision, ...inference.listenerHeaders() };
@@ -552,6 +561,7 @@ function navigate() {
   if (currentPage === 'profile' && !revision) loadProfile().catch(report);
   if (currentPage === 'cache') loadCache();
   if (currentPage === 'keys') loadKeys().catch(report);
+  if (snapshot.setup_only) return;
   if (target === 'chat') inference.openChat();
   else if (currentPage === 'workflows') inference.load();
 }
@@ -565,7 +575,13 @@ async function connect(key) {
     show('live-tools', true);
     show('identity', true);
     document.querySelector('nav').hidden = false;
-    if (!location.hash && snapshot.server_state !== 'running') window.history.replaceState(null, '', '#administration');
+    if (snapshot.setup_only) {
+      for (const link of document.querySelectorAll('nav a')) link.hidden = !['#administration', '#workflows'].includes(link.hash);
+      for (const id of ['start-server', 'restart-server', 'stop-server', 'inference-panel', 'inference-tab']) show(id, false);
+      window.history.replaceState(null, '', '#administration');
+    } else if (!location.hash && snapshot.server_state !== 'running') {
+      window.history.replaceState(null, '', '#administration');
+    }
     navigate();
   } catch (error) {
     adminKey = '';

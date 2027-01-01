@@ -97,5 +97,5 @@ rules:
     - when: label in ["simple", "standard", "agent-simple", "agent-standard"]
       then: complex
   overflow:
-    - when: busy || unsupported
+    - when: busy || unsupported || quota_exhausted
       then: true

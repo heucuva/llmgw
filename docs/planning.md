@@ -127,6 +127,15 @@ use `store: false`, omit sampling overrides with reasoning enabled and preserve
 encrypted reasoning items for tool continuations on the same registration.
 Those items are not included in the client reply.
 
+If the provider rejects a planned Responses turn with HTTP `400`, type
+`invalid_request_error`, code `invalid_union` and `param=input`, llmgw tries
+Chat Completions once on the same registration. The model must list
+`chat/completions` in `apis` and allow Chat tools. The retry rebuilds the
+request from the original messages and tool history, omits Responses-only
+items and checks the Chat token budget. It does not change future routes or
+retry direct client requests. Set `planner.chat_fallback_on_invalid_input: false`
+to require the configured planning API.
+
 To turn off planning, switch back to `mode: tools` before disabling an
 adaptive planner. Set `disabled: true` on the planner pool or remove it with
 `setup --remove-pool planner`, then approve the reload.
@@ -166,7 +175,9 @@ shared across tool handoffs and checkpoints. Set it to `0` to skip ordinary
 recovery and go straight to the compaction check.
 On Chat `finish_reason: length` or Responses `incomplete_details.reason:
 max_output_tokens`, LLMGW discards all partial text and calls from that
-generation. A truncated component reports a failure to the planner alongside
+generation. A `completed` Responses turn with no text or tool calls also
+qualifies if `usage.output_tokens` reaches the known output limit. A usable
+answer at the limit is kept. A truncated component reports a failure to the planner alongside
 successful siblings. Multiple cutoffs in the same component batch share one
 recovery. If the planner itself is cut off, only the interrupted turn is
 retried, with `planner.output_recovery_prompt` appended to its system prompt
@@ -636,13 +647,18 @@ Use `classifications: []` for an ordinary pool reserved for workflow steps.
 | `agent-complex` | `debugging`, `code-review`, `security-assessment`, `architecture-planning`, `refactoring-optimization`, `analysis`, `research-synthesis`, `planning-decision-support`, `math-logic` |
 | `agent-standard` | All others, including `implementation`, `testing-verification` and custom categories. |
 
+These are the built-in defaults. [Guided setup](configuration.md#task-ratings)
+can split a tier by task rating and price, saving the resulting
+`category_pools` as an explicit Agent workflow.
+
 The classifier sees the assignment text, not prerequisite results. A mapped
 category takes precedence over role and effort rules and skips the workload
 model call. Disabled categories or a missing tier use existing workload
-routing. An enrolled tier that is busy, cooling down or off schedule follows
-the queue policy instead of switching tiers. Explicit exceptional promotions
-still apply. Worker tool requests go to the client; the result returns to
-the same worker without another category decision. `agent-complex` handles
+routing. An enrolled tier that is busy, rate-limited by its request allowance
+or off schedule follows the queue policy instead of switching tiers. Explicit
+exceptional promotions and [provider quota failover](routing.md#provider-quota-failover)
+still apply. Worker tool requests go to the client; the result normally returns
+to the same worker without another category decision. `agent-complex` handles
 coordinator retries and synthesis unless [overridden](#remote-planners-and-cost).
 
 To customize this mapping, edit `category_pools` on the `execute` step of

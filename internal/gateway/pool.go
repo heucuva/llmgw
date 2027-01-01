@@ -107,6 +107,11 @@ type contextRetry struct {
 	rejected map[string]bool
 }
 
+type quotaRetry struct {
+	rejected map[string]bool
+	overflow bool
+}
+
 type requirements struct {
 	privateDelegation bool
 	workflow          string
@@ -121,6 +126,7 @@ type requirements struct {
 	identity          string
 	match             historyKey
 	contextRetry      *contextRetry
+	quotaRetry        *quotaRetry
 	localOnly         bool
 	retry             bool
 	planRetry         bool
@@ -289,11 +295,18 @@ type slot struct {
 }
 
 type modelState struct {
-	active   int
-	capacity int
-	groups   []*workerGroup
-	cooldown *cooldown
-	prefill  prefill
+	active     int
+	capacity   int
+	groups     []*workerGroup
+	cooldown   *cooldown
+	quotaUntil time.Time
+	prefill    prefill
+}
+
+func (workers *pool) coolQuota(name string) {
+	workers.mu.Lock()
+	defer workers.mu.Unlock()
+	workers.models[name].quotaUntil = workers.now().Add(time.Duration(workers.runtime.QuotaCooldown))
 }
 
 type prefill struct {
@@ -527,6 +540,10 @@ func (workers *pool) resumeComponent(ctx context.Context, groupName, model strin
 
 		mode := reservationMode{pinned: true, retry: needs.planRetry}
 		return workers.waitForSlot(ctx, facts, mode, func(now time.Time) (*workerGroup, int, error) {
+			if now.Before(entry.model.quotaUntil) {
+				return group, -1, errInsufficientQuota
+			}
+
 			if reason, closed := entry.inactive(now, entry.worker.modelCooldown); closed {
 				return group, -1, reason
 			}
@@ -580,9 +597,16 @@ func (workers *pool) acquireCompactor(needs requirements) (Endpoint, func(), err
 	needs.compacting = true
 	last := ErrUnsupported
 	for _, group := range workers.compactors {
-		index, err := workers.promote(group, needs, now)
+		var index int
+		var err error
+		if needs.quotaRetry == nil {
+			index, err = workers.promote(group, needs, now)
+		} else {
+			index, err = group.choose(ChatAPI, needs, now)
+		}
+
 		if err == nil {
-			return workers.reserve(group, index, now, reservationMode{})
+			return workers.reserve(group, index, now, reservationMode{retry: needs.quotaRetry != nil})
 		}
 
 		last = err
@@ -591,7 +615,7 @@ func (workers *pool) acquireCompactor(needs requirements) (Endpoint, func(), err
 	return Endpoint{}, nil, last
 }
 
-func (workers *pool) compactorRounds(worker *Endpoint, round, limit int) int {
+func (workers *pool) compactorRounds(worker *Endpoint, fresh bool, remaining int) int {
 	workers.mu.Lock()
 	defer workers.mu.Unlock()
 	now := workers.now()
@@ -607,7 +631,7 @@ func (workers *pool) compactorRounds(worker *Endpoint, round, limit int) int {
 			continue
 		}
 
-		if round > 1 {
+		if !fresh {
 			if _, closed := entry.inactive(now, entry.cooldown); closed {
 				return 0
 			}
@@ -617,7 +641,7 @@ func (workers *pool) compactorRounds(worker *Endpoint, round, limit int) int {
 			}
 		}
 
-		return 1 + min(limit-round, entry.cooldown.remaining(now))
+		return 1 + min(remaining-1, entry.cooldown.remaining(now))
 	}
 
 	return 0
@@ -660,7 +684,7 @@ func (workers *pool) choose(work Workload, api string, needs requirements, now t
 			return group, index, nil
 		}
 
-		if err != ErrUnsupported && (result == ErrUnsupported || err == ErrBusy && result != ErrBusy) {
+		if err != ErrUnsupported && (result == ErrUnsupported || result != ErrBusy && (err == ErrBusy || err == errInsufficientQuota)) {
 			unavailable = group
 			result = err
 		}
@@ -717,7 +741,24 @@ func (workers *pool) reselect(ctx context.Context, previous reservation, needs r
 			index, err := workers.exceptional.choose(ChatAPI, needs, now)
 			return workers.exceptional, index, err
 		default:
-			return workers.choose(previous.work, previous.facts.API, needs, now)
+			if needs.quotaRetry == nil {
+				return workers.choose(previous.work, previous.facts.API, needs, now)
+			}
+
+			if needs.targetPool == "" {
+				preferred := needs
+				preferred.targetPool = previous.worker.Pool
+				if group, index, err := workers.choose(previous.work, previous.facts.API, preferred, now); err == nil {
+					return group, index, nil
+				}
+			}
+
+			if !needs.quotaRetry.overflow {
+				return workers.choose(previous.work, previous.facts.API, needs, now)
+			}
+
+			needs.escalation = ""
+			return workers.pick(previous.work, previous.facts.API, needs, now)
 		}
 	})
 	if err != nil {
@@ -898,18 +939,29 @@ func (workers *pool) acquire(work Workload, api string, needs requirements) (End
 
 func (workers *pool) pick(work Workload, api string, needs requirements, now time.Time) (*workerGroup, int, error) {
 	group, best, err := workers.choose(work, api, needs, now)
-	if needs.targetPool != "" && (needs.categoryStep == nil || needs.escalation == "") {
+	if needs.targetPool != "" && needs.categoryStep == nil {
 		return group, best, err
 	}
 
+	eligible := work != Classification && !needs.retry && !needs.localOnly && api == ChatAPI
+	if !eligible {
+		return group, best, err
+	}
+
+	quota := err == errInsufficientQuota
+	capacity := needs.targetPool == "" && (err == ErrBusy || err == ErrUnsupported)
 	var overflow bool
-	if needs.targetPool == "" && api == ChatAPI && !needs.localOnly && !needs.retry && workers.allowsOverflow(work) && (err == ErrBusy || err == ErrUnsupported) {
+	if (capacity || quota) && workers.allowsOverflow(work) {
 		overflow, _ = workers.policy.overflow.Decide(overflowFacts{
-			requestFacts: requestFacts{API: api, Vision: needs.vision, Effort: needs.effort},
-			Label:        string(work), Busy: err == ErrBusy, Unsupported: err == ErrUnsupported,
+			requestFacts:   requestFacts{API: api, Vision: needs.vision, Effort: needs.effort},
+			Label:          string(work),
+			Busy:           err == ErrBusy,
+			Unsupported:    err == ErrUnsupported,
+			QuotaExhausted: quota,
 		})
 	}
-	if work != Classification && !needs.retry && !needs.localOnly && api == ChatAPI && (needs.escalation != "" || overflow) {
+
+	if needs.escalation != "" || overflow {
 		if index, specialErr := workers.promote(workers.exceptional, needs, now); specialErr == nil {
 			group, best, err = workers.exceptional, index, nil
 		} else if err == ErrUnsupported || (needs.loopRetry && needs.escalation != "") {
@@ -962,7 +1014,7 @@ func (entry *slot) inactive(now time.Time, timer *cooldown) (inactivePool, bool)
 }
 
 func (entry *slot) allowance(now time.Time) int {
-	if !entry.schedule.Open(now) {
+	if now.Before(entry.model.quotaUntil) || !entry.schedule.Open(now) {
 		return 0
 	}
 
@@ -1020,6 +1072,14 @@ func (group *workerGroup) selectWorker(api string, needs requirements, now time.
 		}
 
 		if ((group.Name != plannerPool || needs.compacting) && !slices.Contains(candidate.APIs, api)) || !candidate.supports(needs) {
+			continue
+		}
+
+		if now.Before(entry.model.quotaUntil) || needs.quotaRetry != nil && needs.quotaRetry.rejected[candidate.Name] {
+			if result != ErrBusy {
+				result = errInsufficientQuota
+			}
+
 			continue
 		}
 

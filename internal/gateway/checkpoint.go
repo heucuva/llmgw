@@ -39,6 +39,7 @@ var defaultRecoveryReply = defaultMessages.Planner.RecoveryReply
 type PlannerPolicy struct {
 	StreamProgress          *bool               `json:"stream_progress,omitempty"`
 	StreamUpstreamResponses *bool               `json:"stream_upstream_responses,omitempty"`
+	ChatInputFallback       *bool               `json:"chat_fallback_on_invalid_input,omitempty"`
 	ClientTools             map[string]string   `json:"client_tools,omitzero"`
 	ToolDescriptions        map[string]string   `json:"tool_descriptions,omitempty"`
 	ClientPrompt            string              `json:"client_prompt,omitempty"`
@@ -94,6 +95,10 @@ func (policy PlannerPolicy) withDefaults() PlannerPolicy {
 
 	if policy.StreamUpstreamResponses == nil {
 		policy.StreamUpstreamResponses = new(true)
+	}
+
+	if policy.ChatInputFallback == nil {
+		policy.ChatInputFallback = new(true)
 	}
 
 	if policy.ClientTools == nil {

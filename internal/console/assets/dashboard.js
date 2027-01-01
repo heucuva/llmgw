@@ -288,15 +288,13 @@ function renderDistribution(id, selected) {
 function graph(canvas, bins, fields, spark = false) {
   const style = getComputedStyle(canvas);
   const spending = fields[0][0] === 'cost';
-  const missingSample = spark ? 0 : null;
   const color = name => style.getPropertyValue(name).trim();
   const labels = bins.map(bin => clock.format(bin.time * 1000));
   const datasets = fields.map(([field, label, variable = '--accent']) => {
-    const data = bins.map(bin => measured.has(field) && !bin[field] ? missingSample : bin[field]);
-    const pointRadius = data.map((value, index) => value != null && data[index - 1] == null && data[index + 1] == null ? 3 : 0);
+    const data = bins.map(bin => bin[field] ?? 0);
     return {
       label, data, borderColor: color(variable), backgroundColor: `${color(variable)}20`,
-      fill: true, borderWidth: 2, pointRadius, pointHoverRadius: 4, cubicInterpolationMode: 'monotone',
+      fill: true, borderWidth: 2, pointRadius: data.length === 1 ? 3 : 0, pointHoverRadius: 4, cubicInterpolationMode: 'monotone',
     };
   });
   const existing = graphs.get(canvas);
@@ -319,7 +317,11 @@ function graph(canvas, bins, fields, spark = false) {
             callback: value => spending ? costNumber.format(value) : compact.format(value) } },
       },
       plugins: {
-        tooltip: { enabled: !spark, callbacks: { label: point => `${point.dataset.label}: ${spending ? costNumber.format(point.parsed.y) : number(+point.parsed.y.toFixed(2))}` } },
+        tooltip: {
+          enabled: !spark,
+          filter: point => !measured.has(fields[point.datasetIndex][0]) || point.parsed.y > 0,
+          callbacks: { label: point => `${point.dataset.label}: ${spending ? costNumber.format(point.parsed.y) : number(+point.parsed.y.toFixed(2))}` },
+        },
         legend: { display: !spark, position: 'bottom', align: 'start', labels: {
           color: color('--muted'), usePointStyle: true, pointStyle: 'line', boxWidth: 16, font: { family: 'Manrope', size: 12 },
         } },

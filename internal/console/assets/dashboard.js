@@ -178,6 +178,72 @@ function renderProgress(requests) {
   table('progress-rows', rows, requests.length ? 'No matching requests' : 'No live requests');
 }
 
+const failureHash = fields => `#failures?${new URLSearchParams(fields)}`;
+const failureTime = new Intl.DateTimeFormat([], {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'});
+const failureStatus = item => item.error_status ? `HTTP ${item.status} / error ${item.error_status}` :
+  item.status >= 200 && item.status < 300 ? `HTTP ${item.status} / stream failed` : `HTTP ${item.status}`;
+const blockers = {
+  capacity: 'Eligible slots busy', pool_limit: 'Pool concurrency limit reached',
+  queue_order: 'Earlier requests waiting', schedule: 'Outside schedule', cooldown: 'In cooldown',
+};
+let dismissedFailure;
+
+function failureNotice(failures, page) {
+  const latest = failures[0];
+  const notice = byID('failure-notice');
+  byID('failure-badge').hidden = !latest;
+  text('failure-badge', number(failures.length));
+  if (!latest) {
+    notice.hidden = true;
+    dismissedFailure = undefined;
+    return;
+  }
+  const key = `${latest.time}/${latest.number}`;
+  notice.hidden = page === 'failures' || dismissedFailure === key;
+  if (notice.hidden || notice.dataset.failure === key) return;
+  notice.dataset.failure = key;
+  text('failure-title', `Request #${latest.number} failed · ${failureStatus(latest)} · ${failureTime.format(new Date(latest.time))}`);
+  text('failure-detail', [latest.username, latest.workflow, latest.stage, latest.pool, latest.model, latest.reason].filter(Boolean).join(' · '));
+  byID('dismiss-failure').onclick = () => {
+    dismissedFailure = key;
+    notice.hidden = true;
+  };
+}
+
+function renderFailures(failures) {
+  const query = new URLSearchParams(location.hash.split('?')[1]);
+  const model = query.get('model'), pool = query.get('pool');
+  byID('failure-clear').hidden = !model && !pool;
+  const rows = [];
+  for (const item of failures) {
+    if ((model && item.model !== model) || (pool && item.pool !== pool)) continue;
+    const when = failureTime.format(new Date(item.time));
+    const status = failureStatus(item);
+    const context = [item.pinned && `Pinned to ${item.pinned}`, blockers[item.blocked],
+      item.upstream_status && `Upstream HTTP ${item.upstream_status}`].filter(Boolean).join(' · ');
+    if (!matches('failure-filter', [when, `#${item.number}`, item.id, item.api, status, item.username, item.workflow,
+      item.stage, item.pool, item.model, item.reason, item.code, context])) continue;
+    const request = node('span', when);
+    request.append(node('small', `#${item.number} · ${item.api}`));
+    if (item.id) {
+      const id = node('small', item.id);
+      id.className = 'mono';
+      request.append(id);
+    }
+    const outcome = node('span', status);
+    outcome.className = 'pill expired';
+    const detail = node('div', outcome);
+    detail.append(' ', node('strong', item.code), node('div', item.reason));
+    if (context) detail.append(node('small', context));
+    const stage = node('span', item.stage.replaceAll('_', ' '));
+    if (item.round) stage.append(node('small', `Round ${item.round}`));
+    rows.push([request, detail, item.username || '—', item.workflow || '—', stage,
+      item.pool ? poolLink(item.pool) : '—', item.model || '—', elapsed(item.elapsed_ms)]);
+  }
+  text('failure-count', [`${number(rows.length)} of ${number(failures.length)}`, model, pool].filter(Boolean).join(' · '));
+  table('failure-rows', rows, failures.length ? 'No matching failures' : 'No failed requests');
+}
+
 function renderPoolSummary(pools) {
   const rows = [];
   for (const pool of pools) {
@@ -290,6 +356,14 @@ function modelTable(models, empty, pool) {
   const columns = [['Registration', model => model.name, model => model.name]];
   if (!pool) columns.push(['Memberships', memberships, model => model.pools.length, 'Number of pools']);
   columns.push(['Slots', meter, model => model.active, 'Slots in use, then available slots']);
+  columns.push(['Failures', model => {
+    if (!model.failures) return '0';
+    const link = node('a', number(model.failures));
+    link.href = failureHash(pool ? {model: model.name, pool: pool.name} : {model: model.name});
+    link.className = 'pill expired';
+    link.title = `View recent failed requests for ${model.name}`;
+    return link;
+  }, model => model.failures, 'Recent failed requests associated with this model, excluding queue failures']);
   if (pool?.strategy === 'fastest') {
     columns.push(['Warm-up', warmupMeter, null, 'Current successful latency samples / configured target for this pool']);
   }
@@ -302,7 +376,8 @@ function modelTable(models, empty, pool) {
     ['Mean time', meanTime, model => model.calls ? model.mean_ms : null],
     count('Input', 'input_tokens'), count('Output', 'output_tokens'),
     ['Tok/s', model => model.output_rate ? metric(model.output_rate, 1) : 'N/A', model => model.output_rate || null],
-    count('Warnings', 'reasoning_warnings'), count('Stops', 'reasoning_stops'),
+    count('Warnings', 'reasoning_warnings', 'Reasoning watchdog warnings only'),
+    count('Stops', 'reasoning_stops', 'Reasoning watchdog stops only'),
   );
   const header = byID(pool ? 'pool-columns' : 'model-columns');
   if (header.cells.length !== columns.length) {
@@ -318,8 +393,18 @@ function modelTable(models, empty, pool) {
   table(pool ? 'pool-members' : 'model-rows', rows, empty);
 }
 
-function renderPool(pools) {
+function withFailures(models, failures) {
+  const counts = new Map();
+  for (const {model} of failures) {
+    if (model) counts.set(model, (counts.get(model) || 0) + 1);
+  }
+  return models.map(model => ({...model, failures: counts.get(model.name) || 0}));
+}
+
+function renderPool(pools, failures) {
   const select = byID('pool-select');
+  const link = byID('pool-failures');
+  link.hidden = true;
   options(select, pools.length ? pools.map(pool => [pool.name, pool.name]) : [['', 'No active pools']]);
   select.disabled = !pools.length;
   byID('pool-view').hidden = !pools.length;
@@ -339,7 +424,11 @@ function renderPool(pools) {
   text('pool-timeouts', number(pool.queue_timeout));
   text('pool-disabled', number(pool.queue_disabled));
   text('pool-inactive', number(pool.pool_inactive));
-  const members = pool.members || [];
+  const recent = failures.filter(item => item.pool === pool.name);
+  link.hidden = !recent.length;
+  link.href = failureHash({pool: pool.name});
+  link.textContent = `${number(recent.length)} recent failure${recent.length === 1 ? '' : 's'}`;
+  const members = withFailures(pool.members || [], recent);
   text('pool-member-count', number(members.length));
   modelTable(members, 'No enabled models', pool);
   renderDistribution('pool-distribution', members);
@@ -642,6 +731,8 @@ export function dashboard(status, page, controlling) {
   lastPage = page;
   const { completed, failed, canceled, active, server_state: state, uptime_seconds: up, cache } = status;
   const models = status.models || [], pools = status.pools || [], bins = status.history || [];
+  const failures = status.recent_failures || [];
+  failureNotice(failures, page);
   const used = sum(models, 'active'), queued = sum(pools, 'queued');
   const unlimited = models.some(model => model.available === 'unlimited');
   const available = unlimited ? 'unlimited' : sum(models, 'available');
@@ -695,10 +786,12 @@ export function dashboard(status, page, controlling) {
     renderGraphs(byID('home-charts'), bins, series.slice(0, 2));
   } else if (page === 'live-requests') {
     renderProgress(status.progress || []);
+  } else if (page === 'failures') {
+    renderFailures(failures);
   } else if (page === 'models') {
-    renderModels(models);
+    renderModels(withFailures(models, failures));
   } else if (page === 'pools') {
-    renderPool(pools);
+    renderPool(pools, failures);
   } else if (page === 'cache') {
     const hits = status.reads_cached || 0, misses = status.reads_missed || 0;
     text('cache-mode', cache?.quota ? (cache.persistent ? 'Persistent' : 'Temporary') : (state === 'running' ? 'Planner disabled' : 'Not open'));

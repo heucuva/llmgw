@@ -1055,6 +1055,7 @@ func TestPromptProfiles(t *testing.T) {
 	config.Router.WorkflowPrompt = ""
 	config.Prompts = ModelPrompts{
 		ToolCallCorrection: "Retry.\nOnly use \"visible\" functions.",
+		RequiredAction:     "Take action.",
 		DoctorNotes:        map[string]string{"health": "Health fixture."},
 		WorkflowExamples:   []WorkflowExample{},
 	}
@@ -1079,7 +1080,7 @@ func TestPromptProfiles(t *testing.T) {
 	}
 
 	for _, invalid := range []ModelPrompts{
-		{ToolCallCorrection: "\t"}, {Decision: " "}, {ResearchReview: "\n"},
+		{ToolCallCorrection: "\t"}, {RequiredAction: " "}, {Decision: " "}, {ResearchReview: "\n"},
 		{ReadMatches: "{tool}"}, {HostedFlow: "{data} {outputs}"}, {WorkContext: "{goal} {data} {data}"},
 		{DoctorNotes: map[string]string{"unknown": "note"}}, {DoctorNotes: map[string]string{"overview": "  "}},
 		{WorkflowExamples: []WorkflowExample{{Task: "missing label"}}},

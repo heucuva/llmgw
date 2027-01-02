@@ -876,6 +876,7 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 	input := http.MaxBytesReader(out, req.Body, int64(settings.RequestBytes))
 	entry, _ := req.Context().Value(identityKey{}).(apikey.Entry)
 	activity := requestLog{ResponseWriter: out, logger: gateway.options.Logger, stage: "input", stats: gateway.workers.stats}
+	activity.api = api
 	activity.username = entry.Username
 	activity.metricBytes = int(settings.MetricBytes)
 	activity.keyName = entry.Name
@@ -1015,6 +1016,7 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 		}
 
 		progress := gateway.track(entry, api, req.Header.Get(ProgressIDHeader), activity.start)
+		activity.tracked = progress
 		defer gateway.progress.Delete(progress.id)
 		ctx = context.WithValue(ctx, progressKey{}, &progress.main)
 	}
@@ -1202,6 +1204,7 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 			var limit *completionLimitError
 			switch {
 			case errors.As(err, &limit):
+				activity.cause = err
 				activity.plannerError = fmt.Sprintf("%s round=%d", limit.reason, activity.planRound)
 				out.Header().Set(EndpointHeader, limit.worker.Name)
 				out.Header().Set(PoolHeader, limit.worker.Pool)
@@ -1335,6 +1338,7 @@ func providerInputError(err error) bool {
 }
 
 func (gateway *router) writeRouteError(out *requestLog, status int, err error) {
+	out.cause = err
 	if providerInputError(err) {
 		status = http.StatusBadRequest
 	}
@@ -1366,8 +1370,7 @@ func (gateway *router) writeRouteError(out *requestLog, status int, err error) {
 		gateway.workers.stats.busyResponse()
 		delay := time.Duration(gateway.workers.runtime.RetryAfter)
 		seconds := 1 + int64((delay-1)/time.Second)
-		out.plannerError = fmt.Sprintf("%s pool=%s", busy.reason, busy.pool)
-		out.Header().Set(PoolHeader, busy.pool)
+		out.capacityFailure(busy)
 		out.Header().Set("Retry-After", fmt.Sprint(seconds))
 		out.Header().Set("Content-Type", "application/json")
 		out.WriteHeader(gateway.workers.runtime.BusyStatus)

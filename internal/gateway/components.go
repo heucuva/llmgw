@@ -92,6 +92,7 @@ type planState struct {
 }
 
 var errToolCallLimit = errors.New("model exceeded parallel tool call limit")
+var errMissingAction = errors.New("planner did not delegate, request a tool or consult the cache")
 
 func (policy planningPolicy) callLimit(options map[string]json.RawMessage) int {
 	if string(options["parallel_tool_calls"]) == "false" {
@@ -209,22 +210,29 @@ func (gateway *router) complete(ctx context.Context, selected *reservation, body
 			}
 		}
 
-		if errors.Is(err, errInvalidBatch) {
+		if errors.Is(err, errInvalidBatch) || errors.Is(err, errMissingAction) {
 			if limit := gateway.planning.ToolCallRetries; limit != nil && corrections < *limit && ctx.Err() == nil && request.offered != nil {
 				var messages []planTurn
 				if json.Unmarshal(body["messages"], &messages) == nil {
+					prompt := gateway.prompts.ToolCallCorrection
+					reason := "invalid_batch"
+					if errors.Is(err, errMissingAction) {
+						prompt = gateway.prompts.RequiredAction
+						reason = "missing_action"
+					}
+
 					corrections++
 					body = maps.Clone(body)
-					body["messages"] = planJSON(append(messages, textTurn("system", gateway.prompts.ToolCallCorrection)))
+					body["messages"] = planJSON(append(messages, textTurn("system", prompt)))
 					if activity.logger != nil {
-						activity.printf("#%d tool_call_correction retry=%d", activity.id, corrections)
+						activity.printf("#%d tool_call_correction retry=%d reason=%s", activity.id, corrections, reason)
 					}
 
 					continue
 				}
 			}
 
-			status, err = http.StatusBadGateway, planFailure(errInvalidBatch.Error())
+			status, err = http.StatusBadGateway, worker.failure(err, err.Error())
 			turn = planTurn{}
 		}
 
@@ -412,6 +420,10 @@ func (gateway *router) generateTurn(ctx context.Context, selected reservation, r
 
 	if !validCallBatch(turn.ToolCalls, "stop") {
 		return planTurn{}, http.StatusBadGateway, errInvalidBatch
+	}
+
+	if needs.requireAction && !selected.compacting && len(turn.ToolCalls) == 0 {
+		return planTurn{}, http.StatusBadGateway, errMissingAction
 	}
 
 	completed = true

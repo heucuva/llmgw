@@ -62,6 +62,8 @@ type statistics struct {
 	mu           sync.Mutex
 	start        time.Time
 	totals       Status
+	failures     []RequestFailure
+	failureCount int64
 	minutes      []Minute
 	latencies    []time.Duration
 	elapsed      time.Duration
@@ -118,6 +120,12 @@ func (stats *statistics) finish(activity *requestLog, result string, elapsed tim
 
 	switch result {
 	case "failed":
+		if stats.failures == nil {
+			stats.failures = make([]RequestFailure, recentFailureLimit)
+		}
+
+		stats.failures[stats.failureCount%recentFailureLimit] = activity.failureSnapshot(elapsed)
+		stats.failureCount++
 		totals.Failed++
 		bin.Failed++
 	case "canceled":

@@ -51,6 +51,8 @@ type capacityError struct {
 	pool    string
 	reason  string
 	timeout time.Duration
+	blocked string
+	pinned  string
 }
 
 func (busy *capacityError) Unwrap() error {
@@ -150,6 +152,7 @@ type requirements struct {
 	retry             bool
 	planRetry         bool
 	toolCallRetry     bool
+	requireAction     bool
 	vision            bool
 	streaming         bool
 	chatTools         bool
@@ -637,7 +640,7 @@ func (workers *pool) resumeComponent(ctx context.Context, groupName, model strin
 		}
 
 		mode := reservationMode{pinned: true, retry: needs.planRetry}
-		return workers.waitForSlot(ctx, facts, mode, func(now time.Time) (*workerGroup, int, error) {
+		worker, release, err := workers.waitForSlot(ctx, facts, mode, func(now time.Time) (*workerGroup, int, error) {
 			if !entry.worker.accountReady(needs.username, now) {
 				return group, -1, ErrUnsupported
 			}
@@ -656,6 +659,11 @@ func (workers *pool) resumeComponent(ctx context.Context, groupName, model strin
 
 			return group, index, nil
 		})
+		if busy, ok := err.(*capacityError); ok {
+			busy.pinned = model
+		}
+
+		return worker, release, err
 	}
 
 	return Endpoint{}, nil, ErrUnsupported
@@ -938,7 +946,7 @@ func (workers *pool) waitForSlot(ctx context.Context, facts requestFacts, mode r
 
 		case closed:
 			if !limits.WaitInactive {
-				return Endpoint{}, nil, workers.stats.unavailable(group.Name, poolInactive, 0)
+				return Endpoint{}, nil, workers.blocked(group, poolInactive, err, 0)
 			}
 
 		case err != ErrBusy:
@@ -947,11 +955,11 @@ func (workers *pool) waitForSlot(ctx context.Context, facts requestFacts, mode r
 
 		if ready == nil {
 			if limits.MaxWaiters == 0 {
-				return Endpoint{}, nil, workers.stats.unavailable(group.Name, queueDisabled, 0)
+				return Endpoint{}, nil, workers.blocked(group, queueDisabled, err, 0)
 			}
 
 			if len(group.waiters) >= limits.MaxWaiters {
-				return Endpoint{}, nil, workers.stats.unavailable(group.Name, queueFull, 0)
+				return Endpoint{}, nil, workers.blocked(group, queueFull, err, 0)
 			}
 
 			ready = make(chan struct{}, 1)
@@ -968,7 +976,7 @@ func (workers *pool) waitForSlot(ctx context.Context, facts requestFacts, mode r
 
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return Endpoint{}, nil, workers.stats.unavailable(group.Name, queueTimeout, time.Duration(limits.Timeout))
+			return Endpoint{}, nil, workers.blocked(group, queueTimeout, err, time.Duration(limits.Timeout))
 		}
 
 		if progress != nil {
@@ -1003,6 +1011,24 @@ func (workers *pool) waitForSlot(ctx context.Context, facts requestFacts, mode r
 		timer.Stop()
 		workers.mu.Lock()
 	}
+}
+
+func (workers *pool) blocked(group *workerGroup, reason string, cause error, timeout time.Duration) *capacityError {
+	busy := workers.stats.unavailable(group.Name, reason, timeout)
+	switch inactive, closed := cause.(inactivePool); {
+	case closed && inactive.cooldown > 0:
+		busy.blocked = "cooldown"
+	case closed:
+		busy.blocked = "schedule"
+	case cause == nil:
+		busy.blocked = "queue_order"
+	case group.Capacity > 0 && group.Capacity.Remaining(group.active) == 0:
+		busy.blocked = "pool_limit"
+	default:
+		busy.blocked = "capacity"
+	}
+
+	return busy
 }
 
 func (group *workerGroup) dequeue(ready chan struct{}) {

@@ -938,6 +938,35 @@ This does not change the listener's aggregate `GET /v1/status` or the
 per-key scope of `GET /v1/progress`. Keep admin credentials on the console
 port; never configure them as model credentials.
 
+### Request failures
+
+The console shows the latest failure on every dashboard page, including
+**Models**, even if the request finished between refreshes. Dismissing the
+notice hides it until another request fails. **Failures** lists the last 100
+failed requests, newest first. Search for a terminal request number such as
+`#26`, a live request ID, user, workflow, API, stage, pool, model or reason.
+Select a failure count in **Models** or **Pools** to filter the list.
+
+These counts cover retained terminal failures, not all generation attempts.
+**Warnings** and **Stops** are reasoning watchdog events. Canceled requests
+and successful retries do not add failures. A stream can fail after HTTP 200;
+the list shows the subsequent error status when known.
+
+* `missing_action`: the model returned HTTP 200 but the planner required a
+  tool call. Check the model's tool support and the
+  [private correction budget](planning.md#queuing-tool-calls).
+* `queue_timeout`: no eligible reservation was available before the local
+  deadline. This is not a provider rate limit. Check the recorded pool,
+  blocking reason and any pinned continuation before changing queue settings.
+  A different model may be idle but ineligible. A queue failure is not charged
+  to the prior coordinator or to the model a continuation was waiting for.
+
+The authenticated console's `GET /api/status` returns `recent_failures` even
+without a keyed listener. History stays in memory across profile reloads and
+clears on gateway restart. No prompt, tool payload, provider response text,
+key identity or caller-supplied progress ID is stored. Listener status and
+progress endpoints do not expose this history.
+
 ### Console automation
 
 For automation, send an empty `POST /api/start`, `POST /api/restart` or

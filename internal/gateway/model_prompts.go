@@ -11,6 +11,7 @@ import (
 // ModelPrompts covers gateway-generated text not already owned by a feature policy.
 type ModelPrompts struct {
 	ToolCallCorrection string            `json:"tool_call_correction,omitempty"`
+	RequiredAction     string            `json:"required_action,omitempty"`
 	DiscoveryFeedback  string            `json:"discovery_feedback,omitempty"`
 	ReadMatches        string            `json:"read_matches,omitempty"`
 	ResearchSystem     string            `json:"research_system,omitempty"`
@@ -45,6 +46,7 @@ func (gateway *router) configurePrompts(config Config) {
 func (config Config) modelPrompts() ModelPrompts {
 	p, defaults := config.Prompts, defaultMessages.ModelPrompts
 	p.ToolCallCorrection = cmp.Or(p.ToolCallCorrection, defaults.ToolCallCorrection)
+	p.RequiredAction = cmp.Or(p.RequiredAction, defaults.RequiredAction)
 	p.DiscoveryFeedback = cmp.Or(p.DiscoveryFeedback, defaults.DiscoveryFeedback)
 	p.ReadMatches = cmp.Or(p.ReadMatches, defaults.ReadMatches)
 	p.ResearchSystem = cmp.Or(p.ResearchSystem, defaults.ResearchSystem)
@@ -85,7 +87,8 @@ func (config Config) modelPrompts() ModelPrompts {
 func (p ModelPrompts) fragments() map[string]string {
 	fields := map[string]string{
 		"tool_call_correction": p.ToolCallCorrection, "discovery_feedback": p.DiscoveryFeedback,
-		"read_matches": p.ReadMatches, "decision": p.Decision, "skill_draft": p.SkillDraft,
+		"required_action": p.RequiredAction,
+		"read_matches":    p.ReadMatches, "decision": p.Decision, "skill_draft": p.SkillDraft,
 		"research_system": p.ResearchSystem, "research_planning": p.ResearchPlanning,
 		"research_synthesis": p.ResearchSynthesis, "research_review": p.ResearchReview,
 		"hosted_flow": p.HostedFlow, "work_context": p.WorkContext, "text_attachment": p.TextAttachment,

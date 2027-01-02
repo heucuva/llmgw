@@ -657,6 +657,7 @@ func (runner *planTools) plannerTurn(requireAction bool) (planTurn, int, error) 
 
 	needs.planning = true
 	needs.privateDelegation = plan.Run != nil
+	needs.requireAction = requireAction
 	if !plan.Reviewed && len(view.Tools) > 0 {
 		needs.menu = newToolWindow("coordinator", plan.Workflow, "", plan.Messages)
 		if plan.Workflow != "" {
@@ -686,7 +687,7 @@ func (runner *planTools) plannerTurn(requireAction bool) (planTurn, int, error) 
 		if needs.privateDelegation && len(view.Tools) == 0 && !needs.toolCallRetry && policy.MaxCalls > 1 {
 			delete(request, "parallel_tool_calls")
 		}
-		if requireAction && (request["tool_choice"] == nil || string(request["tool_choice"]) == `"auto"`) {
+		if requireAction && (request["tool_choice"] == nil || string(request["tool_choice"]) == `"auto"` || string(request["tool_choice"]) == "null") {
 			request["tool_choice"] = json.RawMessage(`"required"`)
 		}
 
@@ -750,10 +751,6 @@ func (runner *planTools) plannerTurn(requireAction bool) (planTurn, int, error) 
 			if restricted(call.Function.Name) {
 				return planTurn{}, http.StatusBadGateway, planFailure("planner requested a restricted coordination tool")
 			}
-		}
-
-		if requireAction && len(turn.ToolCalls) == 0 {
-			return planTurn{}, http.StatusBadGateway, planFailure("planner did not delegate, request a tool or consult the cache")
 		}
 
 		proposal.messages, proposal.worker = messages, selected.worker

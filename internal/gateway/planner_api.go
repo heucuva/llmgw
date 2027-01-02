@@ -379,7 +379,14 @@ func (gateway *router) planStreamError(activity *requestLog, api string, status 
 		failure = gateway.workers.runtime.quotaError()
 	}
 
+	activity.cause = cause
+	activity.errorStatus = status
 	activity.plannerError = fmt.Sprintf("planner HTTP %d round=%d code=%s", status, activity.planRound, failure["code"])
+	var busy *capacityError
+	if errors.As(cause, &busy) {
+		activity.capacityFailure(busy)
+	}
+
 	if api == ResponsesAPI {
 		failure["type"], failure["sequence_number"], failure["param"] = "error", 0, nil
 		fmt.Fprintf(streamWriter{activity}, "event: error\ndata: %s\n\n", planJSON(failure))

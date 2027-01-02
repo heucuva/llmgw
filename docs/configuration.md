@@ -210,6 +210,7 @@ prompts:
   tool_call_correction: >-
     No calls ran. Retry with only the offered functions, unique IDs and
     arguments matching their JSON schemas. If blocked, explain what is missing.
+  required_action: 'This step requires a call. Use an offered function now.'
   discovery_feedback: 'Use only the newly offered tools. Do not guess names.'
   doctor_notes:
     quickstart: 'Run llmgw setup, then llmgw serve. Use llmgw doctor to check the profile.'
@@ -228,7 +229,7 @@ its contents. Combined messages and tools still need to fit the model budget.
 
 | Keys under `prompts` | Use |
 | --- | --- |
-| `tool_call_correction`, `discovery_feedback` | Private invalid-call retry and private tool-search result. |
+| `tool_call_correction`, `required_action`, `discovery_feedback` | Private invalid-call correction, missing mandatory action reminder and tool-search result. Both corrections share `planner.tool_call_retries`. |
 | `research_system`, `research_planning`, `research_synthesis`, `research_review` | Common system instruction followed by the applicable report stage. Preserve the expected JSON response shapes. |
 | `decision`, `skill_draft` | Structured decisions and skill generation from quoted conversation turns. |
 | `memory_context`, `note_context`, `skill_context`, `workspace_context`, `doctor_context` | Headers for transient references. `user_request_label` separates each reference from the request. |

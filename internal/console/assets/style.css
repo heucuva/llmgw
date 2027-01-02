@@ -141,6 +141,19 @@ nav a[aria-current] { color: var(--accent); background: var(--tint); border-bott
 #changes p { font-size: 13px; margin-top: 2px }
 #changes[data-state=draining] { border-color: var(--accent); background: var(--tint) }
 #changes:is([data-state=invalid], [data-state=failed], [data-state=restart]) { border-color: var(--danger); background: var(--danger-tint) }
+#failure-notice { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; border-left: 4px solid var(--danger); background: var(--danger-tint); padding: 12px 16px; margin-bottom: 18px }
+#failure-notice > div { flex: 1 1 300px; min-width: 0; overflow-wrap: anywhere }
+#failure-notice strong, #failure-notice a, #pool-failures { color: var(--danger) }
+#failure-detail { font-size: 13px; margin-top: 3px }
+#failures .scroll { margin-top: 16px; max-height: max(320px, calc(100dvh - 280px)) }
+#failures th { position: sticky; top: 0 }
+#failures .search { margin-left: auto }
+#failures :is(th, td):not(:last-child) { text-align: left }
+#failures td:not(:first-child, :last-child) { white-space: normal; overflow-wrap: anywhere; min-width: 90px }
+#failures td:nth-child(2) { min-width: 280px; color: var(--ink); line-height: 1.65 }
+#failures small { display: block; color: var(--muted); font-weight: 560 }
+#failures .mono { user-select: all }
+#failures .pill { white-space: nowrap }
 .heading, .section-title { gap: 12px; flex-wrap: wrap; justify-content: space-between }
 .heading { margin-bottom: 18px }
 #workspace h1 { font-size: 22px; margin: 0 }

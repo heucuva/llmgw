@@ -254,6 +254,10 @@ func (workers *pool) inherit(old *pool) {
 		workers.stats = old.stats
 	} else {
 		workers.stats.start = time.Now()
+		old.stats.mu.Lock()
+		workers.stats.failures = slices.Clone(old.stats.failures)
+		workers.stats.failureCount = old.stats.failureCount
+		old.stats.mu.Unlock()
 	}
 
 	workers.stats.inheritCosts(old.stats, costs)

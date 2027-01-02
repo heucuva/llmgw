@@ -287,6 +287,68 @@ func TestPlannedBatchCorrection(t *testing.T) {
 	}
 }
 
+func TestRequiredActionCorrection(t *testing.T) {
+	const correction = "Fixture action required."
+	for _, api := range []string{ChatAPI, ResponsesAPI} {
+		t.Run(api, func(t *testing.T) {
+			var attempts atomic.Int32
+			handler, auth := adaptivePlannerHandler(t, api, func(out http.ResponseWriter, req *http.Request) {
+				if strings.HasPrefix(req.URL.Path, "/classify/") {
+					workflowReply(out, `{"workload":"workflow:agent"}`)
+					return
+				}
+
+				var request map[string]json.RawMessage
+				if err := json.NewDecoder(req.Body).Decode(&request); err != nil {
+					t.Error(err)
+					return
+				}
+
+				n := attempts.Add(1)
+				payload := string(planJSON(request))
+				if strings.Contains(payload, correction) != (n%2 == 0) || strings.Contains(payload, "private non-action") ||
+					!strings.Contains(string(request["tools"]), "lookup") || string(request["tool_choice"]) != `"required"` {
+					t.Errorf("attempt %d lost the required tools or used the wrong private correction", n)
+				}
+
+				switch n {
+				case 2:
+					sendPlan(out, api, false, planTurn{Role: "assistant", ToolCalls: []functionCall{adaptiveCall("fixed", "lookup", `{}`)}})
+				case 4:
+					sendPlan(out, api, false, planTurn{Role: "assistant", ToolCalls: []functionCall{adaptiveCall("bad", "invented", `{}`)}})
+				default:
+					sendPlan(out, api, false, textTurn("assistant", "private non-action"))
+				}
+			}, func(cfg *Config) {
+				cfg.Router = WorkflowRouting{}
+				cfg.Prompts.RequiredAction = correction
+				cfg.Planner.ToolCallRetries = new(1)
+			})
+			for i, code := range []string{"", "invalid_tool_batch", "missing_action"} {
+				out := workflowPost(handler, auth, ChatAPI, menuFixture(ChatAPI, "Continue.", "lookup"), nil)
+				recent := handler.AdminFailures()
+				if len(recent) != i || attempts.Load() != int32(2*(i+1)) || strings.Contains(out.Body.String(), "private non-action") {
+					t.Fatalf("unexpected history or retries: calls=%d failures=%+v", attempts.Load(), recent)
+				}
+
+				if code == "" {
+					if out.Code != http.StatusOK || !strings.Contains(out.Body.String(), "lookup") {
+						t.Fatal("missing corrected tool call")
+					}
+
+					continue
+				}
+
+				failure := recent[0]
+				if out.Code != http.StatusBadGateway || failure.Code != code || failure.Status != out.Code ||
+					failure.UpstreamStatus != http.StatusOK || failure.Model != "coordinator" || failure.Workflow != agentWorkflow {
+					t.Fatalf("expected %s, got %d %+v", code, out.Code, failure)
+				}
+			}
+		})
+	}
+}
+
 func TestToolMenuAgentDiscovery(t *testing.T) {
 	const feedback = "Only use \"offered\" tools.\nDo not guess."
 	var planner, worker atomic.Int32

@@ -30,6 +30,7 @@
     <nav class="wrap" hidden aria-label="Console">
       <a href="#overview"><i data-lucide="activity"></i>Home</a>
       <a href="#live-requests" id="live-link" hidden><i data-lucide="monitor"></i>Live requests</a>
+      <a href="#failures">Failures<span id="failure-badge" class="pill expired" hidden></span></a>
       <a href="#models"><i data-lucide="cpu"></i>Models</a>
       <a href="#pools"><i data-lucide="layers"></i>Pools</a>
       <a href="#cache"><i data-lucide="database"></i>Cache</a>
@@ -65,6 +66,11 @@
 
   <main id="workspace" class="wrap" hidden>
     <p id="alert" class="error" role="alert"></p>
+    <aside id="failure-notice" hidden>
+      <div role="status"><strong id="failure-title"></strong><p id="failure-detail"></p></div>
+      <a class="more" href="#failures">View failures<i data-lucide="arrow-right"></i></a>
+      <button id="dismiss-failure" class="icon" aria-label="Dismiss until the next failure" title="Dismiss until the next failure"><i data-lucide="x"></i></button>
+    </aside>
     <aside id="changes" hidden>
       <i data-lucide="file-cog"></i>
       <div role="status"><strong id="change-title"></strong><p id="change-detail"></p></div>
@@ -74,7 +80,7 @@
       <div class="heading"><h1>Activity</h1><span id="uptime" class="muted"></span><a class="more" href="#telemetry">Telemetry<i data-lucide="arrow-right"></i></a></div>
       <div class="activity-strip">
         <div><h2>Requests</h2><div class="figures"><span><b id="requests"></b>finished</span><span><b id="success"></b>success</span><span><b id="recent"></b>this minute</span></div></div>
-        <div><h2>Outcomes</h2><div class="figures"><span><b id="completed"></b>completed</span><span><b id="failed"></b>failed</span><span><b id="canceled"></b>canceled</span></div></div>
+        <div><h2>Outcomes</h2><div class="figures"><span><b id="completed"></b>completed</span><span><a href="#failures"><b id="failed"></b>failed</a></span><span><b id="canceled"></b>canceled</span></div></div>
         <div><h2>Capacity</h2><div class="figures"><span><b id="active"></b>in flight</span><span><b id="queued"></b>queued</span><span><b id="slots"></b>slots used</span></div></div>
       </div>
       <div id="media-summary" hidden></div>
@@ -128,11 +134,24 @@
 
     <section id="live-requests" hidden>
       <div class="heading"><h1 id="progress-title">Live requests</h1><span class="muted" id="progress-count"></span>
+        <a class="more" href="#failures">Recent failures<i data-lucide="arrow-right"></i></a>
         <label class="search"><i data-lucide="search"></i><input type="search" id="progress-filter" placeholder="Search requests" aria-label="Search requests"></label>
       </div>
       <div class="scroll inventory"><table aria-labelledby="progress-title">
         <thead><tr><th>Request</th><th>User</th><th>Workflow</th><th>Stage</th><th>Pool</th><th>Details</th><th>Received</th><th>Elapsed</th></tr></thead>
         <tbody id="progress-rows"></tbody>
+      </table></div>
+    </section>
+
+    <section id="failures" hidden>
+      <div class="heading"><h1 id="failure-heading">Request failures</h1><span class="muted" id="failure-count"></span>
+        <a id="failure-clear" class="more" href="#failures" hidden>Clear selection</a>
+        <label class="search"><i data-lucide="search"></i><input type="search" id="failure-filter" placeholder="Search failures" aria-label="Search failures"></label>
+      </div>
+      <p class="muted">Last 100 failed requests, newest first. Cleared on gateway restart. Queue failures are attributed to the pool, not a model.</p>
+      <div class="scroll inventory"><table aria-labelledby="failure-heading">
+        <thead><tr><th>Time / request</th><th>Failure</th><th>User</th><th>Workflow</th><th>Stage</th><th>Pool</th><th>Model</th><th>Elapsed</th></tr></thead>
+        <tbody id="failure-rows"></tbody>
       </table></div>
     </section>
 
@@ -149,6 +168,7 @@
     <section id="pools" hidden>
       <div class="heading"><h1>Pools</h1>
         <select id="pool-select" aria-label="Pool"></select><span class="muted" id="pool-strategy"></span>
+        <a class="more" id="pool-failures" hidden></a>
       </div>
       <div id="pool-view" hidden>
         <dl class="capacity-totals" aria-label="Pool capacity and queue">

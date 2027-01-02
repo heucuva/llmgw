@@ -9,7 +9,7 @@ const byID = id => document.getElementById(id);
 const show = (id, visible) => { byID(id).hidden = !visible; };
 const text = (id, value) => { byID(id).textContent = value; };
 const date = value => value ? new Date(value).toLocaleDateString() : 'Never';
-const pages = ['overview', 'live-requests', 'models', 'pools', 'cache', 'telemetry', 'costs', 'workflows', 'profile', 'keys', 'administration'];
+const pages = ['overview', 'live-requests', 'failures', 'models', 'pools', 'cache', 'telemetry', 'costs', 'workflows', 'profile', 'keys', 'administration'];
 const workflows = workflowView({ api, byID, show, text, element });
 const inference = inferenceView({ api, byID, show, text, element, workflows, dirty,
   saved: () => { revision = undefined; refresh().catch(report); } });
@@ -113,7 +113,7 @@ async function refresh() {
 function redraw() {
   if (snapshot && currentPage) dashboard(snapshot, currentPage, controlling);
 }
-for (const id of ['model-filter', 'pool-filter', 'progress-filter', 'cost-filter', 'model-pool', 'time-window']) byID(id).oninput = redraw;
+for (const id of ['model-filter', 'pool-filter', 'progress-filter', 'failure-filter', 'cost-filter', 'model-pool', 'time-window']) byID(id).oninput = redraw;
 for (const id of ['cost-items', 'cost-models']) {
   byID(id).onclick = () => {
     byID('cost-items').setAttribute('aria-pressed', String(id === 'cost-items'));
@@ -580,6 +580,10 @@ function navigate() {
   if (currentPage === 'live-requests') {
     byID('progress-rows').replaceChildren();
     byID('progress-filter').value = '';
+  }
+  if (currentPage === 'failures') {
+    byID('failure-rows').replaceChildren();
+    byID('failure-filter').value = '';
   }
   const [target] = location.hash.slice(1).split('?');
   currentPage = target === 'chat' ? 'workflows' : pages.includes(target) ? target : 'overview';

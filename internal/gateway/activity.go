@@ -32,9 +32,10 @@ var errResponsesInput = errors.New("provider rejected Responses input")
 
 type routeFailure struct {
 	error
-	reason   string
-	endpoint string
-	pool     string
+	reason         string
+	endpoint       string
+	pool           string
+	upstreamStatus int
 }
 
 func (failure *routeFailure) Unwrap() error {
@@ -194,7 +195,7 @@ func (worker Endpoint) upstreamFailure(api string, response *http.Response, caus
 		cause = errResponsesInput
 	}
 
-	return worker.failure(cause, reason)
+	return &routeFailure{error: cause, reason: reason, endpoint: worker.Name, pool: worker.Pool, upstreamStatus: response.StatusCode}
 }
 
 func requestStreamUsage(body map[string]json.RawMessage) {
@@ -220,6 +221,10 @@ type requestLog struct {
 	logger         *log.Logger
 	stats          *statistics
 	progress       *progressTask
+	tracked        *requestProgress
+	api            string
+	cause          error
+	errorStatus    int
 	metricBytes    int
 	username       string
 	keyName        string

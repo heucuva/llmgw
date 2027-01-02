@@ -344,7 +344,10 @@ func TestComponentCapacityTimeout(t *testing.T) {
 		const timeout = 3 * time.Second
 		config := DefaultConfig()
 		members := []Member{{Model: DefaultName}}
-		config.Pool(exceptionalPool).Members = members
+		spare := *config.Model(DefaultName)
+		spare.Name = "spare"
+		config.Models = append(config.Models, spare)
+		config.Pool(exceptionalPool).Members = []Member{{Model: DefaultName}, {Model: spare.Name}}
 		config.Pools = append(config.Pools, PoolConfig{Name: plannerPool, Members: members})
 		config.Rules.Queue = []decision.Rule[QueueLimits]{
 			{Then: QueueLimits{MaxWaiters: 1, Timeout: units.Duration(timeout)}},
@@ -369,6 +372,39 @@ func TestComponentCapacityTimeout(t *testing.T) {
 		}
 
 		workers := gateway.workers
+		if !workers.exceptional.slots[1].available(workers.exceptional) {
+			t.Fatal("expected an idle alternative to the pinned model")
+		}
+
+		handler := &Handler{router: &gateway}
+		for _, stream := range []bool{false, true} {
+			activity := requestLog{
+				ResponseWriter: httptest.NewRecorder(), stats: workers.stats, start: start,
+				stage: plannerPool, resumedBy: "previous", api: ChatAPI,
+			}
+			activity.stats.begin()
+			activity.Header().Set(EndpointHeader, "previous")
+			activity.Header().Set(PoolHeader, plannerPool)
+			if stream {
+				activity.WriteHeader(http.StatusOK)
+				gateway.planStreamError(&activity, ChatAPI, status, err)
+			} else {
+				gateway.writeRouteError(&activity, status, err)
+			}
+
+			activity.finish(t.Context())
+			failure := handler.AdminFailures()[0]
+			if failure.Model != "" || failure.Pinned != DefaultName || failure.Blocked != "capacity" ||
+				failure.TimeoutMS != timeout.Milliseconds() || failure.Pool != part.Pool || failure.Code != queueTimeout ||
+				activity.Header().Get(EndpointHeader) != "" || activity.resumedBy != "" {
+				t.Fatalf("misattributed a failed reservation: %+v", failure)
+			}
+
+			if stream && (failure.Status != http.StatusOK || failure.ErrorStatus != status) || !stream && failure.Status != status {
+				t.Fatalf("lost the terminal status: %+v", failure)
+			}
+		}
+
 		results := make(chan error, 1)
 		resume := func(ctx context.Context) {
 			worker, done, err := workers.resumeComponent(ctx, part.Pool, part.Worker, requestFacts{API: ChatAPI}, requirements{})

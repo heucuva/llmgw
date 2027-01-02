@@ -925,6 +925,18 @@ func TestConsole(t *testing.T) {
 			return
 		}
 
+		data, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+
+		if bytes.Contains(data, []byte("private failure prompt")) {
+			out.Header().Set(gateway.EndpointHeader, "untrusted-endpoint")
+			http.Error(out, "private provider response", http.StatusBadGateway)
+			return
+		}
+
 		select {
 		case generating <- struct{}{}:
 			<-resume
@@ -1024,7 +1036,8 @@ data: [DONE]
 	const input = `{"user":"untrusted-user","stream":true,"messages":[{"role":"user","content":"private prompt"}]}`
 	call := httptest.NewRequest(http.MethodPost, "/v1/"+gateway.ChatAPI, strings.NewReader(input))
 	call.Header.Set("Authorization", "Bearer "+token)
-	call.Header.Set(gateway.ProgressIDHeader, "39ae4d27-3430-4cc3-9393-b57e1804f905")
+	const clientID = "39ae4d27-3430-4cc3-9393-b57e1804f905"
+	call.Header.Set(gateway.ProgressIDHeader, clientID)
 	done := make(chan int, 1)
 	go func() {
 		out := httptest.NewRecorder()
@@ -1040,6 +1053,7 @@ data: [DONE]
 	live := request("GET", "/api/status", "", key, nil, 200).Body.Bytes()
 	var snapshot struct {
 		Progress []gateway.RequestProgress `json:"progress"`
+		Failures []gateway.RequestFailure  `json:"recent_failures"`
 		Costs    *gateway.CostReport       `json:"costs"`
 	}
 	if json.Unmarshal(live, &snapshot) != nil || len(snapshot.Progress) != 1 || snapshot.Progress[0].Stage != "generating" || snapshot.Progress[0].API != gateway.ChatAPI {
@@ -1070,13 +1084,43 @@ data: [DONE]
 	}
 
 	finished := request("GET", "/api/status", "", key, nil, 200).Body.Bytes()
-	if json.Unmarshal(finished, &snapshot) != nil || snapshot.Progress == nil || len(snapshot.Progress) != 0 {
+	if json.Unmarshal(finished, &snapshot) != nil || snapshot.Progress == nil || len(snapshot.Progress) != 0 ||
+		snapshot.Failures == nil || len(snapshot.Failures) != 0 {
 		t.Fatal("completed inference remained visible in admin status")
 	}
 
 	if snapshot.Costs == nil || snapshot.Costs.Estimated != 0.125 || snapshot.Costs.Tokens != 1250 ||
 		snapshot.Costs.UnpricedTokens != 0 || bytes.Contains(finished, []byte("private prompt")) || bytes.Contains(finished, []byte(token)) {
 		t.Fatal("expected only aggregate costs for streamed usage in admin status")
+	}
+
+	failing := httptest.NewRequest(http.MethodPost, "/v1/"+gateway.ChatAPI, strings.NewReader(strings.Replace(input, "private prompt", "private failure prompt", 1)))
+	failing.Header.Set("Authorization", "Bearer "+token)
+	failing.Header.Set(gateway.ProgressIDHeader, clientID)
+	out := httptest.NewRecorder()
+	handler.ServeHTTP(out, failing)
+	failed := request("GET", "/api/status", "", key, nil, 200).Body.Bytes()
+	if out.Code != http.StatusBadGateway || json.Unmarshal(failed, &snapshot) != nil || len(snapshot.Failures) != 1 || len(snapshot.Progress) != 0 {
+		t.Fatalf("short failure missing after HTTP %d", out.Code)
+	}
+
+	failure := snapshot.Failures[0]
+	if failure.ID == "" || failure.Number != 2 || failure.Username != "test" || failure.Workflow != "chat" ||
+		failure.API != gateway.ChatAPI || failure.Status != out.Code || failure.Code != "upstream_failed" {
+		t.Fatalf("incorrect admin request failure: %+v", failure)
+	}
+
+	for _, private := range []string{token, "editor", "untrusted-user", "private failure prompt", "private provider response", "untrusted-endpoint", clientID} {
+		if bytes.Contains(failed, []byte(private)) {
+			t.Fatal("unexpected private data in failure history")
+		}
+	}
+
+	reply = httptest.NewRecorder()
+	public.Header.Set("Authorization", "Bearer "+token)
+	handler.ServeHTTP(reply, public)
+	if reply.Code != http.StatusOK || strings.Contains(reply.Body.String(), "recent_failures") || strings.Contains(reply.Body.String(), failure.ID) {
+		t.Fatal("listener status exposed console-only failures")
 	}
 
 	for _, action := range []Action{Start, Stop, Restart} {

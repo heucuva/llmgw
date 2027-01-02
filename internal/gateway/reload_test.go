@@ -140,6 +140,10 @@ func TestProfileReload(t *testing.T) {
 		t.Fatal("did not switch pools while retaining statistics")
 	}
 
+	if history := handler.AdminFailures(); len(history) != 1 || history[0].API != ChatAPI || history[0].Stage != "input" {
+		t.Fatal("lost the failed input during profile reload")
+	}
+
 	if handler.router.prompts.Decision != config.Prompts.Decision || handler.router.readLoop.matches != config.Prompts.ReadMatches {
 		t.Fatal("drained reload retained stale prompts")
 	}

@@ -440,10 +440,12 @@ func (console *Console) status(out http.ResponseWriter, req *http.Request) {
 	settings := console.runtime()
 	status := gateway.Status{History: []gateway.Minute{}, Models: []gateway.ModelStatus{}, Pools: []gateway.PoolStatus{}}
 	progress := []gateway.RequestProgress{}
+	failures := []gateway.RequestFailure{}
 	var cache documents.Usage
 	if console.gateway != nil {
 		status = console.gateway.Status()
 		progress = console.gateway.AdminProgress()
+		failures = console.gateway.AdminFailures()
 		cache = console.gateway.CacheUsage()
 	}
 
@@ -453,6 +455,7 @@ func (console *Console) status(out http.ResponseWriter, req *http.Request) {
 	respond(out, struct {
 		gateway.Status
 		Progress     []gateway.RequestProgress `json:"progress"`
+		Failures     []gateway.RequestFailure  `json:"recent_failures"`
 		Cache        documents.Usage           `json:"cache"`
 		State        string                    `json:"server_state"`
 		SetupOnly    bool                      `json:"setup_only,omitempty"`
@@ -465,7 +468,7 @@ func (console *Console) status(out http.ResponseWriter, req *http.Request) {
 		TimeoutMS    int64                     `json:"timeout_ms"`
 		ScrollMargin int                       `json:"scroll_margin"`
 	}{
-		Status: status, Revision: status.Change.Revision, Profile: filepath.Base(console.profile), Keyed: keyed,
+		Status: status, Failures: failures, Revision: status.Change.Revision, Profile: filepath.Base(console.profile), Keyed: keyed,
 		State: state, SetupOnly: console.SetupOnly, Listen: listen, Cache: cache, Progress: progress,
 		Workflows:    console.workflows != nil,
 		RefreshMS:    time.Duration(settings.RefreshInterval).Milliseconds(),

@@ -178,7 +178,7 @@ var doctorContracts = map[string]doctorContract{
 }
 
 func init() {
-	for _, key := range strings.Fields(`tool_call_correction discovery_feedback read_matches decision skill_draft
+	for _, key := range strings.Fields(`tool_call_correction required_action discovery_feedback read_matches decision skill_draft
 		research_system research_planning research_synthesis research_review hosted_flow work_context text_attachment
 		memory_context note_context skill_context workspace_context doctor_context user_request_label doctor_notes
 		workflow_examples.task workflow_examples.workload probe_prompt probe_tool_prompt probe_schema_prompt probe_embedding`) {

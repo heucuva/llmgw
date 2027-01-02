@@ -18,6 +18,42 @@ import (
 	"time"
 )
 
+func TestRecentFailures(t *testing.T) {
+	handler := &Handler{router: &router{workers: newPool(DefaultConfig())}}
+	stats := handler.router.workers.stats
+	record := func(ctx context.Context, number uint64, status int) {
+		stats.begin()
+		activity := requestLog{
+			ResponseWriter: httptest.NewRecorder(), start: time.Now(), stats: stats,
+			stage: "input", id: number, api: ChatAPI, status: status,
+		}
+		activity.finish(ctx)
+	}
+	const last = recentFailureLimit + 3
+	for i := range last {
+		record(t.Context(), uint64(i+1), http.StatusBadRequest)
+	}
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	record(canceled, last+1, http.StatusBadGateway)
+	record(t.Context(), last+2, http.StatusOK)
+	history := handler.AdminFailures()
+	if len(history) != recentFailureLimit || history[0].Number != last || history[len(history)-1].Number != 4 {
+		t.Fatal("failed requests were not bounded, newest first, and separate from cancellations")
+	}
+
+	history[0].Number = 0
+	if handler.AdminFailures()[0].Number != last {
+		t.Fatal("snapshot aliases retained history")
+	}
+
+	restarted := &Handler{router: &router{workers: newPool(DefaultConfig())}}
+	if len(restarted.AdminFailures()) != 0 {
+		t.Fatal("retained failures after restart")
+	}
+}
+
 func TestUpstreamRequestFailure(t *testing.T) {
 	worker := Endpoint{Name: "planner"}
 	for _, test := range []struct {

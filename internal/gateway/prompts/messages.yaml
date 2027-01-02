@@ -6,6 +6,10 @@ probe_embedding: "OK"
 tool_call_correction: >-
   No calls from your last response were run. Use only currently offered functions, unique call IDs and JSON objects
   matching their parameter schemas. If needed, use discovery alone when offered, or explain the limitation.
+required_action: >-
+  The last response did not call a function. This step requires an action, not a text answer.
+  Call an offered function now to delegate the work, use a relevant tool or consult the cache.
+  Use discovery alone if needed and offered. Do not invent names or arguments.
 discovery_feedback: >-
   Use only the currently offered tools. If the capability is absent, explain the limitation.
 research_system: >-

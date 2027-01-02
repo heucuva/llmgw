@@ -447,6 +447,13 @@ func TestPlannerGateway(t *testing.T) {
 				case string(last.Content) == `"skip planning"`:
 					reply("unplanned")
 
+				case last.Role == "system" && turnText(last) == defaultMessages.RequiredAction:
+					if request.Choice != "required" || turnText(request.Messages[len(request.Messages)-2]) != "skip planning" {
+						t.Error("correction dropped the action requirement or replayed rejected text")
+					}
+
+					reply("still no action")
+
 				case string(last.Content) == `"recall"`:
 					reply("", call("lookup", "llmgw_search", `{"query":"worker-secret-42"}`))
 
@@ -754,7 +761,7 @@ func TestPlannerGateway(t *testing.T) {
 			body[field] = []planTurn{textTurn("user", "skip planning")}
 			logs.Reset()
 			post(owner, body, http.StatusBadGateway)
-			if !strings.Contains(logs.String(), "planner did not delegate") {
+			if !strings.Contains(logs.String(), "planner did not delegate") || strings.Count(logs.String(), "reason=missing_action") != 1 {
 				t.Errorf("missing planner validation reason: %s", logs.String())
 			}
 

@@ -1317,6 +1317,14 @@ By default, corrections explain that nothing ran, without exposing
 hidden tools or replaying rejected arguments. Repeated invalid batches fail
 without dispatch. Client execution, approval and raw forwarding are unchanged.
 
+When a coordinator must take an action, a text-only reply uses the **same**
+private correction budget as an invalid tool batch. `prompts.required_action`
+customizes the reminder. The original action requirement stays in force and
+the rejected text is not replayed. Each retry costs another generation.
+With `tool_call_retries: 0` or an exhausted budget, a missing action fails
+with HTTP 502 (or a stream error after output has begun). Optional text
+answers and final synthesis do not trigger this retry.
+
 ### Checkpoint wording
 
 `planner.checkpoint_template` replaces the [default progress reply](../internal/gateway/prompts/checkpoint.md)

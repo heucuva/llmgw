@@ -60,6 +60,14 @@ const (
 	scopeToolsRead       = "tools:read"
 	scopeToolsInvoke     = "tools:invoke"
 	scopeMCPRead         = "mcp:read"
+	scopeExtensions      = "extensions:invoke"
+	scopeSkillRead       = "skills:read"
+	scopeSkillUse        = "skills:use"
+	scopeSkillWrite      = "skills:write"
+	scopeSkillShare      = "skills:share"
+	scopeMCPConnect      = "mcp:connect"
+	scopeMCPServe        = "mcp:serve"
+	scopeMCPApp          = "mcp:apps"
 	scopeResearchRead    = "research:read"
 	scopeNotifyPair      = "notifications:pair"
 	scopeNotifySend      = "notifications:send"
@@ -100,7 +108,9 @@ func (access ListenerAccess) InferenceLimitCoverage() (limited, total int) {
 
 func listenerScope(scope string) bool {
 	switch scope {
-	case scopeDecide, scopeFileRoute:
+	case scopeSkillRead, scopeSkillUse, scopeSkillWrite, scopeSkillShare, scopeExtensions:
+		return true
+	case scopeDecide, scopeFileRoute, scopeMCPConnect, scopeMCPServe, scopeMCPApp:
 		return true
 	case scopeChat, scopeEmbeddings, scopeModels, scopeStatus, scopeProgress, scopeCache, scopeKeys, scopeRun, scopeWrite, scopeApprove, scopeFlowRun, scopeFlowAnswer,
 		scopeSessionRead, scopeSessionWrite, scopeSessionShare, scopeSessionDetach, scopeSessionQueue, scopeSessionTransfer, scopeSessionDelegate,

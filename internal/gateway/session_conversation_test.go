@@ -591,6 +591,7 @@ func TestSessionLiveInterrupted(t *testing.T) {
 
 func TestSessionSimultaneousShareRevocation(t *testing.T) {
 	f := newConversationFixture(t)
+	testMCPPolicy(f.memoryFixture)
 	f.config.Sessions.Sharing = &SnapshotPolicy{TTL: units.Duration(time.Minute), MaxGrants: 1}
 	access := f.config.ListenerAccess
 	access.ShareApproval = &ShareApprovalPolicy{TTL: units.Duration(time.Minute), MaxPending: 1}
@@ -629,6 +630,11 @@ func TestSessionSimultaneousShareRevocation(t *testing.T) {
 
 	shared := "/v1/session-shares/" + grant.ID
 	req(f.bob, "GET", shared, "", "", 200)
+	lease := testLease(t, f.memoryFixture, f.bob, mcpSelection{Snapshots: []string{grant.ID}})
+	params := `{"uri":"llmgw://snapshots/` + grant.ID + `"}`
+	if !strings.Contains(scopedRequest(t, f.memoryFixture, f.bob, lease, "resources/read", params), "public") {
+		t.Fatal("shared snapshot missing")
+	}
 	status := make(chan int, 2)
 	var wg sync.WaitGroup
 	for _, key := range []string{f.alice, f.phone} {
@@ -657,6 +663,9 @@ func TestSessionSimultaneousShareRevocation(t *testing.T) {
 	f.wantStart(t, "block")
 	req(f.phone, "DELETE", path, "", "", 204)
 	req(f.bob, "GET", shared, "", "", 404)
+	if strings.Contains(scopedRequest(t, f.memoryFixture, f.bob, lease, "resources/read", params), "public") {
+		t.Fatal("revoked snapshot remained accessible")
+	}
 	f.next <- struct{}{}
 	f.waitSession(t, base, `"id":"two"`)
 	req(f.bob, "GET", shared, "", "", 404)

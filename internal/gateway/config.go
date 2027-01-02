@@ -99,6 +99,9 @@ func legacyCooldown(minutes int) (units.Duration, error) {
 }
 
 type Config struct {
+	Extensions             *ExtensionPolicy `json:"extensions,omitempty"`
+	extensions             map[string]*extensionSlot
+	MCP                    *MCPPolicy          `json:"mcp,omitempty"`
 	LocalRuntimes          *LocalRuntimePolicy `json:"local_runtimes,omitempty"`
 	runtimes               *runtimeFleet
 	Purposes               map[string]ModelPurpose  `json:"purposes,omitempty"`
@@ -179,6 +182,14 @@ func DefaultConfig() Config {
 }
 
 func (config Config) Validate() error {
+	if err := config.validateExtensions(); err != nil {
+		return err
+	}
+
+	if err := config.validateMCP(); err != nil {
+		return err
+	}
+
 	if err := config.validateLocalRuntimes(); err != nil {
 		return err
 	}

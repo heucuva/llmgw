@@ -67,6 +67,10 @@ func (handler *Handler) WebChat(assets http.Handler) http.Handler {
 
 	permissions := handler.router.permissions
 	api := http.NewServeMux()
+	apps := handler.config.MCP != nil
+	if apps {
+		api.HandleFunc("POST /v1/mcp/{action}", permissions.require(scopeMCPRead, permissions.require(scopeMCPApp, handler.mcpRequest)))
+	}
 	api.HandleFunc("GET /v1/sessions", handler.serveSession)
 	api.HandleFunc("GET /v1/sessions/{id}", handler.serveSession)
 	api.HandleFunc("POST /v1/sessions/search", handler.serveSession)
@@ -89,6 +93,36 @@ func (handler *Handler) WebChat(assets http.Handler) http.Handler {
 		if !directLoopbackRequest(req, access.policy.Listen) || site != "" && site != "same-origin" && site != "none" ||
 			(!read || len(origin) != 0) && (len(origin) != 1 || origin[0] != "http://"+access.policy.Listen) {
 			writeError(out, http.StatusForbidden, "local webchat origin required")
+			return
+		}
+
+		if apps && read && req.URL.Path == "/" {
+			out.Header().Set("Content-Security-Policy", out.Header().Get("Content-Security-Policy")+"; frame-src 'self'")
+		}
+		if apps && read && req.URL.Path == "/app-host" {
+			out.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts")
+			out.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), clipboard-read=(), clipboard-write=(), display-capture=()")
+			out.Header().Set("Content-Type", "text/html; charset=utf-8")
+			out.Write([]byte(`<!doctype html><meta charset=utf-8><script>
+addEventListener("message", function start(e) {
+  if(e.source !== parent || !e.data || typeof e.data.html !== "string") return;
+  removeEventListener("message",start);
+  const frame=document.createElement("iframe");
+  frame.sandbox="allow-scripts"; frame.style="border:0;width:100%;height:94vh";
+  frame.srcdoc='<meta http-equiv="Content-Security-Policy" content="frame-src &apos;none&apos;">'+e.data.html;
+  frame.onload=()=>{frame.onload=()=>frame.remove()};
+  document.body.append(frame);
+  addEventListener("message", ev=>{
+    if(ev.source===frame.contentWindow && ev.origin==="null"){
+      try {
+        const json=JSON.stringify(ev.data);
+        if(json && json.length<=4096) parent.postMessage(JSON.parse(json),"*");
+      } catch { /* Non-JSON messages are not part of the bridge. */ }
+    }
+    if(ev.source===parent) frame.contentWindow.postMessage(ev.data,"*");
+  });
+});
+</script><body>`))
 			return
 		}
 
@@ -152,7 +186,8 @@ func (handler *Handler) WebChat(assets http.Handler) http.Handler {
 
 		if login {
 			out.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(out).Encode(map[string]any{"grant": token, "expires_at": grant.expires})
+			json.NewEncoder(out).Encode(map[string]any{"grant": token, "expires_at": grant.expires,
+				"apps": apps && permissions.allows(grant.entry.Username, scopeMCPApp) && permissions.allows(grant.entry.Username, scopeMCPConnect) && permissions.allows(grant.entry.Username, scopeMCPRead)})
 			return
 		}
 

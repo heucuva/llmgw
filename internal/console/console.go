@@ -7,6 +7,8 @@ import (
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
+	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -91,6 +93,7 @@ func newConsole(host, path string, handler *gateway.Handler, store *apikey.Store
 	console.api.HandleFunc("GET /api/inference-workflows/runs", console.inferenceRuns)
 	console.api.HandleFunc("GET /api/inference-workflows/runs/{id}", console.inferenceRuns)
 	console.api.HandleFunc("POST /api/runtimes/{name}/{action}", console.runtimeControl)
+	console.api.HandleFunc("POST /api/extensions/{name}/{action}", console.extensionControl)
 	return console, key
 }
 
@@ -283,6 +286,32 @@ func (console *Console) ServeHTTP(out http.ResponseWriter, req *http.Request) {
 	}
 
 	console.api.ServeHTTP(out, req)
+}
+
+func (console *Console) extensionControl(out http.ResponseWriter, req *http.Request) {
+	console.controlMu.Lock()
+	running := console.state == "running"
+	console.controlMu.Unlock()
+	if !running || console.gateway == nil {
+		http.Error(out, "Gateway is not running", http.StatusServiceUnavailable)
+		return
+	}
+
+	data, err := io.ReadAll(http.MaxBytesReader(out, req.Body, 4096))
+	var input gateway.ExtensionControl
+	if err != nil || req.URL.RawQuery != "" || jsonv2.Unmarshal(data, &input, jsonv2.RejectUnknownMembers(true)) != nil {
+		http.Error(out, "Invalid extension control request", http.StatusBadRequest)
+		return
+	}
+
+	result, err := console.gateway.ControlExtension(req.Context(), req.PathValue("name"), req.PathValue("action"), input)
+	if err != nil {
+		http.Error(out, "Extension operation refused or failed; check publisher, pin, review and health", http.StatusConflict)
+		return
+	}
+
+	out.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(out).Encode(result)
 }
 
 func (console *Console) runtimeControl(out http.ResponseWriter, req *http.Request) {

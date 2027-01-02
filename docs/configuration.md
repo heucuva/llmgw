@@ -1552,6 +1552,121 @@ To update your separate copy and run it on a free loopback port:
 Use the same `-c` path with `cli` and `status`. When editing a running
 gateway, check which changes [require approval or restart](operations.md#reloading-profiles).
 
+### MCP connections and exports
+
+Omit `mcp` to disable the client and scoped server. This is **not** the
+`managed_tools.mcp_resources` switch for the original read-only server.
+Merge a policy like this with the existing listener access and session settings:
+
+```yaml
+mcp:
+  ttl: 5m
+  timeout: 15s
+  max_grants: 8
+  max_bytes: 262144
+  export_sessions: true
+  export_tools: [echo]
+  connections:
+    docs:
+      url: http://127.0.0.1:8088/mcp
+      users: [alice]
+      agents: [editor]
+      tools: [lookup]
+      prompts: [outline]
+      resources: ["docs://reference", "ui://docs/page"]
+      apps: {"ui://docs/page": "REVIEWED_HTML_SHA256"}
+      relay: true
+```
+
+Replace placeholders with independent lowercase SHA-256 values. Omit
+`export_tools` unless the named standalone WASI tools are already registered.
+`export_sessions` requires encrypted sessions. For stdio, replace `url` with
+an absolute `executable`, `sha256` and fixed `args` array. This is trusted
+native code, not a sandbox. Use an operator-owned executable directory.
+HTTP uses the exact endpoint, no redirects or ambient proxy. Use HTTPS with
+`allow_remote` or numeric loopback. Optional `bearer_env` and `account` are
+mutually exclusive. `account` names a vault-backed OAuth device account
+with the same `base_url` and owner restrictions. Complete device login
+separately. An optional `event_source` names a configured `mcp` work source.
+See [grant and relay requests](clients.md#scoped-mcp).
+
+### Reviewed skill library
+
+Under `sessions`, configure `skills` separately from the offline inspector:
+
+```yaml
+skills:
+  max_skills: 32
+  max_versions: 4
+  max_bytes: 65536
+  context_bytes: 16384
+  roots:
+    - source: personal
+      directory: 'D:\reviewed\alice'
+      users: [alice]
+      agents: [editor]
+      pins:
+        brief:
+          sha256: "REVIEWED_SKILL_MD_SHA256"
+          resources: {"references/style.txt": "REVIEWED_RESOURCE_SHA256"}
+          platforms: [windows, linux]
+```
+
+Roots contain direct child directories such as `brief/SKILL.md`.
+Precedence is bundled, managed, personal, then workspace. A later source
+must explicitly pin `override: true` to replace a verified earlier source.
+Personal roots name exactly one user. Workspace roots require `project`
+and `agents`; other roots may restrict either. Unpinned candidates,
+unknown fields, unchecked tool/compatibility requirements, unsupported
+platforms and changed digests are not activatable. `dependencies` maps
+absolute local files to independent checksums, never commands to execute.
+Keep administrator-only material outside these roots. The
+[library API](sessions.md#reviewed-skills) does not install software.
+
+### Native extension host
+
+The public [Go SDK](../extension/extension.go) uses `llmgw.extension.v2`.
+The v1 inspector remains offline. Example opt-in host:
+
+```yaml
+extensions:
+  directory: 'D:\llmgw-data\installed'
+  max_concurrent: 2
+  package_bytes: 16777216
+  memory_bytes: 67108864
+  input_bytes: 65536
+  output_bytes: 65536
+  timeout: 10s
+  publishers: {team: "BASE64_ED25519_PUBLIC_KEY"}
+  feeds:
+    reviewed: {directory: 'D:\llmgw-data\feed'}
+  slots:
+    format:
+      publisher: team
+      feed: reviewed
+      capability: wasi-text-filter
+      users: [alice]
+```
+
+Use distinct existing private directories. The optional top-level
+`extensions.directory` persists signed current and previous packages, not
+execution permission. Without it installs are in memory. Instead of a feed
+directory, `url` and `sha256` pin an exact HTTPS JSON array of signed
+packages (`allow_remote` required); no automatic refresh or activation.
+`package_bytes` bounds the feed, including JSON/base64 overhead.
+
+`wasi-text-filter`, `wasi-tool`, `wasi-context` and `wasi-command` consume
+explicit UTF-8 input on stdin and return UTF-8 stdout; `wasi-hook` requires
+an `events` allowlist and receives JSON `{event,input}` only on explicit
+dispatch. No host shell, mounts, network or automatic interception.
+For `service`, `provider` and `runtime`, configure `executable`, `sha256`
+and fixed `args` on the slot. Never package the native binary. Provider
+and runtime slots also require `model` naming a distinct non-streaming,
+Chat-only registration with `base_url: http://127.0.0.1:1` as an inert
+marker, no credentials, custom protocol or token counter. The gateway
+dispatches to the child instead of that address. The model still uses
+ordinary generation routing and accounting. See [operations](operations.md#extension-lifecycle).
+
 ## Cost estimates
 
 Tracking is off by default. Enable it in the profile or replace the whole

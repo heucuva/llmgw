@@ -70,8 +70,9 @@ func (busy *capacityError) Error() string {
 }
 
 type Endpoint struct {
-	contract string
-	owned    *ownedRuntime
+	extension *extensionSlot
+	contract  string
+	owned     *ownedRuntime
 	Target
 	Pool                    string           `json:"-"`
 	Name                    string           `json:"name"`
@@ -167,6 +168,10 @@ func (worker Endpoint) mappedEffort(requested string) string {
 }
 
 func (worker Endpoint) supports(needs requirements) bool {
+	if worker.extension != nil && !worker.extension.available(needs.username) {
+		return false
+	}
+
 	if worker.owned != nil && worker.owned.ready.Load() == nil {
 		return false
 	}
@@ -470,6 +475,11 @@ func newPool(config Config) *pool {
 			model := config.Model(member.Model)
 			worker := definition.endpoint(*model, member)
 			worker.contract = config.ProviderContracts[model.Name]
+			for _, slot := range config.extensions {
+				if slot.rule.Model == model.Name {
+					worker.extension = slot
+				}
+			}
 			if config.runtimes != nil {
 				worker.owned = config.runtimes.servers[model.Name]
 			}

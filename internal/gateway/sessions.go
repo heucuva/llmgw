@@ -17,6 +17,7 @@ import (
 const sessionFormat = 1
 
 type SessionPolicy struct {
+	Skills                *SkillPolicy         `json:"skills,omitempty"`
 	Incognito             *IncognitoPolicy     `json:"incognito,omitempty"`
 	LiveReplayBytes       units.ByteSize       `json:"live_replay_bytes,omitempty"`
 	ToolHistoryBytes      units.ByteSize       `json:"tool_history_bytes,omitempty"`
@@ -37,6 +38,8 @@ type SessionPolicy struct {
 }
 
 type sessionIndex struct {
+	Skills      map[string]*learnedSkill     `json:"skills,omitempty"`
+	SkillRules  map[string]skillRule         `json:"skill_rules,omitempty"`
 	Flows       map[string]*hostedRun        `json:"hosted_runs,omitempty"`
 	Trees       map[string]*managedTree      `json:"managed_trees,omitempty"`
 	Links       map[string]identityLink      `json:"identity_links,omitempty"`
@@ -94,6 +97,12 @@ type sessionTurn struct {
 }
 
 func (policy SessionPolicy) validate() error {
+	if p := policy.Skills; p != nil {
+		if err := p.validate(policy.QuotaBytes); err != nil {
+			return err
+		}
+	}
+
 	if policy.ToolHistoryBytes < 0 || policy.ToolHistoryBytes > policy.QuotaBytes {
 		return errors.New("sessions.tool_history_bytes must be nonnegative and within the assistant quota")
 	}
@@ -222,6 +231,10 @@ func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bo
 
 	if index.Attachments == nil {
 		index.Attachments = make(map[string]storedAttachment)
+	}
+
+	if err := index.initSkills(); err != nil {
+		return sessionIndex{}, false, err
 	}
 
 	if !index.validAttachments() {

@@ -48,6 +48,14 @@ type LocalServer struct {
 var runtimeDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func (config Config) ownsServer(name string) bool {
+	if config.Extensions != nil && name != "" {
+		for _, rule := range config.Extensions.Slots {
+			if rule.Model == name {
+				return true
+			}
+		}
+	}
+
 	if config.LocalRuntimes == nil {
 		return false
 	}

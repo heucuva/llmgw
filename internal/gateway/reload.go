@@ -78,7 +78,7 @@ func profileDiff(current, next Config) ProfileChange {
 
 		change.Fields = append(change.Fields, name)
 		switch name {
-		case "local_runtimes":
+		case "local_runtimes", "mcp", "extensions":
 			change.State = "restart"
 		case "runtime.cli_responses", "runtime.cli_show_route", "runtime.status_json", "runtime.status_costs", "runtime.status_watch",
 			"runtime.cache_json", "runtime.cache_documents", "runtime.npu_tokens", "runtime.npu_port",
@@ -203,6 +203,11 @@ func (handler *Handler) endDrain(success bool) {
 	defer handler.mu.Unlock()
 	handler.drained = nil
 	if success {
+		handler.mcp.mu.Lock()
+		for _, grant := range handler.mcp.grants {
+			grant.cancel()
+		}
+		handler.mcp.mu.Unlock()
 		handler.identity.clearPending()
 		handler.change = ProfileChange{}
 	} else {
@@ -301,6 +306,7 @@ func (handler *Handler) replace(next Config, services map[string]*npu.Service) e
 	}
 
 	next.runtimes = handler.runtimes
+	next.extensions = handler.config.extensions
 	workers, err := configuredPool(next, services)
 	if err != nil {
 		return err

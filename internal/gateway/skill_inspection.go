@@ -49,6 +49,10 @@ func InspectSkill(path, checksum string, limit int64) (*SkillInspection, error) 
 		return nil, err
 	}
 
+	return inspectSkillBytes(path, checksum, data)
+}
+
+func inspectSkillBytes(path, checksum string, data []byte) (*SkillInspection, error) {
 	digest := sha256.Sum256(data)
 	actual := hex.EncodeToString(digest[:])
 	if checksum != "" && !strings.EqualFold(checksum, actual) {

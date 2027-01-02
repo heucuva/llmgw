@@ -385,7 +385,13 @@ listener_access:
 | `identity:bridge` | Redeem a pairing or send a stateless question for the exact registered bridge key and sender only. |
 | `identity:receipts` | Read the verified owner's bounded decision history. |
 | `actions:decide` | Review and decide only [protected actions](clients.md#independent-action-review) or hosted steps assigned to this independent listener user. Separate from sharing approvals. |
-| `mcp:read` | With `tools:read` and each tool's allowlist, read only [MCP catalog resources](clients.md#mcp-resources) over stateless loopback HTTP. No tool execution through MCP. |
+| `mcp:read` | With `tools:read`, use the unchanged read-only `/mcp` catalog. Also required for separate [scoped MCP](clients.md#scoped-mcp) operations. |
+| `mcp:connect` | Request time-limited key-bound grants for allowlisted external peers and capabilities. Tool leases can authorize repeated calls. |
+| `mcp:serve` | Select owned sessions or active snapshots with session read permission, managed WASI tools with ordinary permissions and approvals, or a permitted relay. |
+| `mcp:apps` | With WebChat, MCP read and connect permissions, open independently pinned sandboxed HTML. The browser host prompts for each tool call. |
+| `skills:read`, `skills:use` | Discover and preview visible skills; use reviewed revisions with explicit one-turn or persistent agent trigger consent. |
+| `skills:write`, `skills:share` | Manage private reviewed versions; separately grant named read-only access. Generation also needs Chat, session read and routing consent. |
+| `extensions:invoke` | Invoke enabled native slots as a listed user. Does not grant installation, upgrade, publishing or approval authority. |
 
 Invalid credentials return HTTP 401. Valid credentials without permission
 return 403. An optional rolling limit applies across all of a user's keys

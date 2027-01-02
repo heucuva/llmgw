@@ -299,6 +299,8 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 		IncludePreferences    bool                `json:"include_preferences"`
 		Workspace             *workspaceSelection `json:"workspace"`
 		AllowWorkspaceRouting bool                `json:"allow_workspace_routing"`
+		Skills                []skillReference    `json:"skills"`
+		AllowSkillRouting     bool                `json:"allow_skill_routing"`
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(out, req.Body, int64(handler.router.workers.runtime.RequestBytes)))
 	if err != nil {
@@ -408,6 +410,16 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 		return
 	}
 
+	skillPolicy := handler.config.Sessions.Skills
+	useSkills := skillPolicy != nil && !input.Detach && handler.nativeSession(req) && handler.router.permissions.allows(entry.Username, scopeSkillRead) && handler.router.permissions.allows(entry.Username, scopeSkillUse)
+	if input.Skills != nil || input.AllowSkillRouting {
+		if !useSkills || !input.AllowSkillRouting || len(input.Skills) == 0 {
+			writeError(out, 403, "reviewed synchronous skill selection and routing consent required")
+			return
+		}
+		noteDigest = workDigest([]any{"skills", input.Skills, noteDigest})
+	}
+
 	if input.Detach && (req.Context().Value(webChatKey{}) != nil || !handler.router.permissions.allows(entry.Username, scopeSessionDetach) || handler.config.Sessions.MaxDetached == 0) {
 		writeError(out, http.StatusForbidden, "detached session turns are not enabled for this user")
 		return
@@ -503,6 +515,15 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 			}
 		}
 
+		var skills string
+		if useSkills {
+			var err error
+			skills, err = index.skillContext(*skillPolicy, owner, entry.Username, handler.skillBinding(entry.Username), chat, input.User, input.Skills)
+			if err != nil {
+				return false, err
+			}
+		}
+
 		var claimErr error
 		waitingAhead := input.Detach && handler.queue != nil && index.nextQueued() != nil
 		flight, claimErr = handler.claimSessionTurn(req.Context(), entry, chat, turn.ID, input.DraftRevision, input.Detach, waitingAhead)
@@ -518,6 +539,7 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 
 		flight.noteTexts, flight.noteDigest = texts, noteDigest
 		flight.workspace = workspace
+		flight.skills = skills
 		if input.Recall != nil {
 			flight.recall = input.Recall
 			flight.candidates = index.noteCandidates(owner, entry.Username, chat.Agent, *input.Recall)

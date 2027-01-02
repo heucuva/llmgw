@@ -60,6 +60,13 @@ func (target Endpoint) post(ctx context.Context, api string, payload any) (*http
 		return target.managed.Chat(ctx, data)
 	}
 
+	if target.extension != nil {
+		if err := target.beginRequest(); err != nil {
+			return nil, err
+		}
+		return target.extension.generate(ctx, api, data)
+	}
+
 	if target.contract != "" {
 		if err := target.checkContract(data); err != nil {
 			return nil, err
@@ -264,6 +271,7 @@ type router struct {
 }
 
 type Handler struct {
+	mcp      mcpHub
 	runtimes *runtimeFleet
 	http.Handler
 	sessionLock   io.Closer
@@ -293,6 +301,10 @@ type Handler struct {
 }
 
 func (handler *Handler) Close() error {
+	for _, slot := range handler.config.extensions {
+		slot.close()
+	}
+	handler.mcp.close()
 	handler.runtimes.close()
 	handler.stopSessionTurns()
 	handler.ephemeral.stop()
@@ -372,6 +384,11 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 	}
 
 	config.runtimes = config.newRuntimeFleet()
+	slots, err := config.extensionSlots()
+	if err != nil {
+		return nil, err
+	}
+	config.extensions = slots
 	workers, err := configuredPool(config, options.NPUs)
 	if err != nil {
 		return nil, err
@@ -500,6 +517,16 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 		if len(config.AgentCards) != 0 {
 			register("GET /v1/agent-cards", scopeAgentCardsRead, handler.serveAgentCards)
 			register("GET /v1/agent-cards/{name}", scopeAgentCardsRead, handler.serveAgentCards)
+		}
+
+		if config.Extensions != nil {
+			register("GET /v1/extensions", scopeExtensions, handler.serveExtension)
+			register("POST /v1/extensions/{name}", scopeExtensions, handler.serveExtension)
+		}
+
+		if config.MCP != nil {
+			register("POST /v1/mcp/{action}", scopeMCPRead, handler.mcpRequest)
+			register("POST /mcp/scoped", scopeMCPServe, api.permissions.require(scopeMCPRead, handler.scopedMCP))
 		}
 
 		if config.Research != nil {

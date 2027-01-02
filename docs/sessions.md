@@ -81,6 +81,40 @@ returns its saved answer without generating again.
 This only deduplicates retained turns. A crash or failed commit after a
 provider request can still incur cost. Read the session before retrying.
 
+## Reviewed skills
+
+Use a direct native client with the [skill library](configuration.md#reviewed-skill-library)
+enabled. All operations below POST JSON to `/v1/skills/ACTION`:
+
+1. `list` with `{}` or `{"session":"ID"}` for that owned session's agent
+   and project. Check `skipped` reasons. Use `preview` with `id`, `revision`
+   and the same optional session to review exact instructions and resources.
+2. For a single synchronous send, add `skills:[{"id":"...","revision":"..."}]`
+   and `allow_skill_routing:true` to the ordinary turn. Only the request
+   and answer appear in the transcript; instructions are not an extra turn.
+3. For persistent selection, `auto` takes a named-agent `session`, `id`,
+   `revision`, literal case-sensitive `trigger` and `allow_routing:true`.
+   This authorizes routing on matching native synchronous turns, not
+   detached jobs, browser requests or OpenAI calls. Changing the agent,
+   permission binding or skill revision requires renewed consent. `off`
+   takes `session` and `id`. `list` also returns the owner's rules.
+4. `draft` with `name` and `text` creates a private candidate. Alternatively
+   supply `session` and committed `turn` ID to start from its answer, or
+   `generate` with `name`, `session`, `turn` and `allow_routing:true` to
+   request a metered model draft from that selected exchange. Generated
+   text is never automatically published.
+5. `history` with `id` shows the owner's draft, provenance, versions and
+   readers. To edit use `draft` with `id`, current `revision` and new `text`.
+   Use the **draft** revision for `publish` or `discard`; use the **published**
+   revision for `share` or `revoke` with a named `recipient`. Sharing grants
+   read-only access to the current version, not the draft or source turns.
+6. `undo` with the current published revision and ID restores the preceding
+   retained version with a new revision or removes the last version. Resolve
+   outstanding drafts first. Publication and undo clear prior shares.
+
+Draft and version data, rule bindings and shares use the same encrypted
+assistant store and quota as sessions. A skill never grants tools or scopes.
+
 ## Incognito conversations
 
 For native connections directly to the listener's numeric loopback address,

@@ -1,4 +1,5 @@
 import { icons } from './vendor.js';
+import { mountApp } from './mcp-app.js';
 
 icons();
 const byId = id => document.getElementById(id);
@@ -11,6 +12,61 @@ const workspace = byId('workspace');
 const notice = byId('notice');
 const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 let grant, expiryTimer, current, draft, active;
+let appLease, unmount, appExpiry;
+const appDialog = byId('app-dialog');
+const appList = byId('app-list');
+function closeApp() {
+  const lease = appLease;
+  appLease = null;
+  clearTimeout(appExpiry);
+  unmount?.();
+  unmount = null;
+  appList.replaceChildren();
+  appDialog.close();
+  if (lease && grant) request('mcp/revoke', 'POST', {grant: lease}).catch(error => status(error.message, true));
+}
+byId('close-app').onclick = closeApp;
+appDialog.oncancel = closeApp;
+byId('apps').onclick = () => run(async () => {
+  const {data} = await request('mcp/list', 'POST', {});
+  appList.replaceChildren();
+  for (const peer of data.connections || []) {
+    for (const app of Object.keys(peer.apps || {})) {
+      for (const agent of peer.agents?.length ? peer.agents : ['']) {
+        const button = document.createElement('button');
+        button.textContent = [peer.name, agent, app].filter(Boolean).join(' / ');
+        button.onclick = () => run(async () => {
+          const selection = {connection: peer.name, agent, app, resources: [app], tools: peer.tools || []};
+          const {data: preview} = await request('mcp/review', 'POST', selection);
+          if (!confirm('Start this app connection and allow the listed tools with confirmation?\n' + JSON.stringify(preview.selection))) return;
+          const {data: lease} = await request('mcp/grant', 'POST', {...selection, review: preview.review});
+          appLease = lease.grant;
+          if (!appDialog.open) return closeApp();
+          appExpiry = setTimeout(closeApp, Date.parse(lease.expires_at) - Date.now());
+          try {
+            const {data: page} = await request('mcp/app', 'POST', {grant: lease.grant});
+            if (appLease !== lease.grant) return;
+            unmount = mountApp(appList, {
+              title: app, html: page.html, tools: selection.tools, close: closeApp,
+              approve: details => confirm(`Allow this exact call on ${peer.name}?\n${details}`),
+              call: async (tool, args) => {
+                const name = `${peer.name}__${tool}`;
+                const result = await request('mcp/call', 'POST', {grant:lease.grant, name, arguments:args});
+                return result.data;
+              },
+            });
+          } catch (error) {
+            closeApp();
+            throw error;
+          }
+        });
+        appList.append(button);
+      }
+    }
+  }
+  if (!appList.childElementCount) appList.textContent = 'No approved apps available.';
+  appDialog.showModal();
+});
 byId('address').textContent = location.host;
 
 function navigation(open) {
@@ -37,6 +93,7 @@ function controls() {
 }
 
 function reset(message = '') {
+  closeApp();
   active?.abort();
   active = grant = current = draft = null;
   clearTimeout(expiryTimer);
@@ -62,6 +119,7 @@ function reset(message = '') {
 
 function checkExpiry() {
   if (!grant) return;
+  byId('apps').hidden = !grant.apps;
   const remaining = Date.parse(grant.expires_at) - Date.now();
   if (!(remaining > 0)) {
     reset('Sign-in expired.');

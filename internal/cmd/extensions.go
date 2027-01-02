@@ -62,7 +62,7 @@ func extensionsCommand() *cobra.Command {
 	flags.Int64Var(&options.ModuleBytes, "module-bytes", moduleBytes, "Maximum module size in bytes")
 	flags.Int64Var(&options.MemoryBytes, "memory-bytes", memoryBytes, "Guest linear memory limit in bytes for compatibility checks")
 	inspect.MarkFlagRequired("sha256")
-	extensions := &cobra.Command{Use: "extensions", Short: "Inspect native llmgw extensions offline"}
-	extensions.AddCommand(inspect)
+	extensions := &cobra.Command{Use: "extensions", Short: "Inspect, package and manage native llmgw extensions"}
+	extensions.AddCommand(inspect, extensionControl(), extensionPack(), extensionScaffold(), hubCommand())
 	return extensions
 }

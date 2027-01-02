@@ -175,6 +175,67 @@ It does not edit `PATH`. The executable search order is `runtime.ollama_binary`,
 the portable Windows installation, then `PATH`. If you change
 `runtime.ollama_port`, update the local model URLs as well.
 
+## Extension lifecycle
+
+Configure [trusted slots](configuration.md#native-extension-host) first.
+The `extensions scaffold NEW_DIRECTORY` command writes a small Go service
+and editable v2 manifest. Build it separately using the [extension SDK](../extension/extension.go).
+The manifest names `api_version`, `name`, positive integer `revision`,
+`publisher`, `capability`, `description` and the exact lowercase artifact
+`sha256`. `go test ./extension` exercises the wire and signing contracts.
+
+```powershell
+llmgw extensions pack manifest.json D:\reviewed-feed --module format.wasm --seed-file PRIVATE_SEED_FILE
+llmgw extensions control format search --query format --web-port PORT --console-key-env ADMIN_SESSION
+llmgw extensions control format preview --revision 1 --web-port PORT --console-key-env ADMIN_SESSION
+llmgw extensions control format install --revision 1 --review REVIEW --web-port PORT --console-key-env ADMIN_SESSION
+llmgw extensions control format enable --web-port PORT --console-key-env ADMIN_SESSION
+```
+
+Keep the private base64 Ed25519 seed outside the feed. `pack` creates a
+new `.llmgw` package without overwriting an existing revision. Omit
+`--module` for native services. Verify the publisher public key independently.
+Preview verifies signatures, digests, policy and WASI compatibility without
+running code. Install starts disabled. `status` reports the installed and
+previous manifests; `health` runs an explicit probe. Use `preview` followed
+by `upgrade` with the new revision and review. `reload`, `disable` and
+`rollback` drain existing calls. A failing active candidate leaves the old
+version in place. Restart requires `enable` again. Profile policy changes
+require restart. No TypeScript plugin host is installed.
+
+Native clients list enabled slots with `GET /v1/extensions` and POST
+`{"input":"text"}` to `/v1/extensions/NAME`. Explicit hooks add `event`;
+services take JSON. Context transforms return text for the client to
+review and use, not automatic access to conversation history. Provider
+and runtime slots receive only routed Chat generation, never raw listener
+calls. Each native request starts a fresh pinned process with a temporary
+working directory and minimal environment. It reads one JSON line
+`{api_version,id,operation,input}` then EOF, writes one line
+`{api_version,id,output}` and exits. Operations are `health` (return
+`true`), `service` or `chat` (return one complete Chat stop response).
+These trusted executables have the gateway OS user's authority.
+
+### Compatible ClawHub artifacts
+
+Public distribution is separate from native feeds. These commands contact
+the public registry **only when explicitly invoked**:
+
+```powershell
+llmgw extensions hub search skill brief
+llmgw extensions hub import skill brief --version 1.0.0 --sha256 DIGEST --file .\brief\SKILL.md
+llmgw extensions hub publish template brief --version 1.0.0 --sha256 DIGEST --file brief.tgz --display-name Brief --changelog "First release" --token-env HUB_TOKEN --publish-publicly
+```
+
+Both `skill` and `template` support search, import and publish. Import
+creates a new local file, never installs or activates it. Check skill text
+and pins before approval. Only standalone `SKILL.md` files and exact
+prebuilt prompt-only `.tgz` templates are compatible. The latter contain
+only regular non-executable `package/package.json` (name, version,
+`openclaw.template: CLAW.md`) and `package/CLAW.md` (schemaVersion 1,
+agent id/name/description and prompt). No scripts or dependencies.
+Publication requires a separate token and consent, a matching digest
+and a multipart request no larger than 4 MB. No uploads of native plugins.
+
 ## Dedicated local model servers
 
 These are independent of the default Ollama integration. Register one

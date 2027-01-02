@@ -202,13 +202,23 @@ func (handler *Handler) readSnapshot(out http.ResponseWriter, req *http.Request)
 
 	defer handler.finishRequest()
 	entry, _ := req.Context().Value(identityKey{}).(apikey.Entry)
+	grant, turns, err := handler.snapshotTurns(entry, req.PathValue("grant"))
+	if err != nil {
+		sessionError(out, err)
+		return
+	}
+
+	out.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(out).Encode(map[string]any{"turns": turns, "expires_at": grant.Expires})
+}
+
+func (handler *Handler) snapshotTurns(entry apikey.Entry, id string) (snapshotGrant, []sessionTurn, error) {
 	queue := handler.shares
 	queue.mu.Lock()
-	grant, ok := queue.grants[req.PathValue("grant")]
+	grant, ok := queue.grants[id]
 	queue.mu.Unlock()
 	if !ok || grant.Recipient != entry.Username || !grant.Expires.After(time.Now()) {
-		sessionError(out, errSessionMissing)
-		return
+		return grant, nil, errSessionMissing
 	}
 
 	options := handler.router.options
@@ -227,11 +237,5 @@ func (handler *Handler) readSnapshot(out http.ResponseWriter, req *http.Request)
 			return false, nil
 		})
 	})
-	if err != nil {
-		sessionError(out, err)
-		return
-	}
-
-	out.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(out).Encode(map[string]any{"turns": turns, "expires_at": grant.Expires})
+	return grant, turns, err
 }

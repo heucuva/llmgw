@@ -11,12 +11,18 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/heucuva/llmgw/extension"
 	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/units"
 )
 
 func TestWebChatHTTP(t *testing.T) {
 	config, options, alice, calls := openAISessionFixture(t)
+	peer := testPeer(t)
+	const app = "ui://fixture/page"
+	config.MCP = &MCPPolicy{TTL: units.Duration(time.Minute), Timeout: units.Duration(3 * time.Second), MaxBytes: 65536, MaxGrants: 2,
+		Connections: map[string]MCPConnection{"demo": {URL: peer.URL, BearerEnv: "LLMGW_TEST_PEER", Users: []string{"alice"}, Tools: []string{"echo"}, Resources: []string{app}, Apps: map[string]string{app: extension.Digest([]byte("<p>hello</p>"))}}}}
+	config.ListenerAccess.Users["alice"] = append(config.ListenerAccess.Users["alice"], scopeMCPRead, scopeMCPConnect, scopeMCPApp)
 	primary := httptest.NewUnstartedServer(nil)
 	defer primary.Close()
 	browser := httptest.NewUnstartedServer(nil)
@@ -111,6 +117,25 @@ func TestWebChatHTTP(t *testing.T) {
 	request(browser, code, primary.URL, "POST", "/v1/login", "", "", 403)
 	request(browser, code, "", "POST", "/v1/login", "", "", 403)
 	grant := login(code)
+	webMCP := func(action string, input mcpInput, want int) string {
+		t.Helper()
+		return request(browser, grant, browser.URL, "POST", "/v1/mcp/"+action, string(planJSON(input)), "", want)
+	}
+	selection := mcpInput{mcpSelection: mcpSelection{Connection: "demo", Tools: []string{"echo"}, Resources: []string{app}, App: app}}
+	var preview struct{ Review string }
+	if json.Unmarshal([]byte(webMCP("review", selection, 200)), &preview) != nil || preview.Review == "" {
+		t.Fatal("missing app review")
+	}
+	selection.Review = preview.Review
+	var lease struct{ Grant string }
+	if json.Unmarshal([]byte(webMCP("grant", selection, 200)), &lease) != nil || lease.Grant == "" {
+		t.Fatal("missing app lease")
+	}
+	if !strings.Contains(webMCP("app", mcpInput{Grant: lease.Grant}, 200), "hello") {
+		t.Fatal("missing reviewed app")
+	}
+	webMCP("read", mcpInput{Grant: lease.Grant, Name: app}, 403)
+	request(primary, "Bearer "+alice, "", "POST", "/v1/mcp/call", string(planJSON(mcpInput{Grant: lease.Grant})), "", 404)
 	request(browser, code, browser.URL, "POST", "/v1/login", "", "", 401)
 	request(browser, "Bearer "+alice, "", "GET", "/v1/sessions", "", "", 401)
 	request(primary, grant, "", "GET", "/v1/sessions", "", "", 401)
@@ -157,6 +182,7 @@ func TestWebChatHTTP(t *testing.T) {
 	request(browser, grant, browser.URL, "POST", "/v1/logout", "", "", 204)
 	request(browser, grant, "", "GET", path, "", "", 401)
 	grant = login(issue(alice))
+	webMCP("app", mcpInput{Grant: lease.Grant}, 404)
 	pending := issue(alice)
 	handler.mu.Lock()
 	handler.change = ProfileChange{Revision: "test", State: "pending"}

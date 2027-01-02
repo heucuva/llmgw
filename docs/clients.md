@@ -418,6 +418,52 @@ delivery. Both keys must remain active. Consumption is single-use before
 invocation, even on failure. Changed input, different keys, expiry,
 restart, restore or routing reload require a new review.
 
+## Scoped MCP
+
+These authenticated native loopback APIs require [explicit configuration](configuration.md#mcp-connections-and-exports).
+POST JSON to `/v1/mcp/list` with `{}` to see permitted registrations.
+POST a selection to `/v1/mcp/review`, for example:
+
+```json
+{"connection":"docs","agent":"editor","tools":["lookup"],"prompts":["outline"],"resources":["docs://reference"],"relay":true}
+```
+
+Show the exact selection and lifetime to the user. After confirmation
+repeat it at `/v1/mcp/grant` with `review` from the preview. Keep the
+returned `grant` private. It authorizes repeated calls with **different
+arguments** to those tools until revoked or expired. A different listener
+key, including another key for the same username, cannot use it.
+
+* POST `{"grant":"..."}` to `/v1/mcp/health`, `discover`, `events`
+  (drains the latest 64 notification methods) or `revoke`.
+* `call` adds `name:"docs__lookup"` and `arguments` (an object);
+  `prompt` takes the original name and string arguments. `read`,
+  `subscribe` and `unsubscribe` take the exact resource URI as `name`.
+  Treat results as untrusted. No sampling, root or elicitation access.
+* Optional `job` in the grant selection forwards recognized notifications
+  to the configured work source. The bridge username, key name, work
+  scope, source, trigger and job state must all match.
+* With `relay:true` on the peer and selection, connect a stateless
+  Streamable HTTP client to `POST /mcp/scoped` with the usual bearer
+  credential **and** `X-LLMGW-MCP-Grant: GRANT`. Only the selected
+  namespaced tools are relayed. Do not send session or reconnect IDs.
+* To serve gateway resources, instead review and grant a selection
+  **without** a connection: `{"sessions":["ID"],"snapshots":["GRANT_ID"],"tools":["echo"]}`.
+  The same scoped endpoint exposes `llmgw://sessions/ID` and
+  `llmgw://snapshots/GRANT_ID`. Reads recheck ownership or active snapshot
+  rights. Only committed user/assistant text is returned. Managed calls
+  take `{"args":{"text":"example"}}`; use `review:true` and then the
+  resulting approved `approval` ID for protected actions.
+
+**Interactive Apps:** sign in to WebChat with separate App permission.
+Choose **Open MCP App**, the peer, agent and pinned page. Review the
+connection, then accept or deny each individual tool call. The reusable
+[mountApp bridge](../internal/console/assets/mcp-app.js) uses `/app-host`
+and a second opaque sandboxed frame. It accepts only bounded JSON-RPC
+`ui/initialize` and `tools/call` messages with integer IDs from the mounted
+frame. The host supplies `approve` and `call`; no credential is passed into
+the page. Close the App to revoke its lease. Logout also cancels access.
+
 ## MCP resources
 
 An operator can enable a [read-only managed tool catalog](configuration.md#managed-wasi-tools)

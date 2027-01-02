@@ -50,6 +50,11 @@ func (handler *Handler) registerConversationRoutes(register func(string, string,
 	}
 
 	p := handler.config.Sessions
+	if p.Skills != nil {
+		add("POST /v1/skills/{action}", scopeSkillRead, handler.serveSkills)
+		add("POST /v1/skills/generate", scopeSkillRead, handler.serveSkills, scopeSkillWrite, scopeSessionRead, scopeChat)
+	}
+
 	if p.Incognito != nil {
 		add("POST /v1/incognito", scopeIncognito, handler.serveIncognito)
 		add("GET /v1/incognito/{id}", scopeIncognito, handler.serveIncognito)

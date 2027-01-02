@@ -38,6 +38,8 @@
         <input type="search" aria-label="Search conversations" id="query" placeholder="Search conversations" autocomplete="off">
         <button aria-label="Search" title="Search"><i data-lucide="search"></i></button>
       </form>
+      <button id="apps" hidden>Open MCP App</button>
+      <dialog id="app-dialog"><button id="close-app">Close app</button><div id="app-list"></div></dialog>
       <h2>Conversations</h2>
       <nav id="list" aria-label="Conversations"></nav>
       <p id="list-error" class="error" role="alert"></p>

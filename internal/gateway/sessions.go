@@ -39,6 +39,7 @@ type SessionPolicy struct {
 }
 
 type sessionIndex struct {
+	Reports     map[string]*storedReport     `json:"reports,omitempty"`
 	Coding      map[string]*codingSession    `json:"coding,omitempty"`
 	Skills      map[string]*learnedSkill     `json:"skills,omitempty"`
 	SkillRules  map[string]skillRule         `json:"skill_rules,omitempty"`
@@ -203,6 +204,10 @@ func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bo
 		index.Notes = make(map[string]storedNote)
 	}
 
+	if index.Reports == nil {
+		index.Reports = make(map[string]*storedReport)
+	}
+
 	for id, note := range index.Notes {
 		if !note.valid(id) {
 			return sessionIndex{}, false, errors.New("invalid assistant memory note")
@@ -360,6 +365,17 @@ func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bo
 	for id, session := range index.Sessions {
 		if !session.Conversation.Expires.After(now) {
 			delete(index.Sessions, id)
+			changed = true
+		}
+	}
+
+	for id, job := range index.Reports {
+		if job == nil || id == "" || job.ID != id || job.Owner == "" || job.Request == "" || job.Digest == "" || job.Expires.IsZero() {
+			return sessionIndex{}, false, errors.New("invalid research job")
+		}
+
+		if job.State != reportRunning && !job.Expires.After(now) {
+			delete(index.Reports, id)
 			changed = true
 		}
 	}

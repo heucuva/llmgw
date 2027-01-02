@@ -277,6 +277,55 @@ tool. The preview omits unsupported elements, form values, frames and
 external resources. [Isolation rules](security.md#offline-browser-isolation)
 apply even when a page references a registered research source.
 
+## Interactive browser
+
+`browser run` is a local, headed Playwright session. Launch it from a
+terminal with **piped** JSON-lines input. Use a client that keeps stdin
+open and reads one reply per command. Never put secrets in those commands.
+For example, a client can start this process with stdin and stdout piped:
+
+```powershell
+llmgw browser run --playwright 'D:\tools\node_modules\playwright' --workspace 'D:\transfers' --origin https://example.org
+```
+
+Use the full matching Chromium installation, not only the headless shell.
+Repeat `--origin` for required subresources or a specific local application
+such as `http://127.0.0.1:8080`. This is not a listener or a connection to
+an existing browser. The JSON stream cannot choose a profile, origin,
+executable, workspace or approval. The controlling terminal handles those
+approvals separately. See [isolation and limits](security.md#interactive-browser-isolation).
+
+Wait for `{"result":"ready"}`. Send one JSON object per line. Substitute
+returned handles, not numbers, CSS selectors or script:
+
+```json
+{"action":"new"}
+{"action":"navigate","tab":"TAB","url":"https://example.org/"}
+{"action":"snapshot","tab":"TAB"}
+{"action":"fill","tab":"TAB","ref":"REF","value":"sample"}
+{"action":"click","tab":"TAB","ref":"REF"}
+```
+
+Each reply has `result` or `error`. Tab summaries expose the origin, not
+query strings. `list` returns the open tabs; `close_tab` takes `tab`.
+Snapshots include visible text and `elements` with accessible roles, names
+and opaque `ref` values. Take a fresh snapshot after navigation, handoff,
+or any change to a control. `select` uses the option label as `value`.
+Use `dialog` with `value` set to `accept` or `dismiss` for a pending dialog.
+
+- `upload` takes a file-input `ref` and workspace-relative `file`.
+  `screenshot` takes a new PNG filename in `file`. `download` takes a
+  handle from the tab's `downloads` and a new `file` name. The page never
+  chooses where to save a file. Check the reply before using a file.
+- `handoff` brings the tab forward. Confirm in the terminal, interact in
+  Chromium, then inspect the page and explicitly return control. No further
+  automation command runs during handoff. Declining to return control
+  closes the run without saving new state.
+- `close` or clean EOF closes all tabs. Add `--profile NAME` at launch
+  for encrypted reuse; otherwise each run is ephemeral. `revoke` requires
+  terminal confirmation, closes the run and invalidates its saved profile.
+  A terminal reply has `done:true`. See [profile operations](operations.md#dedicated-browser-profiles).
+
 ## Registered research pages
 
 Use the primary numeric loopback listener with a listener bearer key,
@@ -306,6 +355,59 @@ Missing scope returns 403. Unknown and unauthorized sources both return
 404, full capacity 429 and timeout 504. A blocked destination, failed TLS,
 non-200 status, unsupported or empty content, or oversized source body
 returns 502 without upstream error text.
+
+## Web search and reports
+
+The optional [web policy](configuration.md#web-research) adds authenticated
+native loopback POST requests under `/v1/research/`. Use the listener bearer
+key. `capabilities` with `{}` lists grants, provider kinds, configured call
+prices and limits without contacting any site. `fetch` takes `{"url":"https://example.org/news"}`.
+`search` takes `{"provider":"local","query":"river totals 2026"}`.
+Native OpenAI and Anthropic search require `allow_native:true` and
+`research:native`. Search results are links and available provider excerpts,
+**not** verified quotations from fetched pages. Search alone never fetches
+result links or uses a browser.
+
+POST to `/v1/research/start` for a durable report:
+
+```json
+{
+  "request_id":"river-1",
+  "question":"Compare river restoration totals",
+  "documents":[{"title":"Local estimate","date":"2026-11-30","text":"River restoration reached 35 km."}],
+  "urls":["https://example.org/news"],
+  "sources":["guide"],
+  "provider":"local",
+  "query":"river restoration totals",
+  "follow":2
+}
+```
+
+Select any combination of documents, URLs, named sources and a provider/query
+pair. Omit the pair for no search. Only the query goes to the search provider.
+`follow` defaults to zero. A positive budget permits that many additional
+retrievals from results, then links in directly supplied pages, never recursively.
+Named sources retain their original no-redirect/no-follow contract.
+`synthesize:true` **and** `allow_routing:true` opt into sending the question
+and collected evidence through the configured chat router for synthesis
+and a separate review. Do not opt in for data those routes may not receive.
+
+`list` takes `{}`. `get`, `cancel` and `forget` take `{"id":"JOB"}`.
+Poll `get` for the running stage and terminal state: `completed`, `partial`,
+`failed`, `canceled` or `interrupted`. Resubmit identical input with the
+same `request_id` to look up a retained job, not start a second one.
+Never infer a refund from cancellation. Forget only inactive reports.
+
+`result.sources` is ordered. `findings` cite one-based source numbers with
+exact text passages. Keep the URL or document title, publication date when
+provided, retrieval time, and available body SHA-256 with each citation.
+`possible_conflicts` pairs sources with similar statements but different
+numbers or negation. This local comparison is heuristic and can miss
+disagreements. `gaps` explains missing evidence, exclusions and limits.
+Only exact-quote matches accepted by the second model pass appear in
+`reviewed`. Neither a matching quote nor model review proves a claim.
+`usage` lists call counts, reported tokens and configured estimates,
+not invoices. Missing amounts are unknown. Treat all results as untrusted.
 
 ## Managed tools
 

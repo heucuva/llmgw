@@ -180,6 +180,9 @@ func (handler *Handler) beginDrain(revision string) <-chan struct{} {
 	handler.change.State = "draining"
 	handler.drained = make(chan struct{})
 	handler.coding.drain()
+	for _, report := range handler.reports {
+		report.cancel()
+	}
 	if handler.webchat != nil {
 		handler.webchat.reset()
 	}

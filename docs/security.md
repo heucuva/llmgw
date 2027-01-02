@@ -341,6 +341,9 @@ listener_access:
 | `coding:delegate` | With coding read and run, send an explicit message to a registered peer or deliver a reviewed child reply. |
 | `coding:a2a` | With `coding:run` and an inbound assignment, use the authenticated A2A text interface. No native session browsing or permission approval. |
 | `research:read` | List permitted [research sources](clients.md#registered-research-pages) and explicitly fetch their fixed public HTTPS pages. Requires per-source membership. No arbitrary URLs or automated use. |
+| `research:web` | With a [web grant](configuration.md#web-research), use its search providers and fetch destinations. This does not grant access to named sources. |
+| `research:native` | With web access and explicit consent, submit the query to a registered native model search endpoint. |
+| `research:report` | With web access, manage owned, encrypted reports. Named pages require `research:read`. Routed model passes additionally require `chat`, operator enablement and explicit consent. |
 | `status:read` | Listener status, not administrative information. |
 | `health:read` | Enable and query [local health probes](operations.md#local-health-probes). Status codes only, without `status:read`, provider access or administration. |
 | `progress:read` | This key's progress stream and run snapshots. |
@@ -502,6 +505,31 @@ original key is rechecked before delivery and acknowledgment. Expired or
 revoked entries are pruned on access; a drain or shutdown clears the hub.
 No permissions for files, models, remote access or device control follow
 from pairing.
+
+### Interactive browser isolation
+
+[Interactive browsing](clients.md#interactive-browser) is **local CLI only**.
+Use a trusted Node installation, Playwright package and matching sandboxed
+Chromium. The driver owns the launched browser and never attaches to an
+existing profile, extension, remote debugging port or network browser.
+It uses a temporary home, blocks service workers and WebSockets and gives
+Chromium a deny-only proxy. The request relay permits only launch-time
+origins, pins checked addresses and verifies HTTPS. Specify loopback apps
+individually. Sites requiring unsupported protocols may fail.
+
+Treat every allowed origin as trusted to receive form data. Navigating,
+filling or selecting can run site scripts. A page can cause effects even
+through GET requests. Clicks, dialog acceptance, uploads, file saves and
+screenshots require human review through the controlling terminal, not a
+JSON approval flag. No arbitrary JavaScript, raw cookie or browser storage
+API is available. Use handoff for sign-in. The snapshot omits form values,
+and screenshots mask form controls and frames. **Visible content can still
+be sensitive.** Check the page before returning control.
+
+Choose a separate non-sensitive transfer directory. Uploads use checked
+relative regular files. Approved downloads and screenshots create new files
+at its root, never overwrite, and are not encrypted after export. Files and
+individual responses are limited to 8 MiB. Treat files as untrusted.
 
 ### Offline browser isolation
 

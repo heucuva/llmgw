@@ -75,6 +75,9 @@ const (
 	scopeMCPServe        = "mcp:serve"
 	scopeMCPApp          = "mcp:apps"
 	scopeResearchRead    = "research:read"
+	scopeResearchWeb     = "research:web"
+	scopeResearchNative  = "research:native"
+	scopeResearchReport  = "research:report"
 	scopeNotifyPair      = "notifications:pair"
 	scopeNotifySend      = "notifications:send"
 	scopePair            = "identity:pair"
@@ -114,6 +117,8 @@ func (access ListenerAccess) InferenceLimitCoverage() (limited, total int) {
 
 func listenerScope(scope string) bool {
 	switch scope {
+	case scopeResearchWeb, scopeResearchNative, scopeResearchReport:
+		return true
 	case scopeCodingRead, scopeCodingRun, scopeCodingImport, scopeCodingApprove, scopeCodingDelegate, scopeCodingA2A:
 		return true
 	case scopeSkillRead, scopeSkillUse, scopeSkillWrite, scopeSkillShare, scopeExtensions:

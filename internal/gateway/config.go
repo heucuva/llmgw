@@ -231,6 +231,10 @@ func (config Config) Validate() error {
 		if err := config.Research.validate(config.ListenerAccess); err != nil {
 			return err
 		}
+
+		if err := config.validateWebResearch(); err != nil {
+			return err
+		}
 	}
 
 	if config.Notifications != nil {

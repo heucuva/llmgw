@@ -285,6 +285,7 @@ type Handler struct {
 	webchat       *webChatAccess
 	tools         *managedRuntime
 	research      *researchFetcher
+	reports       map[string]*reportFlight
 	notifications *notificationHub
 	controls      map[chan struct{}]context.CancelFunc
 	turns         map[string]*sessionFlight
@@ -302,6 +303,7 @@ type Handler struct {
 }
 
 func (handler *Handler) Close() error {
+	handler.stopReports()
 	handler.coding.close()
 	for _, slot := range handler.config.extensions {
 		slot.close()
@@ -533,6 +535,10 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 
 		if config.Research != nil {
 			handler.research = newResearchFetcher(*config.Research, int64(api.workers.runtime.HeaderBytes))
+			if config.Research.Web != nil {
+				handler.reports = make(map[string]*reportFlight)
+				register("POST /v1/research/{action}", scopeResearchWeb, handler.serveWebResearch)
+			}
 			register("GET /v1/research/sources", scopeResearchRead, handler.serveResearch)
 			register("POST /v1/research/sources/{name}/fetch", scopeResearchRead, handler.serveResearch)
 		}

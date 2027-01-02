@@ -1015,6 +1015,71 @@ cookies, redirection or compressed responses are used. Only UTF-8
 network address and requested path. Registration is permission to make
 that request, not permission to browse the rest of the site.
 
+### Web research
+
+Add `web` inside `research` to enable [search and reports](clients.md#web-search-and-reports).
+The four retrieval limits above are still required. `sources` may be omitted
+when `web` is present. Grant `research:web` to each listed user. For example,
+extend the previous `alice` scopes with `research:web` and `research:report`:
+
+```yaml
+web:
+  users:
+    alice:
+      hosts: [example.org]
+      providers: [local]
+  providers:
+    local:
+      kind: searxng
+      endpoint: http://127.0.0.1:8181/search
+      usd_per_call: 0
+  max_results: 5
+  max_redirects: 2
+  reports:
+    max_jobs: 16
+    max_sources: 10
+    max_follow: 3
+    max_bytes: 262144
+    timeout: 3m
+    retention: 168h
+    model_tokens: 2048
+```
+
+`hosts` allows only exact public HTTPS DNS names on port 443. Use
+`public: true` **instead** for a user permitted to retrieve arbitrary public
+HTTPS pages. Neither setting authorizes private addresses. Page queries
+are allowed; credentials and fragments are not. Each redirect and follow-up
+is checked separately. HTML extraction favors main article text, removing
+navigation, sidebars, forms and scripts. The web policy requires
+`text_bytes <= response_bytes <= 16 MiB`, request timeout up to five minutes,
+1-20 results and 0-8 redirects. Search providers never follow redirects.
+
+Register full endpoint URLs, not base URLs. Use an explicit `key_env` name
+for a **separate** provider key (optional for SearXNG). Only numeric
+loopback HTTP/HTTPS and public HTTPS with `allow_remote` are accepted.
+The listener never infers cloud search access from a chat account.
+
+| `kind` | Endpoint example | Contract |
+| --- | --- | --- |
+| `searxng` | `http://127.0.0.1:8181/search` | Enable JSON output on the instance. |
+| `brave` | `https://api.search.brave.com/res/v1/web/search` | Web results, subscription header. |
+| `tavily` | `https://api.tavily.com/search` | Search without generated answer. |
+| `exa` | `https://api.exa.ai/search` | Search with highlights. |
+| `firecrawl` | `https://api.firecrawl.dev/v2/search` | Web matches, no scrape request. |
+| `parallel` | `https://api.parallel.ai/v1/search` | Objective with bounded results. |
+| `openai` | `https://api.openai.com/v1/responses` | Native web search; set `model` explicitly. |
+| `anthropic` | `https://api.anthropic.com/v1/messages` | Native web search; set `model` explicitly. |
+
+`usd_per_call` is an optional operator estimate per successful search
+request. Native search is limited to one tool call and 2048 output tokens;
+provider-side costs can vary. Configure `reports` only with `sessions` and
+an assistant vault. `max_jobs` counts retained jobs per owner. `max_sources`
+is 1-64; `max_follow` cannot exceed it. `max_bytes` bounds input and
+collected text and must fit the encrypted quota, which also holds metadata,
+findings and other sessions. Report timeout is at most 24h. `model_tokens`
+is the per-pass output limit (0 disables synthesis, maximum 65536).
+All requests and jobs share `max_concurrent`. Restart to apply changes.
+
 ### Managed WASI tools
 
 `managed_tools` is absent by default. It enables [explicit native API calls](clients.md#managed-tools)

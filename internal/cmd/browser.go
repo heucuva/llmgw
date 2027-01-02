@@ -69,8 +69,8 @@ func browserCommand() *cobra.Command {
 	flags.IntVar(&options.height, "height", height, "Viewport height in CSS pixels")
 	flags.DurationVar(&options.timeout, "timeout", timeout, "Time limit for browser startup, rendering and shutdown")
 	preview.MarkFlagRequired("playwright")
-	browser := &cobra.Command{Use: "browser", Short: "Preview static HTML offline"}
-	browser.AddCommand(preview)
+	browser := &cobra.Command{Use: "browser", Short: "Preview HTML offline or run a dedicated local browser"}
+	browser.AddCommand(preview, interactiveBrowserCommand())
 	return browser
 }
 
@@ -122,19 +122,28 @@ func (options browserPreview) render(ctx context.Context, filename string) (*bro
 	return &browserSnapshot{Width: options.width, Height: options.height, Text: string(text), Truncated: truncated}, nil
 }
 
-func (options browserPreview) run(ctx context.Context, data []byte) (text []byte, err error) {
+func browserCache() (string, error) {
 	cache := os.Getenv("PLAYWRIGHT_BROWSERS_PATH")
 	if cache == "" {
 		dir, err := os.UserCacheDir()
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 
 		cache = filepath.Join(dir, "ms-playwright")
 	}
 
 	if cache != "0" && gateway.ValidateLocalPath(cache) != nil {
-		return nil, errors.New("expected an absolute local PLAYWRIGHT_BROWSERS_PATH or 0")
+		return "", errors.New("expected an absolute local PLAYWRIGHT_BROWSERS_PATH or 0")
+	}
+
+	return cache, nil
+}
+
+func (options browserPreview) run(ctx context.Context, data []byte) (text []byte, err error) {
+	cache, err := browserCache()
+	if err != nil {
+		return nil, err
 	}
 
 	work, err := os.MkdirTemp("", "llmgw-browser-*")

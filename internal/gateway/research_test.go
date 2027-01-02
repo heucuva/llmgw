@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -19,6 +20,232 @@ import (
 
 	"github.com/heucuva/llmgw/internal/units"
 )
+
+func TestResearchProviders(t *testing.T) {
+	const hit = `{"title":"Page","url":"https://example.org/doc","description":"snippet"}`
+	replies := map[string]string{
+		"brave":     `{"web":{"results":[` + hit + `]}}`,
+		"searxng":   `{"results":[` + hit + `]}`,
+		"tavily":    `{"results":[` + hit + `]}`,
+		"exa":       `{"results":[` + hit + `]}`,
+		"parallel":  `{"results":[` + hit + `]}`,
+		"firecrawl": `{"success":true,"data":{"web":[` + hit + `]}}`,
+		"openai":    `{"status":"completed","output":[{"type":"web_search_call","action":{"sources":[` + hit + `]}},{"type":"message","content":[{"annotations":[{"type":"url_citation","url":"https://example.org/doc","title":"Page"}]}]}],"usage":{"input_tokens":2}}`,
+		"anthropic": `{"content":[{"type":"web_search_tool_result","content":[{"type":"web_search_result","title":"Page","url":"https://example.org/doc","encrypted_content":"private"}]},{"type":"text","citations":[{"url":"https://example.org/doc","title":"Page","cited_text":"snippet"}]}],"usage":{"input_tokens":2}}`,
+	}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		calls.Add(1)
+		kind := strings.TrimPrefix(req.URL.Path, "/")
+		key := "Authorization"
+		want := "Bearer separate"
+		switch kind {
+		case "brave":
+			key, want = "X-Subscription-Token", "separate"
+		case "exa", "anthropic", "parallel":
+			key, want = "X-Api-Key", "separate"
+		}
+		data, _ := io.ReadAll(req.Body)
+		if req.Header.Get(key) != want || req.URL.Query().Get("q") != "find this" && !strings.Contains(string(data), `"find this"`) ||
+			(kind == "openai" || kind == "anthropic") && !strings.Contains(string(data), `"web_search"`) {
+			t.Error("unexpected search contract", kind)
+		}
+		out.Header().Set("Content-Type", "application/json")
+		io.WriteString(out, replies[kind])
+	}))
+	defer server.Close()
+	t.Setenv("SEARCH_FIXTURE", "separate")
+	f := newMemoryFixture(t)
+	grant := ResearchGrant{}
+	web := &WebResearchPolicy{MaxResults: 3, Providers: map[string]SearchProvider{}, Users: map[string]ResearchGrant{}}
+	for kind := range replies {
+		provider := SearchProvider{Kind: kind, Endpoint: server.URL + "/" + kind, KeyEnv: "SEARCH_FIXTURE", USDPerCall: new(0.01)}
+		if provider.native() {
+			provider.Model = "fixture"
+		}
+		grant.Providers = append(grant.Providers, kind)
+		web.Providers[kind] = provider
+	}
+	web.Users["alice"] = grant
+	f.config.Research = &ResearchPolicy{Web: web, MaxConcurrent: 1, ResponseBytes: 4096, TextBytes: 100, Timeout: units.Duration(time.Second)}
+	f.config.ListenerAccess.Users["alice"] = append(f.config.ListenerAccess.Users["alice"], scopeResearchWeb, scopeResearchNative)
+	f.start()
+	for kind, p := range web.Providers {
+		in := researchInput{Provider: kind, Query: "find this"}
+		if p.native() {
+			f.request(f.alice, "POST", "/v1/research/search", string(planJSON(in)), "", 403)
+			in.AllowNative = true
+		}
+		raw, _ := f.request(f.alice, "POST", "/v1/research/search", string(planJSON(in)), "", 200)
+		var result searchResponse
+		if json.Unmarshal([]byte(raw), &result) != nil || len(result.Results) != 1 || result.Results[0].URL != "https://example.org/doc" ||
+			result.Usage.USD == nil || *result.Usage.USD != 0.01 || p.native() && result.Usage.Input == nil || strings.Contains(raw, "private") {
+			t.Fatal(kind, raw)
+		}
+	}
+	if int(calls.Load()) != len(replies) || f.drain() != "" {
+		t.Fatal("unexpected extra search or inference")
+	}
+}
+
+func TestResearchReports(t *testing.T) {
+	f := newMemoryFixture(t)
+	var generations atomic.Int32
+	model := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		answer := `{"findings":[{"source":1,"quote":"Revenue was 12","claim":"12 reported"},{"source":2,"quote":"made up","claim":"unsupported"}]}`
+		if generations.Add(1) == 2 {
+			answer = `{"supported":[true],"gaps":[]}`
+		}
+		json.NewEncoder(out).Encode(map[string]any{"choices": []any{map[string]any{"finish_reason": "stop", "message": map[string]string{"content": answer}}}})
+	}))
+	defer model.Close()
+	f.config.Model(DefaultName).BaseURL = model.URL
+	started := make(chan struct{}, 2)
+	var followed atomic.Int32
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		out.Header().Set("Content-Type", "text/html")
+		switch req.URL.Path {
+		case "/doc":
+			io.WriteString(out, `<title>Report</title><nav>ignore</nav><main><time datetime="2026"></time>Revenue was 13.<a href="/more">See more</a></main>`)
+		case "/more":
+			followed.Add(1)
+			io.WriteString(out, `<main>Unrelated. <a href="/never">Other</a></main>`)
+		case "/redirect":
+			http.Redirect(out, req, "https://other.example.com/never", 302)
+		case "/wait":
+			started <- struct{}{}
+			<-req.Context().Done()
+		default:
+			t.Error("unexpected request")
+		}
+	}))
+	defer upstream.Close()
+	web := &WebResearchPolicy{Users: map[string]ResearchGrant{"alice": {Hosts: []string{"example.com"}}, "bob": {Public: true}}, MaxResults: 3, MaxRedirects: 1,
+		Reports: &ReportPolicy{MaxJobs: 3, MaxSources: 5, MaxFollow: 1, MaxBytes: 8192, ModelTokens: 256, Retention: units.Duration(time.Hour), Timeout: units.Duration(10 * time.Second)}}
+	f.config.Research = &ResearchPolicy{Web: web, MaxConcurrent: 1, ResponseBytes: 4096, TextBytes: 512, Timeout: units.Duration(5 * time.Second)}
+	for _, user := range []string{"alice", "bob"} {
+		f.config.ListenerAccess.Users[user] = append(f.config.ListenerAccess.Users[user], scopeResearchWeb, scopeResearchReport)
+	}
+	stop := f.start()
+	fetcher := f.server.Config.Handler.(*Handler).research
+	fetcher.lookup = func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		if host != "example.com." {
+			t.Error("unapproved lookup")
+		}
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+	}
+	fetcher.transport.TLSClientConfig = upstream.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	fetcher.transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, network, upstream.Listener.Addr().String())
+	}
+	op := func(action string, in researchInput, status int) reportView {
+		t.Helper()
+		raw, _ := f.request(f.alice, "POST", "/v1/research/"+action, string(planJSON(in)), "", status)
+		var v reportView
+		if status == 200 && json.Unmarshal([]byte(raw), &v) != nil {
+			t.Fatal(raw)
+		}
+		return v
+	}
+	op("fetch", researchInput{URL: "https://example.com/redirect"}, 502)
+	op("fetch", researchInput{URL: "http://127.0.0.1/"}, 403)
+	in := researchInput{Question: "Compare revenue", Request: "report1", Documents: []researchDocument{{Title: "Statement", Text: "Revenue was 12."}},
+		URLs: []string{"https://example.com/doc"}, Synthesize: true, Follow: 1}
+	op("start", in, 403)
+	in.AllowRouting = true
+	job := op("start", in, 200)
+	check := researchInput{ID: job.ID}
+	if op("start", in, 200).ID != job.ID {
+		t.Fatal("duplicate admission")
+	}
+	f.request(f.bob, "POST", "/v1/research/get", string(planJSON(check)), "", 404)
+	for until := time.Now().Add(5 * time.Second); job.State == reportRunning && time.Now().Before(until); {
+		time.Sleep(10 * time.Millisecond)
+		job = op("get", check, 200)
+	}
+	r := job.Result
+	if job.State != "partial" || r == nil || len(r.Sources) != 3 || len(r.Conflicts) != 1 || len(r.Reviewed) != 1 || len(r.Gaps) < 2 ||
+		r.Sources[1].Published != "2026" || strings.Contains(r.Sources[1].Text, "ignore") || followed.Load() != 1 || generations.Load() != 2 {
+		t.Fatal(string(planJSON(job)))
+	}
+	data, err := os.ReadFile(f.config.AssistantVault.AssistantStatePath())
+	if err != nil || strings.Contains(string(data), "Revenue was") {
+		t.Fatal("not encrypted")
+	}
+	wait := op("start", researchInput{Request: "wait", Question: "wait", URLs: []string{"https://example.com/wait"}}, 200)
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("job failed to start")
+	}
+	if op("cancel", researchInput{ID: wait.ID}, 200).State != "canceled" {
+		t.Fatal("job not canceled")
+	}
+	pending := researchInput{Request: "drain", Question: "wait", URLs: []string{"https://example.com/wait"}}
+	active := op("start", pending, 200)
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("report did not reach provider before shutdown")
+	}
+	stop()
+	f.start()
+	if retry := op("start", pending, 200); retry.ID != active.ID || retry.State != reportInterrupted {
+		t.Fatal("uncertain work was replayed or lost on restart")
+	}
+
+	if op("get", check, 200).State != "partial" {
+		t.Fatal("report lost on restart")
+	}
+
+	op("forget", check, 200)
+	op("get", check, 404)
+}
+
+func TestResearchRecoveryAndLimits(t *testing.T) {
+	config, options := sessionFixture(t)
+	now := time.Now().UTC()
+	err := config.Sessions.access(options.Assistant, func(index sessionIndex, _ time.Time) (bool, error) {
+		for _, id := range []string{"expired", "unfinished"} {
+			job := &storedReport{Owner: "alice", Request: id, Digest: "test", reportView: reportView{ID: id, Expires: now.Add(-time.Hour), State: "completed"}}
+			if id == "unfinished" {
+				job.State = reportRunning
+				job.Expires = now.Add(time.Hour)
+			}
+			index.Reports[id] = job
+		}
+		return true, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.Sessions.recoverTasks(options.Assistant); err != nil {
+		t.Fatal(err)
+	}
+	err = config.Sessions.access(options.Assistant, func(index sessionIndex, _ time.Time) (bool, error) {
+		if len(index.Reports) != 1 || index.Reports["unfinished"] == nil || index.Reports["unfinished"].State != reportInterrupted {
+			t.Fatal("restart did not expire old reports and interrupt uncertain work")
+		}
+		return false, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	config.ListenerAccess.Users["alice"] = append(config.ListenerAccess.Users["alice"], scopeResearchWeb)
+	config.Research = &ResearchPolicy{MaxConcurrent: 1, Timeout: units.Duration(time.Second), TextBytes: 100, ResponseBytes: 4096,
+		Web: &WebResearchPolicy{MaxResults: 5, Users: map[string]ResearchGrant{"alice": {Public: true}},
+			Providers: map[string]SearchProvider{"local": {Kind: "searxng", Endpoint: "http://127.0.0.1:8181/search"}}}}
+	if err := config.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"http://example.com/search", "https://localhost/search", "http://192.168.1.2/", "https://user@example.com", "https://example.com/?key=bad"} {
+		config.Research.Web.Providers["local"] = SearchProvider{Kind: "searxng", Endpoint: bad}
+		if config.Validate() == nil {
+			t.Fatal("unexpected search endpoint", bad)
+		}
+	}
+}
 
 func researchFixture(t *testing.T) (Config, Options) {
 	t.Helper()

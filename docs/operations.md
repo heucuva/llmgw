@@ -175,6 +175,34 @@ It does not edit `PATH`. The executable search order is `runtime.ollama_binary`,
 the portable Windows installation, then `PATH`. If you change
 `runtime.ollama_port`, update the local model URLs as well.
 
+## Dedicated browser profiles
+
+Use [browser run](clients.md#interactive-browser) with a local desktop
+and a controlling terminal separate from the JSON request stream. Defaults:
+15s operation timeout (maximum 1m), 30m absolute lifetime (maximum 24h),
+eight tabs and up to four pending downloads per tab. The session cannot
+reach personal tabs. `browser preview` remains a separate offline command.
+
+With `--profile NAME`, create or unlock an independent passphrase vault
+under `llmgw/browser-profiles` in the OS user configuration directory.
+Use at least 12 bytes. Only one process can open that profile at a time.
+The same set of origins is required on subsequent runs. A clean close saves
+Playwright cookies and local storage, not browser history or open tabs,
+within an 8 MiB encrypted state limit. A crash or absolute timeout does
+not checkpoint unsaved changes. Confirmed `revoke` replaces saved state
+with an encrypted revocation record. Use a different name for new work.
+Revoking a local profile does not log out other devices or undo site activity.
+
+## Research jobs
+
+[Reports](clients.md#web-search-and-reports) share the encrypted assistant
+quota. Restart interrupts running jobs without resending queries or model
+requests. Check partial results and provider billing before starting over.
+Use `forget` to remove inactive jobs early. Expired records are removed on
+assistant-state access. Deleting a report also ends its retry protection.
+Search cost estimates are separate from ordinary inference; optional
+model generation and review use existing routing and inference accounting.
+
 ## Coding runtime lifecycle
 
 1. Prepare a dedicated home, register the real workspace, and verify the

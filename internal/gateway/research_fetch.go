@@ -33,6 +33,9 @@ type researchFetcher struct {
 }
 
 type researchPage struct {
+	Title       string `json:"title,omitempty"`
+	Published   string `json:"published,omitempty"`
+	links       []string
 	Name        string    `json:"name"`
 	URL         string    `json:"url"`
 	RetrievedAt time.Time `json:"retrieved_at"`
@@ -47,6 +50,21 @@ func newResearchFetcher(policy ResearchPolicy, headerBytes int64) *researchFetch
 	for name, source := range policy.Sources {
 		source.Users = slices.Clone(source.Users)
 		policy.Sources[name] = source
+	}
+
+	if policy.Web != nil {
+		web := *policy.Web
+		web.Users = maps.Clone(web.Users)
+		web.Providers = maps.Clone(web.Providers)
+		for name, grant := range web.Users {
+			grant.Hosts = slices.Clone(grant.Hosts)
+			grant.Providers = slices.Clone(grant.Providers)
+			web.Users[name] = grant
+		}
+		if web.Reports != nil {
+			web.Reports = new(*web.Reports)
+		}
+		policy.Web = &web
 	}
 
 	dialer := &net.Dialer{Control: researchGuard.Safe}
@@ -88,12 +106,62 @@ func (fetcher *researchFetcher) fetch(ctx context.Context, username, name string
 }
 
 func (fetcher *researchFetcher) readPage(ctx context.Context, address string) (*researchPage, error) {
+	return fetcher.retrieve(ctx, address, nil, 0)
+}
+
+func (fetcher *researchFetcher) retrieve(ctx context.Context, address string, grant *ResearchGrant, redirects int) (*researchPage, error) {
+	if grant != nil && !grant.allows(address) {
+		return nil, errResearchPage
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return nil, errResearchPage
 	}
 
 	req.Header.Set("Accept", "text/plain, text/html")
+	response, err := fetcher.publicRequest(ctx, req)
+	if err != nil {
+		return nil, errResearchPage
+	}
+
+	if redirects > 0 && slices.Contains([]int{301, 302, 303, 307, 308}, response.StatusCode) {
+		response.Body.Close()
+		location, err := response.Location()
+		if err != nil || len(response.Header.Values("Location")) != 1 {
+			return nil, errResearchPage
+		}
+
+		return fetcher.retrieve(ctx, location.String(), grant, redirects-1)
+	}
+
+	data, err := fetcher.readBody(response)
+	if err != nil {
+		return nil, err
+	}
+
+	var page researchPage
+	if grant != nil {
+		page.URL = address
+	}
+
+	if err := page.extract(response.Header.Get("Content-Type"), data, int(fetcher.policy.TextBytes)); err != nil {
+		return nil, err
+	}
+
+	digest := sha256.Sum256(data)
+	page.SHA256 = hex.EncodeToString(digest[:])
+	page.URL = address
+	page.RetrievedAt = time.Now().UTC()
+	return &page, nil
+}
+
+func (fetcher *researchFetcher) publicRequest(ctx context.Context, req *http.Request) (*http.Response, error) {
+	transport := fetcher.transport.Clone()
+	if !(ResearchGrant{Public: true}).allows(req.URL.String()) {
+		return nil, errResearchPage
+	}
+
 	answers, err := fetcher.lookup(ctx, "ip", req.URL.Hostname()+".")
 	if err != nil || len(answers) == 0 {
 		return nil, errResearchPage
@@ -106,15 +174,13 @@ func (fetcher *researchFetcher) readPage(ctx context.Context, address string) (*
 	}
 
 	target := netip.AddrPortFrom(answers[0].Unmap(), researchPort)
-	transport := fetcher.transport.Clone()
 	transport.DialContext = func(_ context.Context, network, _ string) (net.Conn, error) {
 		return fetcher.transport.DialContext(ctx, network, target.String())
 	}
-	response, err := transport.RoundTrip(req)
-	if err != nil {
-		return nil, errResearchPage
-	}
+	return transport.RoundTrip(req)
+}
 
+func (fetcher *researchFetcher) readBody(response *http.Response) ([]byte, error) {
 	defer response.Body.Close()
 	limit := int64(fetcher.policy.ResponseBytes)
 	if response.StatusCode != http.StatusOK || response.ContentLength > limit || len(response.Header.Values("Content-Type")) != 1 || len(response.Header.Values("Content-Encoding")) != 0 {
@@ -126,14 +192,5 @@ func (fetcher *researchFetcher) readPage(ctx context.Context, address string) (*
 		return nil, errResearchPage
 	}
 
-	page, err := extractResearchPage(response.Header.Get("Content-Type"), data, int(fetcher.policy.TextBytes))
-	if err != nil {
-		return nil, err
-	}
-
-	digest := sha256.Sum256(data)
-	page.SHA256 = hex.EncodeToString(digest[:])
-	page.URL = address
-	page.RetrievedAt = time.Now().UTC()
-	return page, nil
+	return data, nil
 }

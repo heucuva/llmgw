@@ -12,6 +12,7 @@ import (
 )
 
 type webChatKey struct{}
+type doctorWebChatKey struct{}
 
 func (handler *Handler) issueWebChatCode(out http.ResponseWriter, req *http.Request) {
 	if !handler.beginRequest(out, req) {
@@ -60,6 +61,28 @@ func webChatError(out http.ResponseWriter, err error) {
 }
 
 func (handler *Handler) WebChat(assets http.Handler) http.Handler {
+	if handler.webchat == nil {
+		return http.NotFoundHandler()
+	}
+
+	return handler.webChatAt(assets, handler.webchat.policy.Listen)
+}
+
+// DoctorWebChat shares the temporary gateway's WebChat identity checks on
+// the private doctor listener without opening a second network listener.
+func (handler *Handler) DoctorWebChat(listen string) http.Handler {
+	if handler.router.doctor == nil {
+		return http.NotFoundHandler()
+	}
+
+	local := handler.webChatAt(http.NotFoundHandler(), listen)
+	return http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		ctx := context.WithValue(req.Context(), doctorWebChatKey{}, true)
+		local.ServeHTTP(out, req.WithContext(ctx))
+	})
+}
+
+func (handler *Handler) webChatAt(assets http.Handler, listen string) http.Handler {
 	access := handler.webchat
 	if access == nil {
 		return http.NotFoundHandler()
@@ -102,8 +125,8 @@ func (handler *Handler) WebChat(assets http.Handler) http.Handler {
 		origin := req.Header.Values("Origin")
 		read := req.Method == http.MethodGet || req.Method == http.MethodHead
 		site := req.Header.Get("Sec-Fetch-Site")
-		if !directLoopbackRequest(req, access.policy.Listen) || site != "" && site != "same-origin" && site != "none" ||
-			(!read || len(origin) != 0) && (len(origin) != 1 || origin[0] != "http://"+access.policy.Listen) {
+		if !directLoopbackRequest(req, listen) || site != "" && site != "same-origin" && site != "none" ||
+			(!read || len(origin) != 0) && (len(origin) != 1 || origin[0] != "http://"+listen) {
 			writeError(out, http.StatusForbidden, "local webchat origin required")
 			return
 		}

@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"maps"
 	"net"
@@ -14,43 +13,24 @@ import (
 	"time"
 
 	"github.com/heucuva/llmgw/internal/apikey"
+	"github.com/heucuva/llmgw/internal/coding"
 	"github.com/heucuva/llmgw/internal/units"
 )
 
-type CodingPolicy struct {
-	Runtimes      map[string]CodingRuntime `json:"runtimes"`
-	Inbound       map[string]CodingTarget  `json:"inbound,omitempty"`
-	MaxSessions   int                      `json:"max_sessions"`
-	MaxConcurrent int                      `json:"max_concurrent"`
-	MaxBytes      units.ByteSize           `json:"max_bytes"`
-	Timeout       units.Duration           `json:"timeout"`
-	IdleTTL       units.Duration           `json:"idle_ttl"`
-}
-
-type CodingTarget struct {
-	Runtime   string `json:"runtime"`
-	Workspace string `json:"workspace"`
-}
-
-type CodingRuntime struct {
-	User        string            `json:"user"`
-	Adapter     string            `json:"adapter"`
-	Executable  string            `json:"executable,omitempty"`
-	SHA256      string            `json:"sha256,omitempty"`
-	Args        []string          `json:"args,omitempty"`
-	Home        string            `json:"home,omitempty"`
-	Workspaces  map[string]string `json:"workspaces,omitempty"`
-	URL         string            `json:"url,omitempty"`
-	BearerEnv   string            `json:"bearer_env,omitempty"`
-	Permissions []string          `json:"permissions,omitempty"`
-	Peers       []string          `json:"peers,omitempty"`
-}
+type (
+	CodingPolicy     = coding.Policy
+	CodingTarget     = coding.Target
+	CodingRuntime    = coding.Runtime
+	CodingTask       = coding.Task
+	CodingUsage      = coding.Usage
+	CodingPermission = coding.Permission
+)
 
 const (
 	codingACP    = "acp"
 	codingCodex  = "codex"
 	codingClaude = "claude"
-	codingA2A    = "a2a"
+	codingA2A    = coding.A2A
 
 	codingRunning     = "running"
 	codingCompleted   = "completed"
@@ -64,19 +44,6 @@ var (
 	errCodingLost        = errors.New("coding runtime session unavailable")
 	errCodingUnsupported = errors.New("operation not supported by this coding runtime")
 )
-
-func (p *CodingPolicy) target(user string, t CodingTarget) (CodingRuntime, bool) {
-	r, ok := p.Runtimes[t.Runtime]
-	if !ok || user != r.User {
-		return CodingRuntime{}, false
-	}
-
-	if r.Adapter == codingA2A {
-		return r, t.Workspace == ""
-	}
-
-	return r, r.Workspaces[t.Workspace] != ""
-}
 
 func (c Config) validateCoding() error {
 	p := c.Sessions.Coding
@@ -134,45 +101,12 @@ func (c Config) validateCoding() error {
 	}
 
 	for user, t := range p.Inbound {
-		if r, ok := p.target(user, t); !ok || r.Adapter == codingA2A {
+		if r, ok := p.Target(user, t); !ok || r.Adapter == codingA2A {
 			return errors.New("inbound A2A requires a fixed local runtime and workspace for each user")
 		}
 	}
 
 	return nil
-}
-
-func (r CodingRuntime) billing() string {
-	if r.Adapter == codingA2A {
-		return "hosted-peer"
-	}
-
-	return "cli-managed"
-}
-
-type CodingPermission struct {
-	Review  string          `json:"review"`
-	Kind    string          `json:"kind"`
-	Details json.RawMessage `json:"details"`
-}
-
-type CodingUsage struct {
-	Input  *int64   `json:"input_tokens,omitempty"`
-	Output *int64   `json:"output_tokens,omitempty"`
-	USD    *float64 `json:"reported_usd,omitempty"`
-}
-
-type CodingTask struct {
-	From       string      `json:"from,omitempty"`
-	SourceTask string      `json:"source_task,omitempty"`
-	ID         string      `json:"id"`
-	MessageID  string      `json:"message_id"`
-	Prompt     string      `json:"prompt"`
-	State      string      `json:"state"`
-	Answer     string      `json:"answer,omitempty"`
-	Updated    time.Time   `json:"updated"`
-	Usage      CodingUsage `json:"usage"`
-	Steering   []string    `json:"steering,omitempty"`
 }
 
 type codingText struct {
@@ -345,7 +279,7 @@ func (s *codingSession) visible(owner, user string, p *CodingPolicy, inbound boo
 		return false
 	}
 
-	r, ok := p.target(user, s.CodingTarget)
+	r, ok := p.Target(user, s.CodingTarget)
 	return ok && workDigest(r) == s.Binding
 }
 
@@ -369,7 +303,7 @@ func (index sessionIndex) addCoding(owner string, r CodingRuntime, p *CodingPoli
 	}
 
 	s := &codingSession{
-		CodingView: CodingView{ID: rand.Text(), CodingTarget: t, Billing: r.billing(), Thread: thread},
+		CodingView: CodingView{ID: rand.Text(), CodingTarget: t, Billing: r.Billing(), Thread: thread},
 		Owner:      owner, User: r.User, Binding: workDigest(r), Inbound: inbound,
 	}
 	index.Coding[s.ID] = s

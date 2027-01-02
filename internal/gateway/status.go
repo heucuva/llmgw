@@ -18,28 +18,9 @@ const (
 	latencyWindow = 256
 )
 
-type QueueStats struct {
-	QueueFull     int64 `json:"queue_full"`
-	QueueDisabled int64 `json:"queue_disabled"`
-	QueueTimeout  int64 `json:"queue_timeout"`
-	PoolInactive  int64 `json:"pool_inactive"`
-}
-
-type CapacityStats struct {
-	QueueStats
-	GatewayBusy        int64 `json:"gateway_busy"`
-	CapacityRecoveries int64 `json:"capacity_recoveries"`
-}
-
-type FileReadStats struct {
-	ReadsCached int64 `json:"reads_cached"`
-	ReadsMissed int64 `json:"reads_missed"`
-	ReadsNative int64 `json:"reads_native"`
-	ReadsMerged int64 `json:"reads_merged"`
-}
-
 type Status struct {
-	Media map[string]MediaStats `json:"media,omitempty"`
+	Operations *operationsSummary    `json:"operations,omitempty"`
+	Media      map[string]MediaStats `json:"media,omitempty"`
 	CapacityStats
 	FileReadStats
 	ProviderAccounts map[string]providerStatus `json:"provider_accounts,omitempty"`
@@ -62,26 +43,6 @@ type Status struct {
 	Models           []ModelStatus             `json:"models"`
 }
 
-type Minute struct {
-	CapacityStats
-	FileReadStats
-	Time              int64   `json:"time"`
-	Cost              float64 `json:"cost,omitempty"`
-	Requests          int64   `json:"requests"`
-	Failed            int64   `json:"failed"`
-	Canceled          int64   `json:"canceled"`
-	Calls             int64   `json:"calls"`
-	InputTokens       int64   `json:"input_tokens"`
-	OutputTokens      int64   `json:"output_tokens"`
-	MeanMS            float64 `json:"mean_ms"`
-	FirstOutputMS     float64 `json:"first_output_ms"`
-	OutputRate        float64 `json:"output_rate"`
-	ReasoningWarnings int64   `json:"reasoning_warnings"`
-	ReasoningStops    int64   `json:"reasoning_stops"`
-	firstSamples      int64
-	outputTime        time.Duration
-}
-
 type providerStatus struct {
 	keyPresent      bool
 	Statement       *ProviderStatement `json:"imported_statement,omitempty"`
@@ -91,53 +52,13 @@ type providerStatus struct {
 	Renewable       bool               `json:"renewable,omitempty"`
 }
 
-type PoolStatus struct {
-	QueueStats
-	Name      string        `json:"name"`
-	Strategy  string        `json:"strategy"`
-	Capacity  units.Slots   `json:"capacity"`
-	Available units.Slots   `json:"available"`
-	Active    int           `json:"active"`
-	Queued    int           `json:"queued"`
-	Members   []ModelStatus `json:"members"`
-}
-
-type WarmupStatus struct {
-	Samples int  `json:"samples"`
-	Target  int  `json:"target"`
-	Failed  bool `json:"failed,omitempty"`
-	Stale   bool `json:"stale,omitempty"`
-}
-
-type ModelStatus struct {
-	Protocol          string        `json:"protocol,omitempty"`
-	Name              string        `json:"name"`
-	Active            int           `json:"active"`
-	Capacity          units.Slots   `json:"capacity"`
-	Available         units.Slots   `json:"available"`
-	Disabled          bool          `json:"disabled,omitempty"`
-	Pools             []string      `json:"pools,omitempty"`
-	Warmup            *WarmupStatus `json:"warmup,omitempty"`
-	Assignments       int64         `json:"assignments"`
-	Continuations     int64         `json:"continuations"`
-	Retries           int64         `json:"retries"`
-	Calls             int64         `json:"calls"`
-	ReasoningWarnings int64         `json:"reasoning_warnings"`
-	ReasoningStops    int64         `json:"reasoning_stops"`
-	MeanMS            float64       `json:"mean_ms"`
-	Input             int64         `json:"input_tokens"`
-	Output            int64         `json:"output_tokens"`
-	OutputRate        float64       `json:"output_rate"`
-	outputTime        time.Duration
-	lastUsed          time.Time
-}
-
 type modelTotals struct {
 	ModelStatus
 	byPool map[string]*ModelStatus
 }
 
 type statistics struct {
+	operations   *operations
 	mu           sync.Mutex
 	start        time.Time
 	totals       Status
@@ -311,14 +232,22 @@ func (stats *statistics) reasoningWarning(name, pool string, stopped bool) {
 	}
 }
 
-func (stats *statistics) generation(name, pool string, start time.Time, usage *tokenUsage) {
+func (stats *statistics) generation(name, pool string, start time.Time, usage *tokenUsage) (cost CostTotals) {
 	elapsed := time.Since(start)
 	stats.mu.Lock()
 	defer stats.mu.Unlock()
 	bin := stats.currentMinute()
 	bin.Calls++
 	if stats.costs != nil {
-		stats.costs.record(name, usage, bin)
+		cost = stats.costs.record(name, usage, bin)
+	} else if stats.operations != nil {
+		cost.Calls = 1
+		if amounts, ok := usage.billableTokens(); ok {
+			cost.Tokens = amounts.input + amounts.cached + amounts.writes + amounts.writes5m + amounts.writes1h + amounts.writes12h + amounts.output
+			cost.UnpricedTokens = cost.Tokens
+		} else {
+			cost.MissingUsage = 1
+		}
 	}
 
 	var input, output int64
@@ -355,6 +284,7 @@ func (stats *statistics) generation(name, pool string, start time.Time, usage *t
 			}
 		}
 	}
+	return cost
 }
 
 func (stats *statistics) snapshot(pools ...PoolStatus) Status {
@@ -463,7 +393,9 @@ func (handler *Handler) Status() Status {
 	policy := handler.router.workers.accounts
 	handler.mu.Unlock()
 	policy.refresh()
-	return handler.status(true)
+	result := handler.status(true)
+	result.Operations = handler.operations.summary()
+	return result
 }
 
 func (handler *Handler) status(admin bool) Status {
@@ -594,5 +526,7 @@ func (handler *Handler) status(admin bool) Status {
 func (handler *Handler) serveStatus(out http.ResponseWriter, req *http.Request) {
 	out.Header().Set("Cache-Control", "no-store")
 	out.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(out).Encode(handler.status(false))
+	result := handler.status(false)
+	result.Operations = handler.operations.summary()
+	json.NewEncoder(out).Encode(result)
 }

@@ -165,6 +165,109 @@ func TestTerminalChat(t *testing.T) {
 	}
 }
 
+func TestTerminalMarkdown(t *testing.T) {
+	const source = "# Setup\n\n- [x] **ready**\n- [ ] ~~later~~\n\n> See [guide](https://example.org/guide)\n\n" +
+		"| Model | Mode |\n| --- | ---: |\n| 中 | local |\n\n```go\n  fmt.Println(42)\n```\n\n&#27;[31m"
+	plain := ansi.Strip(renderMarkdown(source, 52))
+	for _, part := range []string{"Setup\n──", "[x] ready", "[ ] later", "│ See guide[1]", "Model │", "中", "  fmt.Println(42)", "[1] https://example.org/guide"} {
+		if !strings.Contains(plain, part) {
+			t.Fatalf("missing %q in rendered Markdown: %q", part, plain)
+		}
+	}
+
+	if strings.Contains(plain, "**") || !strings.Contains(plain, "[31m") {
+		t.Fatalf("raw markup or decoded terminal control in %q", plain)
+	}
+
+	links := ansi.Strip(renderMarkdown("[x](file:///test) [docs](https://example.org/?a=1&amp;b=2)", 60))
+	if !strings.Contains(links, "x docs[1]") || !strings.HasSuffix(links, "[1] https://example.org/?a=1&b=2") {
+		t.Fatalf("unexpected numbered links: %q", links)
+	}
+
+	narrow := ansi.Strip(renderMarkdown(source, 12))
+	if !strings.Contains(narrow, "Model: 中") {
+		t.Fatalf("narrow terminal lost table cells: %q", narrow)
+	}
+
+	for _, line := range strings.Split(narrow, "\n") {
+		if ansi.StringWidth(line) > 12 {
+			t.Fatalf("line exceeds terminal width: %q", line)
+		}
+	}
+
+	var out strings.Builder
+	chat := conversation{out: &out}
+	stream := `data: {"choices":[{"delta":{"content":"**bo"}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"content":"ld**"}}]}` + "\n\ndata: [DONE]\n\n"
+	reply, err := chat.streamAnswer(strings.NewReader(stream), 1024)
+	if err != nil || reply != "**bold**" || out.String() != "**bold**\n" {
+		t.Fatal("redirected Markdown changed", err, out.String())
+	}
+
+	chat.history = []message{{Role: "assistant", Content: reply}}
+	prompt := chat.prompt([]string{"/read"})
+	prompt.resize(48, 15)
+	prompt.Update(tea.PasteMsg{Content: "**question**"})
+	prompt.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if prompt.answer != "**question**" || !strings.Contains(ansi.Strip(prompt.View().Content), "> question") {
+		t.Fatal("submitting a Markdown prompt should format only the displayed copy")
+	}
+
+	if chat.lastReply() != reply {
+		t.Fatal("last answer should be the original Markdown")
+	}
+
+	chat.session = &cliSession{Turns: []cliTurn{{Assistant: "first"}, {Assistant: "*saved*"}}}
+	if chat.lastReply() != "*saved*" {
+		t.Fatal("reader did not select the current session's latest answer")
+	}
+
+	if _, err := chat.handleLine(newRoot(), "/read", 48); err == nil || out.String() != "**bold**\n" {
+		t.Fatal("reader should not write to redirected output")
+	}
+}
+
+func TestDoctorChatReader(t *testing.T) {
+	screen := &doctorScreen{allowed: true, talking: true, page: "Chat", width: 42, height: 10}
+	screenLine(t, screen, "/read")
+	if screen.reader != nil {
+		t.Fatal("opened a reader without a reply")
+	}
+
+	screen.autoRead = true
+	screen.dialog = []string{"You   **question**"}
+	screen.Update(doctorAnswerMsg{answer: "# Start\n\n" + strings.Repeat("next\n\n", 12) + "[end](https://example.org)"})
+	if screen.reader == nil || !screen.View().AltScreen || !strings.Contains(screen.View().Content, "Start") {
+		t.Fatal("long reply did not automatically open at the beginning")
+	}
+
+	screen.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
+	if screen.reader.offset == 0 {
+		t.Fatal("Page Down did not advance the reader")
+	}
+
+	screen.Update(tea.WindowSizeMsg{Width: 36, Height: 11})
+	screen.Update(tea.KeyPressMsg{Code: tea.KeyEnd})
+	if !strings.Contains(screen.View().Content, "https://example.org") {
+		t.Fatal("end did not reach numbered references after resize")
+	}
+
+	if _, cmd := screen.Update(tea.KeyPressMsg{Code: 'q', Text: "q"}); cmd != nil || screen.reader != nil || !screen.talking {
+		t.Fatal("closing the reader should leave doctor chat active")
+	}
+
+	screenLine(t, screen, "/read")
+	if screen.reader == nil || screen.reader.offset != 0 {
+		t.Fatal("/read did not reopen the last reply at the beginning")
+	}
+
+	screen.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	screen.Update(doctorAnswerMsg{answer: "**short**"})
+	if screen.reader != nil || !strings.Contains(ansi.Strip(screen.View().Content), "short") || strings.Contains(screen.View().Content, "**short**") {
+		t.Fatal("short reply should be formatted in the chat transcript")
+	}
+}
+
 func TestGatewayProbe(t *testing.T) {
 	other := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		out.Header().Set(gateway.ConfigHeader, "different")

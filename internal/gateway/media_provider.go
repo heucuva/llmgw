@@ -233,7 +233,7 @@ func (m mediaProvider) predict(ctx context.Context, prompt string) (mediaAnswer,
 	u, err := url.Parse(output)
 	local := net.ParseIP(base.Hostname()).IsLoopback()
 	if err != nil || u.User != nil || u.Fragment != "" || local && (u.Scheme != base.Scheme || u.Host != base.Host) ||
-		!local && !(ResearchGrant{Hosts: m.pool.OutputHosts}).allows(output) {
+		!local && !(ResearchGrant{Hosts: m.pool.OutputHosts}).Allows(output) {
 		return mediaAnswer{}, errMediaProvider
 	}
 	data, kind, err = m.exchange(ctx, "GET", output, "", nil, false)

@@ -1,32 +1,40 @@
-package gateway
+package research
 
 import (
 	"bytes"
+	"errors"
 	"mime"
 	"net/url"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"golang.org/x/net/html"
 )
 
-func extractResearchPage(contentType string, data []byte, limit int) (*researchPage, error) {
-	var page researchPage
-	if err := page.extract(contentType, data, limit); err != nil {
-		return nil, err
-	}
+var ErrPage = errors.New("research page unavailable")
 
-	return &page, nil
+type Page struct {
+	Title       string    `json:"title,omitempty"`
+	Published   string    `json:"published,omitempty"`
+	Links       []string  `json:"-"`
+	Name        string    `json:"name"`
+	URL         string    `json:"url"`
+	RetrievedAt time.Time `json:"retrieved_at"`
+	ContentType string    `json:"content_type"`
+	SHA256      string    `json:"sha256"`
+	Text        string    `json:"text"`
+	Truncated   bool      `json:"truncated"`
 }
 
-func (page *researchPage) extract(contentType string, data []byte, limit int) error {
+func (page *Page) Extract(contentType string, data []byte, limit int) error {
 	kind, params, err := mime.ParseMediaType(contentType)
 	if err != nil || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
-		return errResearchPage
+		return ErrPage
 	}
 
 	if charset, present := params["charset"]; present && !strings.EqualFold(charset, "utf-8") {
-		return errResearchPage
+		return ErrPage
 	}
 
 	var text string
@@ -36,7 +44,7 @@ func (page *researchPage) extract(contentType string, data []byte, limit int) er
 	case "text/html":
 		root, err := html.Parse(bytes.NewReader(data))
 		if err != nil {
-			return errResearchPage
+			return ErrPage
 		}
 
 		if page.URL != "" {
@@ -47,18 +55,18 @@ func (page *researchPage) extract(contentType string, data []byte, limit int) er
 		appendResearchText(&out, root)
 		text = out.String()
 	default:
-		return errResearchPage
+		return ErrPage
 	}
 
 	if text == "" {
-		return errResearchPage
+		return ErrPage
 	}
 
-	page.ContentType, page.Truncated, page.Text = kind, len(text) > limit, researchClip(text, limit)
+	page.ContentType, page.Truncated, page.Text = kind, len(text) > limit, Clip(text, limit)
 	return nil
 }
 
-func researchClip(text string, limit int) string {
+func Clip(text string, limit int) string {
 	if len(text) <= limit {
 		return text
 	}
@@ -70,7 +78,7 @@ func researchClip(text string, limit int) string {
 	return text[:limit]
 }
 
-func (page *researchPage) article(root *html.Node) *html.Node {
+func (page *Page) article(root *html.Node) *html.Node {
 	attr := func(node *html.Node, key string) string {
 		for _, a := range node.Attr {
 			if a.Key == key {
@@ -91,15 +99,15 @@ func (page *researchPage) article(root *html.Node) *html.Node {
 		switch node.Data {
 		case "title":
 			if node.FirstChild != nil {
-				page.Title = researchClip(node.FirstChild.Data, 256)
+				page.Title = Clip(node.FirstChild.Data, 256)
 			}
 		case "meta":
 			if attr(node, "property") == "article:published_time" || attr(node, "name") == "date" {
-				page.Published = researchClip(attr(node, "content"), 64)
+				page.Published = Clip(attr(node, "content"), 64)
 			}
 		case "time":
 			if page.Published == "" {
-				page.Published = researchClip(attr(node, "datetime"), 64)
+				page.Published = Clip(attr(node, "datetime"), 64)
 			}
 		case "nav", "aside", "footer", "form", "script", "style", "noscript", "template", "iframe", "object", "svg", "canvas", "audio", "video":
 			node.Parent.RemoveChild(node)
@@ -142,8 +150,8 @@ func (page *researchPage) article(root *html.Node) *html.Node {
 
 			if link, err := base.Parse(href); err == nil && len(link.String()) <= 8192 {
 				link.Fragment = ""
-				page.links = append(page.links, link.String())
-				if len(page.links) == 64 {
+				page.Links = append(page.Links, link.String())
+				if len(page.Links) == 64 {
 					break
 				}
 			}

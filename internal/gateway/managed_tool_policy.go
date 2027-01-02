@@ -27,22 +27,6 @@ type ManagedToolPolicy struct {
 	Tools           map[string]ManagedTool `json:"tools"`
 }
 
-type WorktreePolicy struct {
-	Projects map[string]TreeProject `json:"projects"`
-	MaxTrees int                    `json:"max_trees"`
-	MaxBytes units.ByteSize         `json:"max_bytes"`
-}
-
-type TreeProject struct {
-	Root  string            `json:"root"`
-	Files map[string]string `json:"files"`
-}
-
-type ProcessPolicy struct {
-	MaxHandles int            `json:"max_handles"`
-	TTL        units.Duration `json:"ttl"`
-}
-
 const (
 	treeOpen        = "tree.open"
 	treeRead        = "tree.read"
@@ -196,7 +180,7 @@ func (policy ManagedToolPolicy) validate(access *ListenerAccess) error {
 		}
 
 		for index, username := range tool.Users {
-			if slices.Contains(tool.Users[:index], username) || !slices.Contains(access.Users[username], scopeToolsRead) {
+			if slices.Contains(tool.Users[:index], username) || !slices.Contains(access.grantedScopes(username), scopeToolsRead) {
 				return fmt.Errorf("managed_tools.tools.%s requires distinct listener users with tools:read", name)
 			}
 		}

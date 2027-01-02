@@ -37,7 +37,7 @@ func inspectTask(api string, body map[string]json.RawMessage) (taskInput, requir
 
 func TestClassifierPlaceholders(t *testing.T) {
 	rules, err := (ClassificationPolicy{MediaPlaceholder: "continue", ToolPlaceholder: "output"}).rules()
-	if err != nil || len(rules.messages) != len(defaultRules.messages) {
+	if err != nil || len(rules.Messages) != len(defaultRules.Messages) {
 		t.Fatal("lost default classification examples", err)
 	}
 
@@ -56,12 +56,12 @@ func TestClassifierPlaceholders(t *testing.T) {
 }
 
 func TestCategoryClassifier(t *testing.T) {
-	if defaultRules.category == nil || len(defaultRules.category.choices) != 36 || !slices.Contains(defaultRules.category.choices, "implementation") || !slices.Contains(defaultRules.category.choices, "reranking") {
+	if defaultRules.Category == nil || len(defaultRules.Category.Choices) != 36 || !slices.Contains(defaultRules.Category.Choices, "implementation") || !slices.Contains(defaultRules.Category.Choices, "reranking") {
 		t.Fatal("missing built-in task categories")
 	}
 
 	disabled, err := (ClassificationPolicy{Categories: map[string]Label{}}).rules()
-	if err != nil || disabled.category != nil || !slices.Equal(disabled.labels, defaultRules.labels) {
+	if err != nil || disabled.Category != nil || !slices.Equal(disabled.Labels, defaultRules.Labels) {
 		t.Fatal("an explicit empty category map should disable only the category decision", err)
 	}
 
@@ -71,18 +71,18 @@ func TestCategoryClassifier(t *testing.T) {
 		"hidden":      {Disabled: true},
 	}}
 	rules, err := policy.rules()
-	if err != nil || rules.category == nil || !slices.Equal(rules.labels, defaultRules.labels) {
+	if err != nil || rules.Category == nil || !slices.Equal(rules.Labels, defaultRules.Labels) {
 		t.Fatal("categories must be independent of workload labels", err)
 	}
 
-	category := rules.category
-	if !slices.Equal(category.choices, []string{"general", "programming"}) || category.field != "category" || len(category.messages) != 3 ||
-		!strings.Contains(category.messages[0]["content"], "programming: Writing software.") || category.messages[2]["content"] != `{"category":"programming"}` {
+	category := rules.Category
+	if !slices.Equal(category.Choices, []string{"general", "programming"}) || category.Field != "category" || len(category.Messages) != 3 ||
+		!strings.Contains(category.Messages[0]["content"], "programming: Writing software.") || category.Messages[2]["content"] != `{"category":"programming"}` {
 		t.Fatal("invalid category schema or examples", category)
 	}
 
 	policy.CategoryPrompt = "Choose: {categories}"
-	if custom, err := policy.rules(); err != nil || !strings.HasPrefix(custom.category.messages[0]["content"], "Choose: general:") {
+	if custom, err := policy.rules(); err != nil || !strings.HasPrefix(custom.Category.Messages[0]["content"], "Choose: general:") {
 		t.Fatal("category prompt override not expanded", err)
 	}
 
@@ -179,7 +179,7 @@ func TestClassificationBounds(t *testing.T) {
 	large := "begin" + strings.Repeat("\u754c", 100*maxSampleRunes) + "end"
 	first.turns = append(first.turns, taskTurn{"tool", large})
 	input := history.prepare(ChatAPI, first)
-	messages := defaultRules.input(input.text, ClassifierLimits{SampleRunes: maxSampleRunes})
+	messages := defaultRules.Input(input.text, ClassifierLimits{SampleRunes: maxSampleRunes})
 	text := messages[len(messages)-1]["content"]
 	if input.mode != "delta" || !utf8.ValidString(text) || utf8.RuneCountInString(text) != maxSampleRunes || !strings.HasPrefix(text, "tool: begin") || !strings.HasSuffix(text, "end") {
 		t.Fatal("large tool delta must retain both ends within the Unicode sample limit")
@@ -194,9 +194,9 @@ func TestClassifierTask(t *testing.T) {
 		request: request,
 		context + "<userRequest>\n" + request + "\n</userRequest>\n":                                     request,
 		"<userRequest>prior task</userRequest>" + context + "<userRequest>" + request + "</userRequest>": request,
-		context + "<userRequest>" + long + "</userRequest>":                                              (ClassifierLimits{SampleRunes: maxSampleRunes}).sample(long),
+		context + "<userRequest>" + long + "</userRequest>":                                              (ClassifierLimits{SampleRunes: maxSampleRunes}).Sample(long),
 	} {
-		messages := defaultRules.input(classifierString(t, input), ClassifierLimits{SampleRunes: maxSampleRunes})
+		messages := defaultRules.Input(classifierString(t, input), ClassifierLimits{SampleRunes: maxSampleRunes})
 		if got := messages[len(messages)-1]["content"]; got != want {
 			t.Errorf("unexpected classifier input: %.80q", got)
 		}
@@ -212,9 +212,9 @@ func TestClassificationPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	messages := rules.input("new task", ClassifierLimits{SampleRunes: maxSampleRunes})
+	messages := rules.Input("new task", ClassifierLimits{SampleRunes: maxSampleRunes})
 	if len(messages) != 4 || messages[0]["content"] != policy.Prompt || messages[2]["content"] != `{"workload":"review"}` ||
-		!strings.Contains(rules.format, `"enum":["standard","complex","review"]`) || !json.Valid([]byte(rules.format)) {
+		!strings.Contains(rules.Format, `"enum":["standard","complex","review"]`) || !json.Valid([]byte(rules.Format)) {
 		t.Fatalf("unexpected rules: %+v", rules)
 	}
 
@@ -237,14 +237,14 @@ func TestClassifierRuleSelection(t *testing.T) {
 
 	facts := classifierFacts{requestFacts{API: ResponsesAPI}, "tiny", "delta", "primary"}
 	got, err := newPool(config).policy.classify.Decide(facts)
-	if got.Temperature != limits.Temperature || got.sample("abcdefgh") != "ab\u2026gh" {
+	if got.Temperature != limits.Temperature || got.Sample("abcdefgh") != "ab\u2026gh" {
 		t.Fatal("classifier sampling settings not applied")
 	}
 
 	for _, invalid := range []float64{-0.1, 2.1} {
 		bad := got
 		bad.Temperature = invalid
-		if bad.validate() == nil {
+		if bad.Validate() == nil {
 			t.Fatal("invalid classifier temperature accepted")
 		}
 	}

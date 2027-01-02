@@ -4,14 +4,20 @@ import (
 	"errors"
 	"net"
 	"net/url"
-	"regexp"
 	"slices"
-	"strings"
-	"time"
-	"unicode"
 
 	"github.com/heucuva/llmgw/internal/apikey"
-	"github.com/heucuva/llmgw/internal/units"
+	"github.com/heucuva/llmgw/internal/memory"
+)
+
+type (
+	MemoryPolicy         = memory.Policy
+	MemoryEvidencePolicy = memory.EvidencePolicy
+	MemoryRecallPolicy   = memory.RecallPolicy
+	MemoryCapturePolicy  = memory.CapturePolicy
+	KnowledgePolicy      = memory.KnowledgePolicy
+	KnowledgeGroup       = memory.KnowledgeGroup
+	NoteOrganization     = memory.NoteOrganization
 )
 
 var (
@@ -24,44 +30,7 @@ var (
 	errMemoryLimit     = errors.New("embedding request limit reached")
 )
 
-type MemoryCapturePolicy struct {
-	KeepTurns int            `json:"keep_turns"`
-	DraftTTL  units.Duration `json:"draft_ttl"`
-}
-
-type KnowledgePolicy struct {
-	MaxFacts     int                       `json:"max_facts"`
-	MaxBytes     units.ByteSize            `json:"max_bytes"`
-	MaxRevisions int                       `json:"max_revisions"`
-	Groups       map[string]KnowledgeGroup `json:"groups,omitempty"`
-}
-
-type KnowledgeGroup struct {
-	Readers []string `json:"readers"`
-	Editors []string `json:"editors"`
-}
-
-func (memory MemoryPolicy) validate(quota units.ByteSize) error {
-	if recall := memory.Recall; recall != nil && recall.AllowActive && !recall.AllowAttach {
-		return errors.New("sessions.memory.recall.allow_active requires allow_attach")
-	}
-
-	if memory.MaintenanceInterval != 0 && memory.MaintenanceInterval < units.Duration(time.Minute) ||
-		memory.MaintenanceInterval == 0 && (memory.Capture != nil || memory.Knowledge != nil) {
-		return errors.New("sessions.memory.maintenance_interval must be at least 1m and is required for capture or knowledge")
-	}
-
-	if capture := memory.Capture; capture != nil && (capture.KeepTurns < 1 || capture.DraftTTL < memory.MaintenanceInterval) {
-		return errors.New("sessions.memory.capture requires positive keep_turns and draft_ttl >= maintenance_interval")
-	}
-
-	if policy := memory.Knowledge; policy != nil && (policy.MaxFacts < 1 || policy.MaxBytes < 1 ||
-		policy.MaxBytes > quota || policy.MaxRevisions < 1) {
-		return errors.New("sessions.memory.knowledge requires positive max_facts, max_revisions and max_bytes within the assistant quota")
-	}
-
-	return nil
-}
+func memorySecret(text string) bool { return memory.Sensitive(text) }
 
 func localEmbeddingURL(raw string) bool {
 	target, err := url.Parse(raw)
@@ -96,13 +65,13 @@ func (config Config) validateMemory() error {
 			}
 
 			for i, user := range group.Readers {
-				if !slices.Contains(config.ListenerAccess.Users[user], scopeKnowledgeRead) || slices.Contains(group.Readers[:i], user) {
+				if !slices.Contains(config.ListenerAccess.grantedScopes(user), scopeKnowledgeRead) || slices.Contains(group.Readers[:i], user) {
 					return errors.New("knowledge readers must be distinct knowledge:read users")
 				}
 			}
 
 			for i, user := range group.Editors {
-				if !slices.Contains(group.Readers, user) || !slices.Contains(config.ListenerAccess.Users[user], scopeKnowledgeWrite) ||
+				if !slices.Contains(group.Readers, user) || !slices.Contains(config.ListenerAccess.grantedScopes(user), scopeKnowledgeWrite) ||
 					slices.Contains(group.Editors[:i], user) {
 					return errors.New("knowledge editors must be distinct readers with knowledge:write")
 				}
@@ -111,47 +80,6 @@ func (config Config) validateMemory() error {
 	}
 
 	return nil
-}
-
-type NoteOrganization struct {
-	Kind     string `json:"kind,omitempty"`
-	Date     string `json:"date,omitempty"`
-	Category string `json:"category,omitempty"`
-	Agent    string `json:"agent,omitempty"`
-}
-
-func (fields NoteOrganization) validFilter() bool {
-	if fields.Date != "" {
-		if _, err := time.Parse(time.DateOnly, fields.Date); err != nil {
-			return false
-		}
-	}
-
-	const maxCategory = 128
-	return (fields.Kind == "" || fields.Kind == "daily" || fields.Kind == "preference") &&
-		(fields.Agent == "" || routeName.MatchString(fields.Agent)) && len(fields.Category) <= maxCategory &&
-		strings.TrimSpace(fields.Category) == fields.Category && !strings.ContainsFunc(fields.Category, unicode.IsControl) &&
-		!memorySecret(fields.Category)
-}
-
-func (fields NoteOrganization) valid() bool {
-	return fields.validFilter() && (fields.Kind == "daily") == (fields.Date != "")
-}
-
-func (filter NoteOrganization) matches(fields NoteOrganization) bool {
-	return (filter.Kind == "" || filter.Kind == fields.Kind) && (filter.Date == "" || filter.Date == fields.Date) &&
-		(filter.Category == "" || strings.EqualFold(filter.Category, fields.Category)) && (filter.Agent == "" || filter.Agent == fields.Agent)
-}
-
-// Reject whole entries: replacing just the matching value could leave fragments
-// in quotes, history, embeddings or subsequent automatic capture.
-var memoryCredential = regexp.MustCompile(`(?i)(-----BEGIN [^-\n]*PRIVATE KEY|bearer\s+[a-z0-9._~+/=-]{6,}|basic\s+[a-z0-9+/]{12,}={0,2}|` +
-	`(?:password|passwd|passphrase|api[_ -]?key|authorization|token|secret|cookie|credential)["']?\s*(?:[:=]|\bis\b)\s*\S|` +
-	`llmgw_[a-z0-9_-]{6,}|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9_]{8,}|github_pat_|AKIA[A-Z0-9]{16}|` +
-	`eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+|://[^/\s:@]+:[^/\s@]+@)`)
-
-func memorySecret(text string) bool {
-	return strings.ContainsRune(text, 0) || memoryCredential.MatchString(text)
 }
 
 func (sources noteSources) sensitive() bool {

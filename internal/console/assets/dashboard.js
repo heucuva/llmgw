@@ -709,7 +709,10 @@ export function dashboard(status, page, controlling) {
     details('cache-lookups', [['Hits', number(hits)], ['Misses', number(misses)],
       ['Native conversions', number(status.reads_native || 0)], ['Merged reads', number(status.reads_merged || 0)]]);
   } else if (page === 'costs') {
-    text('cost-notice', status.costs ? '' : state === 'running' ? 'Cost tracking is disabled' : 'Gateway is not running');
+    const ops = status.operations;
+    text('cost-notice', ops ? (ops.unavailable ? 'Operations ledger unavailable; check diagnostics' :
+      `UTC month: ${number(ops.month.calls)} attempts, ${ops.month.estimated.toFixed(6)} ${ops.currency} estimated, ${ops.month.held.toFixed(6)} held, ${ops.alerts?.length || 0} budget alerts`) :
+      status.costs ? '' : state === 'running' ? 'Cost tracking is disabled' : 'Gateway is not running');
     if (!status.costs) text('cost-since', '');
     renderCosts(status.costs, bins, false);
   } else if (page === 'telemetry') {

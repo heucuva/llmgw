@@ -64,3 +64,8 @@ func CheckRecoveryVault(data []byte, currentOnly bool) error {
 func WriteRecoveryFile(path string, data []byte) error {
 	return Config{}.atomicWrite(path, data, false)
 }
+
+// ReplacePrivateFile publishes a complete replacement with the vault's owner-only permissions.
+func ReplacePrivateFile(path string, data []byte) error {
+	return Config{}.atomicWrite(path, data, true)
+}

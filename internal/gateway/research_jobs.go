@@ -86,7 +86,7 @@ func (h *Handler) checkResearch(entry apikey.Entry, action string, in researchIn
 	p := h.research.policy
 	can := func(scope string) bool { return h.router.permissions.allows(entry.Username, scope) }
 	if action == "fetch" {
-		if !grant.allows(in.URL) {
+		if !grant.Allows(in.URL) {
 			return errWorkDenied
 		}
 		return nil
@@ -99,7 +99,7 @@ func (h *Handler) checkResearch(entry apikey.Entry, action string, in researchIn
 	}
 
 	if in.Query != "" || in.Provider != "" || action == "search" {
-		if !slices.Contains(grant.Providers, in.Provider) || p.Web.Providers[in.Provider].native() && (!in.AllowNative || !can(scopeResearchNative)) {
+		if !slices.Contains(grant.Providers, in.Provider) || p.Web.Providers[in.Provider].Native() && (!in.AllowNative || !can(scopeResearchNative)) {
 			return errWorkDenied
 		}
 		if len(in.Query) > 1024 || strings.TrimSpace(in.Query) == "" {
@@ -127,7 +127,7 @@ func (h *Handler) checkResearch(entry apikey.Entry, action string, in researchIn
 	}
 
 	for _, raw := range in.URLs {
-		if !grant.allows(raw) {
+		if !grant.Allows(raw) {
 			return errWorkDenied
 		}
 	}
@@ -165,7 +165,7 @@ func (h *Handler) serveWebResearch(out http.ResponseWriter, req *http.Request) {
 		providers := make(map[string]any)
 		for _, name := range grant.Providers {
 			p := f.policy.Web.Providers[name]
-			providers[name] = map[string]any{"kind": p.Kind, "native": p.native(), "usd_per_call": p.USDPerCall}
+			providers[name] = map[string]any{"kind": p.Kind, "native": p.Native(), "usd_per_call": p.USDPerCall}
 		}
 		value = map[string]any{"providers": providers, "hosts": grant.Hosts, "public": grant.Public, "max_results": f.policy.Web.MaxResults, "reports": f.policy.Web.Reports}
 	} else if err = h.checkResearch(entry, action, in, grant); err == nil {

@@ -22,61 +22,8 @@ var (
 	ErrChanged  = errors.New("profile changed during setup; start again")
 )
 
-type Prompt struct {
-	Flow          string        `json:"flow"`
-	Stage         string        `json:"stage"`
-	ID            string        `json:"id"`
-	Title         string        `json:"title"`
-	Default       string        `json:"default,omitempty"`
-	ChoiceButtons []Choice      `json:"choice_buttons,omitempty"`
-	Multiline     bool          `json:"multiline,omitempty"`
-	Models        []modelRow    `json:"models,omitempty"`
-	Edit          *modelEdit    `json:"edit,omitempty"`
-	Destinations  []Destination `json:"destinations,omitempty"`
-	Review        *Review       `json:"review,omitempty"`
-}
-
-type Destination struct {
-	Name     string `json:"name"`
-	Endpoint string `json:"endpoint"`
-}
-
-type Choice struct {
-	Value       string `json:"value"`
-	Label       string `json:"label"`
-	Description string `json:"description"`
-}
-
 func choice(value, label, description string) Choice {
 	return Choice{Value: value, Label: label, Description: description}
-}
-
-// Review exposes only the settings needed for confirmation, not the profile or credentials.
-type Review struct {
-	Listen      string       `json:"listen"`
-	AllowRemote bool         `json:"allow_remote"`
-	RequireKeys bool         `json:"require_keys"`
-	Passphrase  bool         `json:"passphrase,omitempty"`
-	AdminMode   string       `json:"admin_mode,omitempty"`
-	Web         bool         `json:"web"`
-	KeyEnvs     []string     `json:"key_envs,omitempty"`
-	MissingEnvs []string     `json:"missing_envs,omitempty"`
-	Notes       []string     `json:"notes,omitempty"`
-	Pools       []ReviewPool `json:"pools"`
-	Backup      bool         `json:"backup"`
-}
-
-type ReviewPool struct {
-	Name    string        `json:"name"`
-	Tasks   []string      `json:"tasks,omitempty"`
-	Members []ReviewModel `json:"members"`
-}
-
-type ReviewModel struct {
-	Name       string `json:"name"`
-	Model      string `json:"model"`
-	Rank       int    `json:"rank,omitempty"`
-	Capability int    `json:"capability,omitempty"`
 }
 
 type Options struct {
@@ -89,16 +36,6 @@ type Options struct {
 	// Configure supplies scripted answers in place of interactive questions.
 	Configure  func(*gateway.Config) error
 	BeforeSave func(previous, next gateway.Config) error
-}
-
-type Result struct {
-	Flow        string
-	Config      gateway.Config
-	Backup      string
-	Destination string
-	KeyName     string
-	ListenerKey []byte `json:"-"`
-	MissingEnvs []string
 }
 
 type session struct {

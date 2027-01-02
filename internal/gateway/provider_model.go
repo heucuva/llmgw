@@ -69,27 +69,36 @@ func (page *providerPage) decode(protocol string, data []byte) bool {
 	return true
 }
 
-func (config Config) DiscoverModels(ctx context.Context, name string) ([]ProviderModel, error) {
+func (config Config) CheckDiscovery(name string) error {
 	if config.Sessions != nil && config.Sessions.Control != nil && config.Sessions.Control.NodeModels[name].Device != "" {
-		return nil, errors.New("paired services do not have an HTTP catalog")
+		return errors.New("paired services do not have an HTTP catalog")
 	}
 	if config.ownsServer(name) {
-		return nil, errors.New("dedicated local models use the registered model only")
+		return errors.New("dedicated local models use the registered model only")
 	}
 
 	model := config.Model(name)
 	if model == nil || model.Disabled || model.NPU != nil {
-		return nil, errors.New("discovery requires an enabled HTTP model registration")
+		return errors.New("discovery requires an enabled HTTP model registration")
 	}
 
 	if model.HostedDeployment() || model.Protocol == OllamaChat {
-		return nil, errors.New("this provider requires an explicit inference target and does not support discovery")
+		return errors.New("this provider requires an explicit inference target and does not support discovery")
 	}
 
 	if model.Remote && !config.AllowRemote {
-		return nil, errors.New("remote discovery requires allow_remote")
+		return errors.New("remote discovery requires allow_remote")
 	}
 
+	return nil
+}
+
+func (config Config) DiscoverModels(ctx context.Context, name string) ([]ProviderModel, error) {
+	if err := config.CheckDiscovery(name); err != nil {
+		return nil, err
+	}
+
+	model := config.Model(name)
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}

@@ -1,0 +1,12 @@
+services:
+  gateway:
+    image: ${LLMGW_IMAGE:?set LLMGW_IMAGE to a verified image digest}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "65532:65532"
+    volumes:
+      - ${LLMGW_DATA:?set an absolute profile directory}:/data
+    tmpfs: ["/tmp:mode=1777,noexec,nosuid,nodev"]
+    restart: on-failure
+    stop_grace_period: 5m

@@ -5,21 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/url"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/heucuva/llmgw/internal/accounting"
 	"github.com/heucuva/llmgw/internal/adminauth"
 	"github.com/heucuva/llmgw/internal/apikey"
-	"github.com/heucuva/llmgw/internal/codec"
 	"github.com/heucuva/llmgw/internal/documents"
-	"github.com/heucuva/llmgw/internal/npu"
 	"github.com/heucuva/llmgw/internal/openai"
 	"github.com/heucuva/llmgw/internal/profile"
-	"github.com/heucuva/llmgw/internal/schedule"
+	"github.com/heucuva/llmgw/internal/routing"
+	"github.com/heucuva/llmgw/internal/telemetry"
 	"github.com/heucuva/llmgw/internal/units"
 )
 
@@ -34,61 +33,12 @@ const (
 	maxLegacyCooldownMinutes = 24 * 60
 )
 
-type Target struct {
-	Account            string            `json:"account,omitempty"`
-	Anthropic          *AnthropicOptions `json:"anthropic,omitempty"`
-	BaseURL            string            `json:"base_url,omitempty"`
-	Protocol           string            `json:"protocol,omitempty"`
-	OpenRouterProvider string            `json:"openrouter_provider,omitempty"`
-	Model              string            `json:"model"`
-	KeyEnv             string            `json:"key_env,omitempty"`
-	NPU                *npu.Config       `json:"npu,omitempty"`
-	managed            *npu.Service
-}
-
 const (
 	priorityStrategy       = "priority"
 	roundRobinStrategy     = "round-robin"
 	fastestStrategy        = "fastest"
 	specializationStrategy = "specialization"
 )
-
-type EscalationPolicy struct {
-	Cooldown units.Duration   `json:"cooldown"`
-	Strategy string           `json:"strategy,omitempty"`
-	Schedule *schedule.Weekly `json:"schedule,omitempty"`
-}
-
-func (policy *EscalationPolicy) UnmarshalJSON(data []byte) error {
-	type current EscalationPolicy
-	var stored struct {
-		current
-		LegacyMinutes *int `json:"cooldown_minutes"`
-	}
-	if err := codec.Decode(data, &stored); err != nil {
-		return err
-	}
-
-	if stored.LegacyMinutes != nil {
-		if stored.Cooldown != 0 {
-			return errors.New("specify only escalation.cooldown, not both cooldown and cooldown_minutes")
-		}
-
-		cooldown, err := legacyCooldown(*stored.LegacyMinutes)
-		if err != nil {
-			return err
-		}
-
-		stored.Cooldown = cooldown
-	}
-
-	if stored.Cooldown == 0 {
-		return errors.New("escalation.cooldown requires a positive duration")
-	}
-
-	*policy = EscalationPolicy(stored.current)
-	return nil
-}
 
 func legacyCooldown(minutes int) (units.Duration, error) {
 	if minutes < 1 || minutes > maxLegacyCooldownMinutes {
@@ -115,6 +65,7 @@ type Config struct {
 	AssistantVault         *apikey.Config           `json:"assistant_vault,omitempty"`
 	ProviderVault          *apikey.Config           `json:"provider_vault,omitempty"`
 	providers              *apikey.ProviderStore
+	providerEnv            map[string]string
 	EmbeddingSpaces        map[string]EmbeddingSpace     `json:"embedding_spaces,omitempty"`
 	ProviderAccounts       map[string]ProviderAccount    `json:"provider_accounts,omitempty"`
 	ProviderContracts      map[string]string             `json:"provider_contracts,omitempty"`
@@ -137,6 +88,8 @@ type Config struct {
 	Watchdog               ReasoningWatchdog             `json:"reasoning_watchdog,omitzero"`
 	Runtime                Runtime                       `json:"runtime,omitzero"`
 	Costs                  CostPolicy                    `json:"costs,omitzero"`
+	Operations             *accounting.Policy            `json:"operations,omitempty"`
+	Telemetry              *telemetry.Policy             `json:"telemetry,omitempty"`
 	AllowRemote            bool                          `json:"allow_remote"`
 	ExplicitDefaults       bool                          `json:"explicit_defaults,omitempty"`
 	Models                 []Model                       `json:"models,omitempty"`
@@ -262,6 +215,22 @@ func (config Config) Validate() error {
 
 	if err := config.validateIndependentVaults(); err != nil {
 		return err
+	}
+
+	if config.Operations != nil {
+		if err := config.Operations.Validate(); err != nil {
+			return err
+		}
+		for _, limit := range config.Operations.Limits {
+			if limit.Spend > 0 && !config.Costs.Enabled {
+				return errors.New("spend limits require enabled costs")
+			}
+		}
+	}
+	if config.Telemetry != nil {
+		if err := config.Telemetry.Validate(); err != nil {
+			return err
+		}
 	}
 
 	if config.Sessions != nil {
@@ -462,7 +431,7 @@ func (worker Endpoint) validate(port string) error {
 			return fmt.Errorf("model %q: chat_tool_reasoning_effort requires a Chat generation endpoint without fixed_reasoning_effort", worker.Name)
 		}
 
-		if !validEffort(effort) || (len(worker.ReasoningEfforts) > 0 && !slices.Contains(worker.ReasoningEfforts, effort)) {
+		if !routing.ValidEffort(effort) || (len(worker.ReasoningEfforts) > 0 && !slices.Contains(worker.ReasoningEfforts, effort)) {
 			return fmt.Errorf("model %q: unsupported chat_tool_reasoning_effort %q", worker.Name, effort)
 		}
 	}
@@ -500,18 +469,18 @@ func (worker Endpoint) validate(port string) error {
 		return fmt.Errorf("endpoint %q needs non-negative token limits and a positive output cap below its context budget", worker.Name)
 	}
 
-	if worker.FixedReasoningEffort != "" && (!validEffort(worker.FixedReasoningEffort) ||
+	if worker.FixedReasoningEffort != "" && (!routing.ValidEffort(worker.FixedReasoningEffort) ||
 		worker.ReasoningEffort != "" || len(worker.ReasoningEfforts) > 0) {
 		return fmt.Errorf("invalid or conflicting fixed_reasoning_effort for %q", worker.Name)
 	}
 
-	if worker.ReasoningEffort != "" && (!validEffort(worker.ReasoningEffort) ||
+	if worker.ReasoningEffort != "" && (!routing.ValidEffort(worker.ReasoningEffort) ||
 		(len(worker.ReasoningEfforts) > 0 && !slices.Contains(worker.ReasoningEfforts, worker.ReasoningEffort))) {
 		return fmt.Errorf("invalid reasoning_effort for %q", worker.Name)
 	}
 
 	for index, effort := range worker.ReasoningEfforts {
-		if !validEffort(effort) || slices.Contains(worker.ReasoningEfforts[:index], effort) {
+		if !routing.ValidEffort(effort) || slices.Contains(worker.ReasoningEfforts[:index], effort) {
 			return fmt.Errorf("invalid or duplicate reasoning_efforts entry for %q", worker.Name)
 		}
 	}
@@ -525,55 +494,9 @@ func (worker Endpoint) validate(port string) error {
 	return nil
 }
 
-func validEffort(effort string) bool {
-	switch effort {
-	case "none", "off", "minimal", "low", "medium", "high", "xhigh", "max":
-		return true
-	}
-
-	return false
-}
-
 func validPort(port string) bool {
 	number, err := strconv.ParseUint(port, 10, 16)
 	return err == nil && number > 0
-}
-
-func (target Target) validate(remote bool, listenPort string) error {
-	if target.NPU != nil {
-		if remote || target.BaseURL != "" || target.KeyEnv != "" || target.Account != "" || strings.TrimSpace(target.Model) == "" {
-			return errors.New("managed NPU requires a local model without base_url or key_env")
-		}
-
-		return target.NPU.Validate()
-	}
-
-	base, err := url.Parse(target.BaseURL)
-	if err != nil || base.Hostname() == "" || (base.Scheme != "http" && base.Scheme != "https") ||
-		base.User != nil || base.RawQuery != "" || base.ForceQuery || base.Fragment != "" ||
-		(base.Port() != "" && !validPort(base.Port())) {
-		return errors.New("base_url must be an HTTP(S) base URL without credentials, query or fragment")
-	}
-
-	model := strings.ToLower(strings.TrimSpace(target.Model))
-	if model == "" {
-		return errors.New("model is required")
-	}
-
-	local := net.ParseIP(base.Hostname()).IsLoopback() || strings.EqualFold(base.Hostname(), "localhost")
-	if !remote && (!local || strings.HasSuffix(model, ":cloud") || strings.HasSuffix(model, "-cloud")) {
-		return errors.New("local targets require a loopback URL and a local model; mark external workers remote")
-	}
-
-	if local && base.Port() == listenPort {
-		return errors.New("target must not point back to the gateway port")
-	}
-
-	if !local && base.Scheme != "https" && !net.ParseIP(base.Hostname()).IsPrivate() {
-		return errors.New("public endpoints require HTTPS")
-	}
-
-	return nil
 }
 
 func Load(path string) (Config, error) {

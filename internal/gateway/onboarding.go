@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"errors"
-	"os"
 	"slices"
 	"time"
 )
@@ -89,7 +88,7 @@ func (h *Handler) Onboarding() Onboarding {
 		report.Accounts[name] = a.State
 	}
 	for _, m := range config.Models {
-		if !m.Disabled && m.KeyEnv != "" && os.Getenv(m.KeyEnv) == "" {
+		if !m.Disabled && m.KeyEnv != "" && !config.HasProviderKey(m.KeyEnv) {
 			report.Providers[m.Name] = "credential_missing"
 		}
 	}

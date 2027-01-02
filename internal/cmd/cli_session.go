@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"charm.land/lipgloss/v2"
 	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/gateway"
 	"github.com/heucuva/llmgw/internal/units"
@@ -28,6 +29,7 @@ var sessionCommands = [][]string{
 	{"/new", "create a private session"},
 	{"/refresh", "reload the selected session"},
 	{"/history", "show committed messages"},
+	{"/read", "open the last reply in the full-screen reader"},
 	{"/draft", "review the current private draft"},
 	{"/draft-save TEXT", "create or replace a reviewed draft"},
 	{"/draft-send", "submit the reviewed draft"},
@@ -300,8 +302,7 @@ func (chat *conversation) sendSessionTurn(ctx context.Context, prompt, draftRevi
 	}
 
 	chat.history = append(chat.history, message{Role: "user", Content: cleanText(prompt)})
-	_, err = fmt.Fprintln(chat.out, cleanText(turn.Assistant))
-	return err
+	return chat.showAnswer(ctx, turn.Assistant, false)
 }
 
 func (chat *conversation) editDraft(ctx context.Context, method, text string) error {
@@ -416,6 +417,12 @@ func (chat *conversation) sessionCommand(ctx context.Context, text string, width
 		return false, chat.selectSession(ctx, chat.session.ID)
 	case "/history":
 		for _, turn := range chat.session.Turns {
+			if chat.markdownTerminal() {
+				lipgloss.Fprintln(chat.status, "you >\n"+renderMarkdown(turn.User, width))
+				lipgloss.Fprintln(chat.status, "assistant >\n"+renderMarkdown(turn.Assistant, width))
+				continue
+			}
+
 			fmt.Fprintln(chat.status, "you >", cleanText(turn.User))
 			fmt.Fprintln(chat.status, "assistant >", cleanText(turn.Assistant))
 		}

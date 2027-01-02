@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"maps"
 	"os"
@@ -15,31 +14,27 @@ import (
 	"github.com/gofrs/flock"
 	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/gateway"
+	"github.com/heucuva/llmgw/internal/recovery"
 	"github.com/spf13/cobra"
 )
 
 const (
-	maxCoreBytes       = 64 << 20
+	maxCoreBytes       = recovery.MaxCoreBytes
 	maxArchiveBytes    = maxCoreBytes + 1024
 	maxPassphraseBytes = 4096
 	restoredProfile    = "config.json"
 )
 
-// The v1 payload has a profile format byte followed by fixed, length-prefixed
-// slots. Zero means absent. No archive entry can supply a destination name.
-var coreSlots = [...]string{
-	"profile", "listener_vault", "listener_owners", "provider_vault", "assistant_vault",
-	"assistant_state", "admin_vault", "admin_public_key", "admin_passkeys", "admin_console_settings",
-}
-
 var (
 	errCoreFiles   = errors.New("missing, unsafe or invalid core files; check recovery inventory")
 	errCoreSize    = errors.New("core files exceed 64 MiB or the profile exceeds 4 MiB")
-	errCoreArchive = errors.New("invalid, incompatible or unauthenticated recovery archive")
+	errCoreArchive = recovery.ErrArchive
 	errCoreTarget  = errors.New("choose a new local destination in an existing unlinked directory")
 )
 
 type coreReport struct {
+	Locked     bool     `json:"locked,omitempty"`
+	Resources  int      `json:"resources,omitempty"`
 	Components []string `json:"components"`
 	External   []string `json:"external"`
 	Revision   string   `json:"revision,omitempty"`
@@ -102,23 +97,6 @@ func archivePassphrase(cmd *cobra.Command, path string, create bool) ([]byte, er
 	}
 
 	return secret, nil
-}
-
-func checkCoreFile(name string, data []byte) bool {
-	switch name {
-	case "listener_vault", "admin_vault", "provider_vault", "assistant_vault":
-		return apikey.CheckRecoveryVault(data, name == "provider_vault" || name == "assistant_vault") == nil
-	case "admin_public_key":
-		block, rest := pem.Decode(data)
-		return block != nil && (block.Type == "PUBLIC KEY" || block.Type == "RSA PUBLIC KEY") &&
-			len(bytes.TrimSpace(rest)) == 0 && !bytes.Contains(data, []byte("PRIVATE KEY"))
-	case "admin_passkeys", "admin_console_settings":
-		return json.Valid(data)
-	case "listener_owners", "assistant_state":
-		return len(data) > 0
-	}
-
-	return false
 }
 
 func lockCoreFiles(paths recoveryPaths, run func() error) error {
@@ -203,7 +181,7 @@ func collectCore(profile string, original []byte, paths recoveryPaths) ([]byte, 
 
 		data, err := gateway.ReadLocalFile(path, info.Size())
 		files[name] = data
-		if err != nil || int64(len(data)) != info.Size() || !checkCoreFile(name, data) {
+		if err != nil || int64(len(data)) != info.Size() || !recovery.CheckCoreFile(name, data) {
 			return nil, errCoreFiles
 		}
 
@@ -225,13 +203,16 @@ func collectCore(profile string, original []byte, paths recoveryPaths) ([]byte, 
 		}
 	}
 
-	payload := make([]byte, 1, 1+4*len(coreSlots)+total)
+	payload := make([]byte, 1, 1+4*len(recovery.Slots(3))+total)
 	switch strings.ToLower(filepath.Ext(profile)) {
 	case ".yaml", ".yml":
 		payload[0] = 1
 	}
 
-	for _, name := range coreSlots {
+	if files["operations_vault"] != nil {
+		payload[0] += 2
+	}
+	for _, name := range recovery.Slots(payload[0]) {
 		payload = binary.LittleEndian.AppendUint32(payload, uint32(len(files[name])))
 		payload = append(payload, files[name]...)
 	}
@@ -285,6 +266,21 @@ func backupCore(cmd *cobra.Command, profile, archive, secretFile string) (coreRe
 	}
 
 	defer clear(secret)
+	whole, _ := cmd.Flags().GetBool("instance")
+	roots := make(map[string]string)
+	for _, kind := range []string{"workspace", "history", "artifact"} {
+		if cmd.Flags().Changed(kind) {
+			if !whole {
+				return report, errors.New("external roots require --instance")
+			}
+			roots[kind], err = cmd.Flags().GetString(kind)
+			if err != nil || roots[kind] == "" {
+				return report, errCoreFiles
+			}
+		}
+	}
+	report = paths.report()
+	report.Locked = whole
 	var plain []byte
 	err = lockCoreFiles(paths, func() error {
 		if _, owners := paths.files["listener_owners"]; owners != hasOwnerRecords(config) {
@@ -293,6 +289,16 @@ func backupCore(cmd *cobra.Command, profile, archive, secretFile string) (coreRe
 
 		var err error
 		plain, err = collectCore(source, data, paths)
+		if err == nil && whole {
+			defer clear(plain)
+			excluded := []string{source, target, secretFile, adminKey}
+			if config.Sessions != nil && config.Sessions.Control != nil {
+				excluded = append(excluded, config.Sessions.Control.PrivateKey)
+			}
+			excluded = append(excluded, slices.Collect(maps.Values(paths.external))...)
+			excluded = append(excluded, slices.Collect(maps.Values(paths.files))...)
+			plain, report.Resources, err = recovery.Pack(plain, roots, excluded, singleDeviceFile)
+		}
 		return err
 	})
 	if err != nil {
@@ -302,7 +308,11 @@ func backupCore(cmd *cobra.Command, profile, archive, secretFile string) (coreRe
 	defer clear(plain)
 	// Check the restore representation before publishing a backup. Expanding
 	// YAML defaults or templates can produce a larger JSON profile.
-	if _, _, err := unpackCore(plain); err != nil {
+	instance, _, err := recovery.Unpack(plain)
+	if err != nil {
+		return report, err
+	}
+	if _, _, err := recovery.UnpackCore(instance.Core); err != nil {
 		return report, err
 	}
 
@@ -322,7 +332,7 @@ func backupCore(cmd *cobra.Command, profile, archive, secretFile string) (coreRe
 		return report, err
 	}
 
-	return paths.report(), nil
+	return report, nil
 }
 
 func writeCoreFile(path string, data []byte) error {
@@ -370,6 +380,10 @@ func recoveryBackupCommand() *cobra.Command {
 		},
 	}
 	backup.Flags().StringVar(&secretFile, "passphrase-file", "", "Separate local archive passphrase file instead of a hidden prompt")
+	backup.Flags().Bool("instance", false, "Create a locked whole-instance snapshot")
+	for _, kind := range []string{"workspace", "history", "artifact"} {
+		backup.Flags().String(kind, "", "Explicit absolute "+kind+" root for --instance (no links or secrets)")
+	}
 	backup.SetFlagErrorFunc(func(*cobra.Command, error) error { return errors.New("invalid recovery backup flags") })
 	return backup
 }

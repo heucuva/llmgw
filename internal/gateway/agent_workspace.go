@@ -25,11 +25,6 @@ type AgentWorkspace struct {
 	Projects map[string]map[string]WorkspaceFile `json:"projects"`
 }
 
-type WorkspaceFile struct {
-	Path           string `json:"path"`
-	GuidanceSHA256 string `json:"guidance_sha256,omitempty"`
-}
-
 type workspaceReference struct {
 	Name     string `json:"name"`
 	Revision string `json:"revision"`

@@ -285,7 +285,11 @@ func (handler *Handler) incognitoAnswer(ctx context.Context, entry apikey.Entry,
 
 	start := time.Now()
 	var usage chatUsageFields
-	defer func() { workers.stats.generation(worker.Name, worker.Pool, start, usage.Usage) }()
+	attempt, err := workers.stats.reserveAttempt(ctx, worker, entry.Username)
+	if err != nil {
+		return "", operationStatus(err)
+	}
+	defer func() { workers.stats.finishAttempt(attempt, worker, start, usage.Usage) }()
 	response, err := worker.post(ctx, ChatAPI, payload)
 	if err != nil {
 		return "", http.StatusBadGateway

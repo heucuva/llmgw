@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/heucuva/llmgw/internal/accounting"
 	"github.com/heucuva/llmgw/internal/codec"
 )
 
@@ -138,7 +139,11 @@ func (request embeddingRequest) decode(data []byte, dimensions int) (*embeddingR
 func (workers *pool) embed(ctx context.Context, worker Endpoint, request embeddingRequest, dimensions int) (*embeddingReply, error) {
 	start := time.Now()
 	var usage *tokenUsage
-	defer func() { workers.stats.generation(worker.Name, worker.Pool, start, usage) }()
+	attempt, err := workers.stats.reserveAttempt(ctx, worker, "")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { workers.stats.finishAttempt(attempt, worker, start, usage) }()
 	payload := embeddingRequest{Model: worker.Model, Input: request.Input, Encoding: "float", Dimensions: request.Dimensions}
 	response, err := worker.post(ctx, EmbeddingsAPI, payload)
 	if err != nil {
@@ -213,6 +218,10 @@ func (gateway *router) serveEmbeddings(out *requestLog, req *http.Request, data 
 		}
 
 		release()
+		if errors.Is(err, accounting.ErrBudget) || errors.Is(err, errLedgerUnavailable) {
+			writeError(out, operationStatus(err), err.Error())
+			return
+		}
 		if err != nil {
 			writeError(out, http.StatusBadGateway, "embedding provider request failed")
 			return

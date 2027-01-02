@@ -133,7 +133,7 @@ func (queue *shareApprovals) request(actor apikey.Entry, action, target string, 
 	return approval, errApprovalPending
 }
 
-func (queue *shareApprovals) review(id string, reviewer apikey.Entry, decision string) (shareApproval, int) {
+func (queue *shareApprovals) review(id string, reviewer apikey.Entry, decision string, audit *operations) (shareApproval, int) {
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
 	approval, ok := queue.items[id]
@@ -151,6 +151,12 @@ func (queue *shareApprovals) review(id string, reviewer apikey.Entry, decision s
 			return shareApproval{}, http.StatusConflict
 		}
 
+		if audit != nil && audit.ledger != nil {
+			if err := audit.ledger.Decision(time.Now(), id, reviewer.Username, decision); err != nil {
+				audit.failed.Store(true)
+				return shareApproval{}, http.StatusServiceUnavailable
+			}
+		}
 		approval.Approver, approval.reviewerID = reviewer.Username, reviewer.ID
 		if decision == "approve" {
 			approval.State = "approved"
@@ -180,7 +186,7 @@ func (handler *Handler) reviewShare(out http.ResponseWriter, req *http.Request) 
 		}
 	}
 
-	approval, status := handler.shares.review(req.PathValue("id"), entry, input.Decision)
+	approval, status := handler.shares.review(req.PathValue("id"), entry, input.Decision, handler.operations)
 	if status != http.StatusOK {
 		writeError(out, status, "approval unavailable")
 		return

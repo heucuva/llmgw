@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"maps"
 	"net/http"
 	"slices"
@@ -17,9 +16,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/heucuva/llmgw/internal/accounting"
 	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/documents"
-	"github.com/heucuva/llmgw/internal/npu"
 	"github.com/heucuva/llmgw/internal/openai"
 )
 
@@ -197,15 +196,6 @@ func (target Endpoint) post(ctx context.Context, api string, payload any) (*http
 	return response, nil
 }
 
-type Options struct {
-	Logger       *log.Logger
-	RequestUsage bool
-	NPUs         map[string]*npu.Service
-	Keys         *apikey.Store
-	Assistant    *apikey.AssistantStore
-	Fingerprint  string
-}
-
 type identityKey struct{}
 
 func authenticated(keys *apikey.Store, next http.Handler) http.Handler {
@@ -250,6 +240,7 @@ func authenticated(keys *apikey.Store, next http.Handler) http.Handler {
 }
 
 type router struct {
+	doctor      *Handler
 	purposes    map[string]ModelPurpose
 	files       *FileInputPolicy
 	fileSession *SessionPolicy
@@ -274,10 +265,11 @@ type router struct {
 }
 
 type Handler struct {
-	media    mediaRuntime
-	coding   codingHub
-	mcp      mcpHub
-	runtimes *runtimeFleet
+	operations *operations
+	media      mediaRuntime
+	coding     codingHub
+	mcp        mcpHub
+	runtimes   *runtimeFleet
 	http.Handler
 	sessionLock   io.Closer
 	reminders     *assistantWorker
@@ -326,7 +318,7 @@ func (handler *Handler) Close() error {
 	handler.reminders.stop()
 	handler.maintenance.stop()
 
-	err := handler.documents.Close()
+	err := errors.Join(handler.documents.Close(), handler.operations.close())
 	if handler.tools != nil {
 		err = errors.Join(err, handler.tools.close())
 	}
@@ -428,6 +420,9 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 	api.history.capacity = api.workers.runtime.HistoryPrefixes
 	mux := http.NewServeMux()
 	handler := &Handler{Handler: mux, router: api, config: config.WithPools()}
+	if options.Doctor {
+		api.doctor = handler
+	}
 	if config.control != nil {
 		config.control.handler = handler
 	}
@@ -755,6 +750,13 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 		handler.tools.access = config.ListenerAccess
 	}
 
+	handler.operations, err = startOperations(config)
+	if err != nil {
+		handler.Close()
+		return nil, err
+	}
+	workers.stats.operations = handler.operations
+
 	if config.Sessions != nil {
 		var nextReminder time.Time
 		handler.sessionLock, err = options.Assistant.LockSessions()
@@ -876,6 +878,14 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 	activity.metricBytes = int(settings.MetricBytes)
 	activity.keyName = entry.Name
 	activity.id = gateway.requests.Add(1)
+	if activity.stats.operations != nil {
+		run := rand.Text()
+		if workflow, ok := req.Context().Value(manualRunKey{}).(*WorkflowResult); ok {
+			run = workflow.ID
+		}
+		req = req.WithContext(WithOperationRun(req.Context(), run))
+		out.Header().Set("X-LLMGW-Run", run)
+	}
 	activity.start = time.Now()
 	activity.stats.begin()
 	defer activity.finish(req.Context())
@@ -980,6 +990,17 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 	if err != nil && !(errors.Is(err, errMissingUser) && gateway.workers.planner != nil && pendingHandoff(api, body)) {
 		writeError(out, http.StatusBadRequest, err.Error())
 		return
+	}
+
+	if gateway.doctor != nil && !countMessages {
+		agent := ""
+		if namedAgent {
+			agent = name
+		}
+		if err := gateway.doctor.attachDoctorNotes(req, entry, api, agent, task.user, body); err != nil {
+			memoryError(out, err)
+			return
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(req.Context(), time.Duration(settings.RequestTimeout))
@@ -1395,7 +1416,7 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 		activity.classifyInput = "cached"
 	}
 
-	if work == "" || gateway.workers.rules.category != nil || api == ChatAPI && gateway.workers.exceptional != nil {
+	if work == "" || gateway.workers.rules.Category != nil || api == ChatAPI && gateway.workers.exceptional != nil {
 		classifier, releaseClassifier, err = gateway.workers.acquireClassifier(ctx, queueFacts)
 		if err != nil && ctx.Err() != nil {
 			return reservation{}, http.StatusRequestTimeout, ctx.Err()
@@ -1439,7 +1460,7 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 		}
 	}
 
-	routeTask := needs.category == "" && (gateway.workers.rules.category != nil || gateway.workers.policy.route.Enabled())
+	routeTask := needs.category == "" && (gateway.workers.rules.Category != nil || gateway.workers.policy.route.Enabled())
 	var input categoryFacts
 	if routeTask {
 		input = categoryFacts{
@@ -1453,7 +1474,7 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 		needs.category = result
 		return err
 	}
-	if routeTask && needs.categoryStep != nil && gateway.workers.rules.category != nil {
+	if routeTask && needs.categoryStep != nil && gateway.workers.rules.Category != nil {
 		err = decide(category)
 		if pool := needs.categoryStep.CategoryPool(needs.category); pool != "" {
 			needs.targetPool, work = pool, Workload(pool)
@@ -1501,6 +1522,11 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 			gateway.workers.notePrefill(classifier.Name, "", historyKey{})
 			err = decide(workload)
 		}
+	}
+
+	if errors.Is(err, accounting.ErrBudget) || errors.Is(err, errLedgerUnavailable) {
+		releaseClassifier()
+		return reservation{}, operationStatus(err), err
 	}
 
 	if choices := classifierInput.choices; err == nil && choices != nil && choices.selected != "" {
@@ -1716,14 +1742,25 @@ func (gateway *router) forward(ctx context.Context, out http.ResponseWriter, req
 		requestStreamUsage(body)
 	}
 
+	attempt, err := gateway.workers.stats.reserveAttempt(ctx, worker, activity.username)
+	if err != nil {
+		writeError(out, operationStatus(err), err.Error())
+		return nil
+	}
 	start := time.Now()
 	response, err := gateway.postGeneration(ctx, selected, api, body, request.budget.limit, activity)
 	if providerInputError(err) {
+		if attempt != "" {
+			gateway.workers.stats.operations.settle(attempt, start, CostTotals{MissingUsage: 1})
+		}
 		gateway.writeRouteError(activity, http.StatusBadRequest, err)
 		return nil
 	}
 
 	if errors.Is(err, ErrBusy) {
+		if attempt != "" {
+			gateway.workers.stats.operations.settle(attempt, start, CostTotals{MissingUsage: 1})
+		}
 		gateway.writeRouteError(activity, http.StatusServiceUnavailable, err)
 		return nil
 	}
@@ -1739,7 +1776,7 @@ func (gateway *router) forward(ctx context.Context, out http.ResponseWriter, req
 			gateway.workers.recordResponse(worker, time.Since(start), success)
 		}
 
-		gateway.workers.stats.generation(worker.Name, worker.Pool, start, activity.usage)
+		gateway.workers.stats.finishAttempt(attempt, worker, start, activity.usage)
 	}()
 
 	if errors.Is(err, errInsufficientQuota) {

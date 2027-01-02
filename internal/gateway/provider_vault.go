@@ -57,7 +57,13 @@ func (config Config) validateIndependentVaults() error {
 	}
 
 	if vault := config.AssistantVault; vault != nil {
-		return check("assistant_vault", vault, vault.AssistantStatePath(), vault.AssistantLockPath())
+		if err := check("assistant_vault", vault, vault.AssistantStatePath(), vault.AssistantLockPath()); err != nil {
+			return err
+		}
+	}
+	if config.Operations != nil {
+		vault := &config.Operations.Vault
+		return check("operations.vault", vault, vault.AssistantStatePath(), vault.AssistantLockPath())
 	}
 
 	return nil
@@ -83,7 +89,7 @@ func (config Config) CheckArchivePath(path string) error {
 }
 
 func (config Config) checkVaultPath(path string) error {
-	if config.ProviderVault == nil && config.AssistantVault == nil && config.APIKeys == nil {
+	if config.ProviderVault == nil && config.AssistantVault == nil && config.APIKeys == nil && config.Operations == nil {
 		return nil
 	}
 
@@ -93,6 +99,10 @@ func (config Config) checkVaultPath(path string) error {
 	}
 
 	var paths []string
+	if config.Operations != nil {
+		vault := config.Operations.Vault
+		paths = append(paths, vault.Vault, vault.Vault+".lock", vault.AssistantLockPath(), vault.AssistantStatePath(), vault.UnlockFile)
+	}
 	if vault := config.APIKeys; vault != nil {
 		paths = append(paths, vault.OwnerPath())
 	}

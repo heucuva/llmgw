@@ -42,20 +42,6 @@ type AgentProfile struct {
 	resolvedRevision string
 }
 
-type AgentTemplate struct {
-	Version      int    `json:"version"`
-	Instructions string `json:"instructions"`
-}
-
-type AgentTeam struct {
-	Guidance string `json:"guidance"`
-}
-
-type AgentToolPolicy struct {
-	Allow []string      `json:"allow"`
-	Limit ListenerLimit `json:"limit"`
-}
-
 func (config Config) resolvedAgent(name string) AgentProfile {
 	agent := config.Agents[name]
 	if agent.Template == "" && agent.Team == "" && agent.Identity == "" && agent.Personality == "" && agent.Bootstrap == "" {
@@ -147,7 +133,7 @@ func (config Config) validateAgents() error {
 		}
 
 		for index, username := range agent.Users {
-			if slices.Contains(agent.Users[:index], username) || !slices.Contains(config.ListenerAccess.Users[username], scopeChat) {
+			if slices.Contains(agent.Users[:index], username) || !slices.Contains(config.ListenerAccess.grantedScopes(username), scopeChat) {
 				return fmt.Errorf("agents.%s requires unique listener users with chat permission", name)
 			}
 		}

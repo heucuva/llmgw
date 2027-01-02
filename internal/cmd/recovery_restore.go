@@ -2,77 +2,19 @@ package cmd
 
 import (
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/gateway"
+	"github.com/heucuva/llmgw/internal/recovery"
 	"github.com/spf13/cobra"
 )
-
-func unpackCore(data []byte) (gateway.Config, map[string][]byte, error) {
-	var config gateway.Config
-	if len(data) < 1+4*len(coreSlots) || len(data) > 1+4*len(coreSlots)+maxCoreBytes || data[0] > 1 {
-		return config, nil, errCoreArchive
-	}
-
-	format := restoredProfile
-	if data[0] == 1 {
-		format = "config.yaml"
-	}
-
-	data = data[1:]
-	files := make(map[string][]byte)
-	for _, name := range coreSlots {
-		if len(data) < 4 {
-			return config, nil, errCoreArchive
-		}
-
-		size := binary.LittleEndian.Uint32(data)
-		data = data[4:]
-		if size > uint32(len(data)) {
-			return config, nil, errCoreArchive
-		}
-
-		if size != 0 {
-			files[name] = data[:size:size]
-			data = data[size:]
-		}
-	}
-
-	if len(data) != 0 || len(files["profile"]) == 0 || len(files["profile"]) > defaultProfileBytes {
-		return config, nil, errCoreArchive
-	}
-
-	config, err := gateway.DecodeForSetup(format, files["profile"])
-	if err != nil || config.Validate() != nil {
-		return config, nil, errCoreArchive
-	}
-
-	encoded, err := config.ProfileJSON()
-	clear(encoded)
-	if err != nil || len(encoded) > defaultProfileBytes {
-		return config, nil, errors.New("cannot represent the recovered profile as JSON within 4 MiB")
-	}
-
-	paths := corePaths(config, config.AssistantVault != nil || files["listener_owners"] != nil)
-	if len(files) != len(paths.files)+1 {
-		return config, nil, errCoreArchive
-	}
-
-	for name := range paths.files {
-		if !checkCoreFile(name, files[name]) {
-			return config, nil, errCoreArchive
-		}
-	}
-
-	return config, files, nil
-}
 
 func relocateCore(config gateway.Config, directory string, owners bool) (recoveryPaths, []byte, error) {
 	move := func(name string, vault *apikey.Config) {
@@ -86,6 +28,9 @@ func relocateCore(config gateway.Config, directory string, owners bool) (recover
 	move("listener", config.APIKeys)
 	move("assistant", config.AssistantVault)
 	move("provider", config.ProviderVault)
+	if config.Operations != nil {
+		move("operations", &config.Operations.Vault)
+	}
 	if admin := config.Admin; admin != nil {
 		move("admin", admin.Vault)
 		if admin.PublicKey != "" {
@@ -124,7 +69,7 @@ func relocateCore(config gateway.Config, directory string, owners bool) (recover
 	return paths, data, nil
 }
 
-func publishCore(directory string, paths recoveryPaths, files map[string][]byte, profile []byte) (err error) {
+func publishCore(directory string, paths recoveryPaths, files map[string][]byte, profile []byte, instance *recovery.Instance) (err error) {
 	if os.Mkdir(directory, 0700) != nil {
 		return errCoreTarget
 	}
@@ -135,7 +80,7 @@ func publishCore(directory string, paths recoveryPaths, files map[string][]byte,
 			return
 		}
 
-		for _, path := range written {
+		for _, path := range slices.Backward(written) {
 			if os.Remove(path) != nil {
 				err = errors.New("restore failed; check the new directory for incomplete files")
 			}
@@ -155,6 +100,12 @@ func publishCore(directory string, paths recoveryPaths, files map[string][]byte,
 		written = append(written, path)
 	}
 
+	if instance != nil {
+		if err := instance.Publish(directory, &written); err != nil {
+			return err
+		}
+		return writeCoreFile(filepath.Join(directory, "profile.locked"), append([]byte("llmgw/locked/v2\n"), profile...))
+	}
 	return writeCoreFile(filepath.Join(directory, restoredProfile), profile)
 }
 
@@ -170,7 +121,7 @@ func restoreCore(cmd *cobra.Command, archive, directory, secretFile, revision st
 		return report, err
 	}
 
-	sealed, err := gateway.ReadLocalFile(source, maxArchiveBytes)
+	sealed, err := gateway.ReadLocalFile(source, recovery.MaxArchive)
 	if err != nil {
 		return report, errCoreArchive
 	}
@@ -187,7 +138,11 @@ func restoreCore(cmd *cobra.Command, archive, directory, secretFile, revision st
 	}
 
 	defer clear(plain)
-	config, files, err := unpackCore(plain)
+	instance, whole, err := recovery.Unpack(plain)
+	if err != nil {
+		return report, errCoreArchive
+	}
+	config, files, err := recovery.UnpackCore(instance.Core)
 	if err != nil {
 		return report, err
 	}
@@ -199,6 +154,7 @@ func restoreCore(cmd *cobra.Command, archive, directory, secretFile, revision st
 
 	defer clear(profile)
 	report = paths.report()
+	report.Locked, report.Resources = whole, len(instance.Resources)
 	hash := sha256.New()
 	hash.Write(sealed)
 	hash.Write([]byte(target))
@@ -213,7 +169,11 @@ func restoreCore(cmd *cobra.Command, archive, directory, secretFile, revision st
 		return report, errors.New("restore preview changed; preview the archive and destination again")
 	}
 
-	if err := publishCore(target, paths, files, profile); err != nil {
+	var resources *recovery.Instance
+	if whole {
+		resources = &instance
+	}
+	if err := publishCore(target, paths, files, profile, resources); err != nil {
 		return report, err
 	}
 

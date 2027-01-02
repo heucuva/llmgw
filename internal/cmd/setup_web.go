@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os/exec"
@@ -38,10 +40,22 @@ func (application *app) webSetup(cmd *cobra.Command, options setup.Options) (set
 		return setup.Result{}, err
 	}
 
-	ctx := cmd.Context()
+	err = application.serveLocalPage(cmd.Context(), cmd.ErrOrStderr(), local, wizard.Handler, "Setup wizard", wizard.URL, wizard.Done)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return setup.Result{}, setup.ErrCanceled
+	}
+
+	if err != nil {
+		return setup.Result{}, err
+	}
+
+	return wizard.Result, wizard.Err
+}
+
+func (application *app) serveLocalPage(ctx context.Context, out io.Writer, local net.Listener, handler http.Handler, title, address string, done <-chan struct{}) error {
 	timing := gateway.Runtime{}.WithDefaults()
 	server := &http.Server{
-		Handler: wizard.Handler, BaseContext: func(net.Listener) context.Context { return ctx },
+		Handler: handler, BaseContext: func(net.Listener) context.Context { return ctx },
 		MaxHeaderBytes: int(timing.HeaderBytes), ReadHeaderTimeout: time.Duration(timing.HeaderTimeout),
 		ReadTimeout: time.Duration(timing.ReadTimeout), IdleTimeout: time.Duration(timing.IdleTimeout),
 	}
@@ -49,29 +63,29 @@ func (application *app) webSetup(cmd *cobra.Command, options setup.Options) (set
 	go func() { stopped <- server.Serve(local) }()
 	defer drainServer(context.WithoutCancel(ctx), time.Duration(timing.HeaderTimeout), server)
 
-	fmt.Fprintf(cmd.ErrOrStderr(), "Setup wizard (private link): %s\nKeep this terminal open. Press Ctrl+C to cancel.\n", wizard.URL)
+	fmt.Fprintf(out, "%s (private link): %s\nKeep this terminal open. Press Ctrl+C to cancel.\n", title, address)
 	open := application.openBrowser
 	if open == nil {
 		open = openDefaultBrowser
 	}
 
 	launched := make(chan error, 1)
-	go func() { launched <- open(wizard.URL) }()
+	go func() { launched <- open(address) }()
 	for {
 		select {
 		case err := <-launched:
 			if err != nil {
-				fmt.Fprintf(cmd.ErrOrStderr(), "Could not open the browser: %v. Open the link above manually.\n", err)
+				fmt.Fprintf(out, "Could not open the browser: %v. Open the link above manually.\n", err)
 			}
 
-		case <-wizard.Done:
-			return wizard.Result, wizard.Err
+		case <-done:
+			return nil
 
 		case err := <-stopped:
-			return setup.Result{}, err
+			return err
 
 		case <-ctx.Done():
-			return setup.Result{}, setup.ErrCanceled
+			return ctx.Err()
 		}
 	}
 }

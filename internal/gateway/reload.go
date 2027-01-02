@@ -78,7 +78,13 @@ func profileDiff(current, next Config) ProfileChange {
 
 		change.Fields = append(change.Fields, name)
 		switch name {
-		case "local_runtimes", "mcp", "extensions":
+		case "costs":
+			if current.Operations != nil {
+				change.State = "restart"
+			} else if change.State == "" {
+				change.State = "pending"
+			}
+		case "local_runtimes", "mcp", "extensions", "operations", "telemetry":
 			change.State = "restart"
 		case "runtime.cli_responses", "runtime.cli_show_route", "runtime.status_json", "runtime.status_costs", "runtime.status_watch",
 			"runtime.cache_json", "runtime.cache_documents", "runtime.npu_tokens", "runtime.npu_port",
@@ -242,6 +248,7 @@ func (workers *pool) memberships() map[membership]*slot {
 }
 
 func (workers *pool) inherit(old *pool) {
+	workers.stats.operations = old.stats.operations
 	costs := workers.stats.costs
 	if workers.runtime.StatusMinutes == old.runtime.StatusMinutes && workers.runtime.LatencySamples == old.runtime.LatencySamples {
 		workers.stats = old.stats
@@ -306,6 +313,10 @@ func (workers *pool) inherit(old *pool) {
 }
 
 func (handler *Handler) replace(next Config, services map[string]*npu.Service) error {
+	handler.mu.Lock()
+	next.BindProviderEnvironment(handler.config.providerEnv)
+	handler.mu.Unlock()
+
 	if next.ProviderVault != nil {
 		handler.mu.Lock()
 		store := handler.config.providers
@@ -439,6 +450,21 @@ func (handler *Handler) generate(out http.ResponseWriter, req *http.Request) {
 	}
 
 	defer handler.finishRequest()
+	if consent := req.Header.Values(DoctorNotesHeader); len(consent) > 0 {
+		if len(consent) != 1 || consent[0] != "once" {
+			writeError(out, http.StatusBadRequest, "expected a single "+DoctorNotesHeader+": once")
+			return
+		}
+
+		if handler.router.doctor == nil || handler.config.Sessions == nil || !handler.nativeSession(req) ||
+			req.URL.Path != "/v1/"+ChatAPI && req.URL.Path != "/v1/"+ResponsesAPI {
+			memoryError(out, errMemoryDenied)
+			return
+		}
+
+		req.Header.Set(RunHeader, directFlow)
+	}
+
 	if len(req.Header.Values(sessionHeader)) != 0 {
 		handler.sessionOpenAI(out, req)
 		return

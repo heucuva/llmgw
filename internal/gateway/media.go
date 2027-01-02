@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math"
 	"net"
 	"slices"
 	"strings"
@@ -51,39 +50,6 @@ type MediaPolicy struct {
 	Pools         map[string]MediaPool `json:"pools,omitempty"`
 }
 
-type MediaTool struct {
-	Path   string `json:"path"`
-	SHA256 string `json:"sha256"`
-}
-
-type MediaVoice struct {
-	Voice        string `json:"voice"`
-	Instructions string `json:"instructions,omitempty"`
-}
-
-type MediaPool struct {
-	Operation   string                `json:"operation"`
-	Protocol    string                `json:"protocol"`
-	Model       string                `json:"model"`
-	Endpoints   []string              `json:"endpoints"`
-	KeyEnv      string                `json:"key_env,omitempty"`
-	Users       []string              `json:"users"`
-	Capacity    int                   `json:"capacity"`
-	Unit        string                `json:"unit"`
-	USD         *float64              `json:"usd_per_unit,omitempty"`
-	OutputHosts []string              `json:"output_hosts,omitempty"`
-	Voices      map[string]MediaVoice `json:"voices,omitempty"`
-}
-
-func (p MediaPool) remote() bool {
-	for _, endpoint := range p.Endpoints {
-		if u := oauthURL(endpoint, ""); u == nil || !net.ParseIP(u.Hostname()).IsLoopback() {
-			return true
-		}
-	}
-	return len(p.OutputHosts) > 0
-}
-
 func (c Config) validateMedia() error {
 	p := c.Sessions.Media
 	if p == nil {
@@ -112,13 +78,13 @@ func (c Config) validateMedia() error {
 			return fmt.Errorf("invalid or unauthorized media pool %q", name)
 		}
 		for i, user := range pool.Users {
-			if slices.Contains(pool.Users[:i], user) || !slices.Contains(c.ListenerAccess.Users[user], scopeMediaRead) {
+			if slices.Contains(pool.Users[:i], user) || !slices.Contains(c.ListenerAccess.grantedScopes(user), scopeMediaRead) {
 				return errors.New("media pool requires distinct media:read users")
 			}
 		}
 		for _, raw := range pool.Endpoints {
 			u := oauthURL(raw, port)
-			if u == nil || !net.ParseIP(u.Hostname()).IsLoopback() && !(ResearchSource{URL: raw}).validURL() ||
+			if u == nil || !net.ParseIP(u.Hostname()).IsLoopback() && !(ResearchSource{URL: raw}).ValidURL() ||
 				net.ParseIP(u.Hostname()).IsLoopback() != net.ParseIP(oauthURL(pool.Endpoints[0], port).Hostname()).IsLoopback() {
 				return errors.New("media endpoints must share one local or public trust boundary")
 			}
@@ -128,84 +94,6 @@ func (c Config) validateMedia() error {
 		}
 	}
 	return nil
-}
-
-func (p MediaPool) validate() error {
-	op := p.Operation
-	switch p.Protocol {
-	case "openai":
-		if !slices.Contains([]string{"image", "edit", "vision", "transcribe", "speech", "realtime"}, op) {
-			return errMediaType
-		}
-	case "worker":
-		if !slices.Contains([]string{"image", "edit", "vision", "audio", "video", "transcribe", "speech", "movie", "music"}, op) {
-			return errMediaType
-		}
-	case "replicate":
-		if op != "movie" && op != "music" || len(p.Model) != 64 || p.remote() && len(p.OutputHosts) == 0 {
-			return errMediaType
-		}
-		if _, err := hex.DecodeString(p.Model); err != nil {
-			return errMediaType
-		}
-		for _, host := range p.OutputHosts {
-			if !researchHost.MatchString(host) || !(ResearchSource{URL: "https://" + host}).validURL() {
-				return errMediaType
-			}
-		}
-	default:
-		return errMediaType
-	}
-	if p.Protocol != "replicate" && len(p.OutputHosts) != 0 || (op == "speech" || op == "realtime") != (len(p.Voices) > 0) {
-		return errMediaType
-	}
-	for name, v := range p.Voices {
-		if !routeName.MatchString(name) || strings.TrimSpace(v.Voice) == "" || len(v.Instructions) > 4096 {
-			return errMediaType
-		}
-	}
-	if price := p.USD; price != nil && (*price < 0 || math.IsNaN(*price) || math.IsInf(*price*65536, 0)) {
-		return errMediaType
-	}
-	switch p.Unit {
-	case "call":
-		return nil
-	case "character":
-		if op == "speech" {
-			return nil
-		}
-	case "second":
-		if slices.Contains([]string{"movie", "music", "speech", "transcribe", "audio", "video", "realtime"}, op) {
-			return nil
-		}
-	case "image":
-		if op == "image" || op == "edit" || op == "vision" {
-			return nil
-		}
-	}
-	return errors.New("incompatible media pricing unit")
-}
-
-type MediaCharge struct {
-	Pool         string   `json:"pool"`
-	Model        string   `json:"model"`
-	Unit         string   `json:"unit"`
-	Quantity     float64  `json:"quantity"`
-	EstimatedUSD *float64 `json:"estimated_usd,omitempty"`
-}
-
-type MediaInfo struct {
-	ID        string       `json:"id"`
-	Name      string       `json:"name"`
-	Type      string       `json:"type"`
-	Bytes     int          `json:"bytes"`
-	SHA256    string       `json:"sha256"`
-	Created   time.Time    `json:"created_at"`
-	Expires   time.Time    `json:"expires_at"`
-	Duration  float64      `json:"duration_seconds,omitempty"`
-	Operation string       `json:"operation"`
-	Source    string       `json:"source,omitempty"`
-	Charge    *MediaCharge `json:"charge,omitempty"`
 }
 
 type storedMedia struct {
@@ -264,18 +152,6 @@ func (index sessionIndex) storeMedia(p *MediaPolicy, owner, user string, now tim
 	info.Created, info.Expires = now, now.Add(time.Duration(p.TTL))
 	index.Media[info.ID] = &storedMedia{Owner: owner, User: user, Info: info, Data: data}
 	return info, nil
-}
-
-type MediaStats struct {
-	Capacity  int      `json:"capacity"`
-	Remote    bool     `json:"remote"`
-	USD       *float64 `json:"usd_per_unit,omitempty"`
-	Operation string   `json:"operation"`
-	Unit      string   `json:"unit"`
-	Active    int      `json:"active"`
-	Calls     int64    `json:"calls"`
-	Failed    int64    `json:"failed"`
-	Quantity  float64  `json:"quantity"`
 }
 
 type mediaRuntime struct {

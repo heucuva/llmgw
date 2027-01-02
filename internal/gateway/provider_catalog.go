@@ -69,13 +69,6 @@ type ProviderCatalog struct {
 	Models       []ProviderModel `json:"models"`
 }
 
-type CatalogReview struct {
-	Previous  *ProviderCatalog `json:"previous,omitempty"`
-	Candidate ProviderCatalog  `json:"candidate"`
-	Revision  string           `json:"revision"`
-	Applied   bool             `json:"applied"`
-}
-
 func (config Config) catalogBinding(name string) string {
 	m := config.Model(name)
 	if m == nil {

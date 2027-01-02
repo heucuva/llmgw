@@ -25,13 +25,6 @@ type ManagedTool struct {
 	Users       []string     `json:"users"`
 }
 
-type WASICommand struct {
-	Args       []string          `json:"args,omitempty"`
-	Env        map[string]string `json:"env,omitempty"`
-	Mounts     []string          `json:"mounts,omitempty"`
-	Background bool              `json:"background,omitempty"`
-}
-
 func ValidateLocalPath(path string) error {
 	if !filepath.IsAbs(path) || strings.IndexByte(path, 0) >= 0 || strings.HasPrefix(filepath.ToSlash(path), "//") {
 		return errors.New("expected an absolute local path")

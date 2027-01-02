@@ -82,7 +82,7 @@ func (h *Handler) serveCoding(out http.ResponseWriter, req *http.Request) {
 		for _, name := range slices.Sorted(maps.Keys(p.Runtimes)) {
 			r := p.Runtimes[name]
 			if r.User == entry.Username {
-				runtimes = append(runtimes, map[string]any{"runtime": name, "adapter": r.Adapter, "billing": r.billing(),
+				runtimes = append(runtimes, map[string]any{"runtime": name, "adapter": r.Adapter, "billing": r.Billing(),
 					"workspaces": slices.Sorted(maps.Keys(r.Workspaces)), "peers": r.Peers, "live_steering": r.Adapter == codingCodex})
 			}
 		}
@@ -122,7 +122,7 @@ func (h *Handler) serveCoding(out http.ResponseWriter, req *http.Request) {
 				return true, nil
 			}
 
-			r, ok := p.target(entry.Username, in.CodingTarget)
+			r, ok := p.Target(entry.Username, in.CodingTarget)
 			if !ok {
 				return false, errWorkDenied
 			}
@@ -223,7 +223,7 @@ func (h *Handler) codingControl(ctx context.Context, entry apikey.Entry, action 
 		if run.runtime.Adapter != codingCodex {
 			return errCodingUnsupported
 		}
-		if !run.policy.validPrompt(in.Prompt) {
+		if !run.policy.ValidPrompt(in.Prompt) {
 			return errWorkInput
 		}
 
@@ -247,14 +247,10 @@ func (h *Handler) codingControl(ctx context.Context, entry apikey.Entry, action 
 	return nil
 }
 
-func (p *CodingPolicy) validPrompt(text string) bool {
-	return strings.TrimSpace(text) != "" && len(text) <= int(p.MaxBytes) && !strings.ContainsRune(text, 0)
-}
-
 func (h *Handler) startCoding(entry apikey.Entry, in CodingRequest, action string, inbound bool) (CodingView, *codingRun, error) {
 	p := h.config.Sessions.Coding
 	delegate := action == "delegate"
-	if in.MessageID == "" || len(in.MessageID) > 256 || !p.validPrompt(in.Prompt) {
+	if in.MessageID == "" || len(in.MessageID) > 256 || !p.ValidPrompt(in.Prompt) {
 		return CodingView{}, nil, errWorkInput
 	}
 
@@ -322,7 +318,7 @@ func (h *Handler) startCoding(entry apikey.Entry, in CodingRequest, action strin
 		}
 
 		if delegate || inbound && in.ID == "" {
-			r, ok := p.target(entry.Username, in.CodingTarget)
+			r, ok := p.Target(entry.Username, in.CodingTarget)
 			if !ok {
 				return false, errWorkDenied
 			}
@@ -493,7 +489,7 @@ func (run *codingRun) finish(state, answer string, usage CodingUsage) error {
 		}
 		if !s.Inbound && len(run.runtime.Peers) != 0 && jsonv2.Unmarshal([]byte(answer), &proposed, jsonv2.RejectUnknownMembers(true)) == nil && proposed.Delegate != nil {
 			d := proposed.Delegate
-			if _, ok := run.policy.target(s.User, d.CodingTarget); ok && slices.Contains(run.runtime.Peers, d.Runtime) && run.policy.validPrompt(d.Prompt) {
+			if _, ok := run.policy.Target(s.User, d.CodingTarget); ok && slices.Contains(run.runtime.Peers, d.Runtime) && run.policy.ValidPrompt(d.Prompt) {
 				d.Review = rand.Text()
 				s.Proposal = d
 			}

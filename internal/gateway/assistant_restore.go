@@ -1,11 +1,86 @@
 package gateway
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"time"
 
 	"github.com/heucuva/llmgw/internal/apikey"
 )
+
+// RecoveryProfile keeps only local administration, storage and existing owner reads.
+// Start from defaults so new integrations cannot silently opt into recovery.
+func (config Config) RecoveryProfile() Config {
+	local := DefaultConfig()
+	local.Listen = config.Listen
+	local.APIKeys, local.ProviderVault = config.APIKeys, config.ProviderVault
+	local.AssistantVault, local.Operations = config.AssistantVault, config.Operations
+	local.Costs = CostPolicy{Enabled: config.Costs.Enabled, Currency: config.BillingCurrency(), UseCatalog: new(false)}
+	if config.Admin != nil {
+		admin := *config.Admin
+		admin.WorkflowDirectory, admin.ConsoleSettingsFile = "", ""
+		admin.Web, admin.CLIBrowser, admin.ConsoleOnly = false, false, false
+		admin.OIDC, admin.PasskeysFile = nil, ""
+		local.Admin = &admin
+	}
+
+	if config.APIKeys != nil {
+		local.ListenerAccess = &ListenerAccess{Users: make(map[string][]string)}
+	}
+
+	if policy := config.Sessions; policy != nil {
+		local.Sessions = &SessionPolicy{IdleTTL: policy.IdleTTL, QuotaBytes: policy.QuotaBytes}
+		if access := config.ListenerAccess; access != nil {
+			for name := range access.Users {
+				for _, scope := range access.effectiveScopes(name) {
+					if scope == scopeSessionRead {
+						local.ListenerAccess.Users[name] = []string{scopeSessionRead}
+					}
+				}
+			}
+		}
+	}
+
+	return local
+}
+
+// Quarantine rebuilds validated in-memory indexes and revokes transferable
+// authority before an isolated recovered profile can be served.
+func (policy SessionPolicy) Quarantine(store *apikey.AssistantStore) error {
+	return policy.access(store, func(index sessionIndex, now time.Time) (bool, error) {
+		clear(index.Devices)
+		clear(index.Links)
+		index.holdPending(now)
+		index.recoverCoding(now)
+		index.recoverFlows(now)
+		index.Work.recover(now)
+		for _, session := range index.Sessions {
+			session.Thread = nil
+			session.ResponseID = ""
+			if r := session.Receipt; r != nil && r.State == taskRunning {
+				r.finish(taskInterrupted, now)
+			}
+		}
+		for _, run := range index.Flows {
+			if run.Gate != nil {
+				run.clearGate()
+				run.touch(flowExpired)
+			}
+		}
+		for id, item := range index.Reminders {
+			if item.Reminder.Interval > 0 {
+				item.Reminder.State, item.Reminder.Revision = reminderPaused, rand.Text()
+				index.Reminders[id] = item
+			}
+		}
+		for _, report := range index.Reports {
+			if report.State == reportRunning {
+				report.State, report.Reserve = reportInterrupted, ""
+			}
+		}
+		return true, nil
+	})
+}
 
 type AssistantRestore struct {
 	Flows        int    `json:"hosted_runs,omitempty"`

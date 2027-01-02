@@ -38,6 +38,19 @@ the printed expiry. Keep the terminal output private. The first successful
 sign-in consumes the code. Never put the code or your listener key in a URL.
 Refresh retains sign-in in that tab; use **Sign out** to revoke it immediately.
 
+WebChat and browser doctor render both your messages and replies as
+GitHub-flavored Markdown, including tables, read-only task lists, fenced
+code, quotations and strikethrough. Wide code and tables scroll horizontally.
+Raw HTML is shown as text. Images become labeled links instead of loading
+automatically. Only absolute HTTP, HTTPS and mail links are clickable.
+The conversation keeps the original Markdown.
+
+In [browser doctor](operations.md#browser-doctor), `/chat` can instead
+redeem a code for a saved conversation alongside local guidance. Doctor
+keeps this sign-in in memory only. `/back` signs out and returns to the
+review. For a doctor-owned temporary gateway use the displayed primary
+address to request the code; no standalone WebChat listener is started.
+
 Select a conversation from the list or search its title or committed text.
 The ID below the title is the same one used by `cli --session ID`. See
 [browser sessions](sessions.md#browser-sessions) for draft and retry behavior.
@@ -205,9 +218,19 @@ complete it, then Enter to run it. `/setup` opens the wizard and returns to
 chat when you finish or cancel. Prompts and route details use stderr; replies
 stream to stdout. Arguments and piped input still send a single prompt.
 
+Interactive chat shows your submitted messages and completed replies as
+Markdown. While an answer streams, a one-line preview follows the incoming
+text. Long replies open at the top in a full-screen reader with numbered
+links and a reference list at the end. Use Up/Down or `k`/`j` to scroll,
+PgUp/PgDn or Space to page, Home/End to jump, and `q` or Esc to return
+to chat. Narrow tables switch to labeled rows. Editing and recall keep the
+source Markdown. One-shot commands and redirected stdout keep the original
+text without formatting or paging.
+
 | Command in chat | Effect |
 | --- | --- |
 | `/new` | Start a fresh conversation. |
+| `/read` | Reopen the last reply in the reader without sending a request. |
 | `/help` or `/help keys create` | Show commands or help for a specific command. |
 | `/setup` | Run guided setup for the active profile. |
 | `/status` or `/status --json` | Inspect [gateway performance](operations.md) without sending a prompt. |
@@ -251,6 +274,7 @@ disconnect, check the session before submitting another billable request.
 | `/sessions`, `/search TEXT` | List owned sessions or search titles and committed text. |
 | `/switch ID`, `/new` | Open an owned session or create a new empty one. Neither deletes the previous conversation. |
 | `/refresh`, `/history` | Reload the selected session or display the currently loaded transcript. |
+| `/read` | Open the last committed reply in the selected session in the reader. |
 | `/draft`, `/draft-save TEXT` | Review or save a [private draft](sessions.md#private-drafts). Review an existing draft before replacing it. |
 | `/draft-send`, `/draft-delete` | Submit or remove the exact draft just reviewed or saved. |
 | `/detach TEXT` | With `sessions:detach`, explicitly start a [detached turn](sessions.md#detached-turns) that may continue billing after disconnect. |

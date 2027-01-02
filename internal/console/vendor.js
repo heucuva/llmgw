@@ -9,6 +9,8 @@ Chart.register(LineController, LineElement, PointElement, LinearScale, CategoryS
 export { Chart };
 export { createElement as icon, ChevronDown, ChevronUp, ChevronsUpDown } from 'lucide';
 export { createParser } from 'eventsource-parser';
+export { decodeHTMLStrict } from 'entities';
+export { marked } from 'marked';
 
 export function icons() {
   createIcons({ icons: {

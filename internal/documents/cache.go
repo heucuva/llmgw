@@ -14,8 +14,6 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
-
-	"github.com/heucuva/llmgw/internal/units"
 )
 
 const (
@@ -33,118 +31,6 @@ var (
 	ErrQuota     = errors.New("planner document exceeds cache quota")
 	errRetention = errors.New(`planner_cache.snapshots_per_plan must be a positive integer or "full"`)
 )
-
-type SnapshotRetention struct {
-	Count int
-	Full  bool
-}
-
-func (retention SnapshotRetention) valid() bool {
-	if retention.Full {
-		return retention.Count == 0
-	}
-
-	return retention.Count > 0
-}
-
-func (retention *SnapshotRetention) UnmarshalJSON(data []byte) error {
-	var setting SnapshotRetention
-	if data[0] == '"' {
-		var text string
-		if err := json.Unmarshal(data, &text); err != nil || text != fullHistory {
-			return errRetention
-		}
-
-		setting.Full = true
-	} else if err := json.Unmarshal(data, &setting.Count); err != nil || !setting.valid() {
-		return errRetention
-	}
-
-	*retention = setting
-	return nil
-}
-
-func (retention SnapshotRetention) MarshalJSON() ([]byte, error) {
-	if !retention.valid() {
-		return nil, errRetention
-	}
-
-	if retention.Full {
-		return json.Marshal(fullHistory)
-	}
-
-	return json.Marshal(retention.Count)
-}
-
-type Config struct {
-	Directory        string             `json:"directory,omitempty"`
-	Persistent       *bool              `json:"persistent,omitempty"`
-	SnapshotsPerPlan *SnapshotRetention `json:"snapshots_per_plan,omitempty"`
-	QuotaBytes       units.ByteSize     `json:"quota_bytes"`
-	LRUPercent       int                `json:"lru_percent"`
-	IdleTTL          units.Duration     `json:"idle_ttl"`
-	MaxMatches       int                `json:"max_matches,omitempty"`
-	PreviewSize      units.ByteSize     `json:"preview_bytes,omitempty"`
-	LeadPercent      *int               `json:"lead_percent,omitempty"`
-	EvictionRetry    units.Duration     `json:"eviction_retry,omitempty"`
-}
-
-func (config *Config) WithDefaults() *Config {
-	const defaultLead = 25
-	if config == nil {
-		config = &Config{QuotaBytes: defaultQuota, LRUPercent: defaultLRU, IdleTTL: units.Duration(time.Hour)}
-	}
-
-	settings := *config
-	if settings.Persistent == nil {
-		settings.Persistent = new(false)
-	}
-
-	if settings.SnapshotsPerPlan == nil {
-		settings.SnapshotsPerPlan = &SnapshotRetention{Count: latestOnly}
-	}
-
-	settings.MaxMatches = cmp.Or(settings.MaxMatches, maxMatches)
-	settings.PreviewSize = cmp.Or(settings.PreviewSize, PreviewBytes)
-	settings.EvictionRetry = cmp.Or(settings.EvictionRetry, units.Duration(time.Second))
-	if settings.LeadPercent == nil {
-		settings.LeadPercent = new(defaultLead)
-	}
-
-	return &settings
-}
-
-func (config *Config) Persists() bool {
-	return config != nil && config.Persistent != nil && *config.Persistent
-}
-
-func (config *Config) Validate() error {
-	if config == nil {
-		return nil
-	}
-
-	if config.Directory != "" && !filepath.IsAbs(config.Directory) {
-		return errors.New("planner_cache.directory must be absolute")
-	}
-
-	if config.Persists() && config.Directory == "" {
-		return errors.New("persistent planner_cache requires a dedicated absolute directory")
-	}
-
-	if config.SnapshotsPerPlan != nil && !config.SnapshotsPerPlan.valid() {
-		return errRetention
-	}
-
-	if config.QuotaBytes <= 0 || config.LRUPercent < 1 || config.LRUPercent > 100 || config.IdleTTL <= 0 {
-		return errors.New("planner_cache requires positive quota_bytes and idle_ttl, and lru_percent from 1 to 100")
-	}
-
-	if config.MaxMatches < 0 || config.PreviewSize < 0 || config.EvictionRetry < 0 || (config.LeadPercent != nil && (*config.LeadPercent < 0 || *config.LeadPercent > 100)) {
-		return errors.New("invalid planner_cache search, preview or retry settings")
-	}
-
-	return nil
-}
 
 type document struct {
 	id, owner     string
@@ -252,11 +138,6 @@ func (cache *Cache) Close() error {
 	return errors.Join(cleanup, os.RemoveAll(cache.dir))
 }
 
-type Scratch struct {
-	cache *Cache
-	entry document
-}
-
 func (cache *Cache) NewScratch(owner string, data []byte) (*Scratch, error) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
@@ -275,73 +156,6 @@ func (cache *Cache) NewScratch(owner string, data []byte) (*Scratch, error) {
 
 	cache.scratch[file] = true
 	return file, nil
-}
-
-func (file *Scratch) write(data []byte, flags int) error {
-	cache := file.cache
-	size := int64(len(data)) + int64(cache.aead.Overhead())
-	if size > int64(cache.config.QuotaBytes)-(cache.used-file.entry.size) {
-		return ErrQuota
-	}
-
-	path := filepath.Join(cache.dir, file.entry.id)
-	out, err := os.OpenFile(path, os.O_WRONLY|flags, 0600)
-	if err != nil {
-		return err
-	}
-
-	sealed := cache.aead.Seal(nil, nil, data, []byte(file.entry.owner+":"+file.entry.id))
-	_, err = out.Write(sealed)
-	if err := errors.Join(err, out.Close()); err != nil {
-		os.Remove(path)
-		return err
-	}
-
-	cache.used += size - file.entry.size
-	file.entry.size = size
-	return nil
-}
-
-func (file *Scratch) Replace(data []byte) error {
-	file.cache.mu.Lock()
-	defer file.cache.mu.Unlock()
-	if !file.cache.scratch[file] {
-		return ErrMissing
-	}
-
-	return file.write(data, os.O_TRUNC)
-}
-
-func (file *Scratch) Read() ([]byte, error) {
-	file.cache.mu.Lock()
-	defer file.cache.mu.Unlock()
-	if !file.cache.scratch[file] {
-		return nil, ErrMissing
-	}
-
-	return file.cache.decrypt(&file.entry)
-}
-
-func (file *Scratch) Close() error {
-	file.cache.mu.Lock()
-	defer file.cache.mu.Unlock()
-	return file.remove()
-}
-
-func (file *Scratch) remove() error {
-	cache := file.cache
-	if !cache.scratch[file] {
-		return nil
-	}
-
-	if err := os.Remove(filepath.Join(cache.dir, file.entry.id)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-
-	cache.used -= file.entry.size
-	delete(cache.scratch, file)
-	file.entry.owner = ""
-	return nil
 }
 
 func (cache *Cache) remove(element *list.Element) error {
@@ -715,18 +529,6 @@ func (cache *Cache) Get(owner, id string) ([]byte, error) {
 	return data, err
 }
 
-type Match struct {
-	ID      string `json:"id"`
-	Preview string `json:"preview"`
-}
-
-type Usage struct {
-	Documents  int   `json:"documents"`
-	Bytes      int64 `json:"bytes"`
-	Quota      int64 `json:"quota"`
-	Persistent bool  `json:"persistent"`
-}
-
 func (cache *Cache) Usage() Usage {
 	if cache == nil {
 		return Usage{}
@@ -735,26 +537,6 @@ func (cache *Cache) Usage() Usage {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	return Usage{Documents: len(cache.index) + len(cache.scratch), Bytes: cache.used, Quota: int64(cache.config.QuotaBytes), Persistent: cache.config.Persists()}
-}
-
-type DocumentInfo struct {
-	ID         string `json:"-"`
-	Owner      string `json:"-"`
-	Bytes      int64
-	Accessed   time.Time
-	Expires    time.Time
-	Checkpoint bool
-	Claimed    bool
-	Consumed   bool
-}
-
-type FileRange struct {
-	Path    string    `json:"path"`
-	Start   int       `json:"start"`
-	End     int       `json:"end"`
-	Fetched time.Time `json:"fetched"`
-	Bytes   int       `json:"bytes"`
-	Saved   bool      `json:"saved"`
 }
 
 func (cache *Cache) Inventory(owner string) []DocumentInfo {

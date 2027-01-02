@@ -38,6 +38,7 @@ type providerQuota struct {
 }
 
 type providerAccounts struct {
+	env      map[string]string
 	vault    *apikey.ProviderStore
 	ready    atomic.Pointer[map[string]providerStatus]
 	runtime  Runtime
@@ -48,12 +49,46 @@ type providerAccounts struct {
 	quotas   map[string]*providerQuota
 }
 
+// BindProviderEnvironment keeps file credentials out of the process environment,
+// serialized profiles, and the environments inherited by child processes.
+func (config *Config) BindProviderEnvironment(values map[string]string) {
+	bound := make(map[string]string)
+	for _, model := range config.Models {
+		for _, name := range []string{model.KeyEnv, config.ProviderAccounts[model.Account].KeyEnv} {
+			if name == "" {
+				continue
+			}
+
+			if value := config.providerEnv[name]; value != "" {
+				bound[name] = value
+			} else if values[name] != "" {
+				bound[name] = values[name]
+			}
+		}
+	}
+
+	config.providerEnv = bound
+}
+
+func (config Config) HasProviderKey(name string) bool {
+	return os.Getenv(name) != "" || config.providerEnv[name] != ""
+}
+
+func (policy *providerAccounts) environment(name string) string {
+	if value := os.Getenv(name); value != "" || policy == nil {
+		return value
+	}
+
+	return policy.env[name]
+}
+
 func (config Config) providerPolicy() *providerAccounts {
-	if len(config.ProviderAccounts) == 0 {
+	if len(config.ProviderAccounts) == 0 && len(config.providerEnv) == 0 {
 		return nil
 	}
 
 	policy := &providerAccounts{
+		env:     config.providerEnv,
 		runtime: config.Runtime, remote: config.AllowRemote,
 		accounts: maps.Clone(config.ProviderAccounts), shared: config.DefaultProviderAccount,
 		users: maps.Clone(config.UserProviderAccounts), quotas: make(map[string]*providerQuota),
@@ -110,7 +145,7 @@ func (policy *providerAccounts) state(name string, now time.Time) string {
 		}
 
 		return "ready"
-	case os.Getenv(account.KeyEnv) == "":
+	case policy.environment(account.KeyEnv) == "":
 		return "missing_key"
 	default:
 		return "ready"
@@ -177,7 +212,7 @@ func (worker Endpoint) providerKey(ctx context.Context) (string, error) {
 		return "", nil
 	}
 
-	key := os.Getenv(worker.KeyEnv)
+	key := worker.accounts.environment(worker.KeyEnv)
 	if key == "" {
 		return "", fmt.Errorf("%w %s", errMissingUpstreamKey, worker.KeyEnv)
 	}

@@ -14,25 +14,38 @@ import (
 )
 
 type WorkflowModel struct {
-	Name   string `json:"name"`
-	Model  string `json:"model"`
-	Pool   string `json:"pool"`
-	Remote bool   `json:"remote"`
-	KeyEnv string `json:"-"`
-	api    string
-	group  *workerGroup
-	pool   *pool
+	Name    string `json:"name"`
+	Model   string `json:"model"`
+	Pool    string `json:"pool"`
+	Remote  bool   `json:"remote"`
+	KeyEnv  string `json:"-"`
+	api     string
+	group   *workerGroup
+	pool    *pool
+	offline *Config
 }
 
-type WorkflowReply struct {
-	Text   string
-	Input  int
-	Output int
-	Usage  bool
+func (model WorkflowModel) MissingCredential() bool {
+	if model.KeyEnv == "" {
+		return false
+	}
+
+	var policy *providerAccounts
+	if model.pool != nil {
+		policy = model.pool.accounts
+	}
+
+	return policy.environment(model.KeyEnv) == ""
 }
 
 func (config Config) WorkflowModels() []WorkflowModel {
-	return newPool(config).workflowModels()
+	models := newPool(config).workflowModels()
+	if config.Operations != nil {
+		for i := range models {
+			models[i].offline = &config
+		}
+	}
+	return models
 }
 
 func (handler *Handler) WithWorkflow(run func(Config, []WorkflowModel) error) error {
@@ -82,6 +95,19 @@ func (workers *pool) workflowModels() []WorkflowModel {
 func (model WorkflowModel) Query(ctx context.Context, prompt string) (WorkflowReply, error) {
 	var reply WorkflowReply
 	workers := model.pool
+	stats := workers.stats
+	if c := model.offline; c != nil {
+		ledger, err := c.Operations.Open(c.BillingCurrency())
+		if err != nil {
+			return reply, err
+		}
+		costs, err := newCostLedger(c.WithPools())
+		if err != nil {
+			return reply, err
+		}
+		stats = &statistics{operations: &operations{ledger: ledger, currency: c.BillingCurrency()}, costs: costs}
+		stats.configure(workers.runtime)
+	}
 	if len(prompt) > int(workers.runtime.RequestBytes) {
 		return reply, errors.New("workflow prompt exceeds runtime.request_bytes")
 	}
@@ -139,7 +165,11 @@ func (model WorkflowModel) Query(ctx context.Context, prompt string) (WorkflowRe
 	}
 	start := time.Now()
 	var usage *tokenUsage
-	defer func() { workers.stats.generation(worker.Name, worker.Pool, start, usage) }()
+	attempt, err := stats.reserveAttempt(ctx, worker, "")
+	if err != nil {
+		return reply, err
+	}
+	defer func() { stats.finishAttempt(attempt, worker, start, usage) }()
 	response, err := worker.post(ctx, model.api, body)
 	if err != nil {
 		return reply, err

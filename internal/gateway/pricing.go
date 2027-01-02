@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/heucuva/llmgw/internal/accounting"
 	"github.com/heucuva/llmgw/internal/codec"
 )
 
@@ -123,7 +124,7 @@ func (catalog pricingCatalog) read(source fs.FS) error {
 		}
 
 		policy := CostPolicy{Currency: prices.Currency, PerMillion: prices.PerMillion, LongContext: prices.LongContext}
-		if err := policy.validateCards(nil); err != nil {
+		if err := accounting.CostPolicy(policy).ValidateCards(nil); err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 

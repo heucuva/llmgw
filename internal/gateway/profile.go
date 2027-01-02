@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/heucuva/llmgw/internal/openai"
-	"github.com/heucuva/llmgw/internal/schedule"
 	"github.com/heucuva/llmgw/internal/units"
 )
 
@@ -22,18 +21,6 @@ const (
 	defaultCooldown         = units.Duration(15 * time.Minute)
 	defaultCooldownRequests = 1
 )
-
-type Settings struct {
-	Priority         *int             `json:"priority,omitempty"`
-	Cooldown         units.Duration   `json:"cooldown,omitempty"`
-	CooldownRequests *int             `json:"cooldown_requests,omitempty"`
-	Schedule         *schedule.Weekly `json:"schedule,omitempty"`
-	ReasoningEffort  string           `json:"reasoning_effort,omitempty"`
-	ContextTokens    units.Count      `json:"context_tokens,omitempty"`
-	MaxInputTokens   units.Count      `json:"max_input_tokens,omitempty"`
-	MaxOutputTokens  units.Count      `json:"max_output_tokens,omitempty"`
-	Specialties      []string         `json:"specialties,omitzero"`
-}
 
 type Model struct {
 	Target
@@ -55,54 +42,6 @@ type Model struct {
 	Settings
 
 	source *modelSource
-}
-
-type Member struct {
-	Model    string      `json:"model"`
-	Capacity units.Slots `json:"capacity,omitempty"`
-	Disabled bool        `json:"disabled,omitempty"`
-	Settings
-}
-
-type PoolConfig struct {
-	Name               string            `json:"name"`
-	Classifications    []Workload        `json:"classifications"`
-	Priority           int               `json:"priority,omitempty"`
-	Strategy           string            `json:"strategy,omitempty"`
-	Capacity           units.Slots       `json:"capacity,omitempty"`
-	Disabled           bool              `json:"disabled,omitempty"`
-	ReasoningEffortMap map[string]string `json:"reasoning_effort_map,omitempty"`
-	Defaults           Settings          `json:"defaults,omitzero"`
-	Members            []Member          `json:"members,omitempty"`
-}
-
-func (settings Settings) cooldownLimit() int {
-	if settings.CooldownRequests != nil {
-		return *settings.CooldownRequests
-	}
-
-	return defaultCooldownRequests
-}
-
-func (settings Settings) explicit() map[string]any {
-	var cooldown *units.Duration
-	var requests *int
-	if settings.Cooldown != 0 {
-		cooldown = &settings.Cooldown
-		requests = new(settings.cooldownLimit())
-	}
-
-	return map[string]any{
-		"priority":          settings.Priority,
-		"cooldown":          cooldown,
-		"cooldown_requests": requests,
-		"schedule":          settings.Schedule,
-		"reasoning_effort":  settings.ReasoningEffort,
-		"context_tokens":    settings.ContextTokens,
-		"max_input_tokens":  settings.MaxInputTokens,
-		"max_output_tokens": settings.MaxOutputTokens,
-		"specialties":       settings.Specialties,
-	}
 }
 
 func (policy PlannerPolicy) explicit() any {
@@ -159,6 +98,11 @@ func (config Config) fileSettings() any {
 	config.Watchdog = config.Watchdog.withDefaults()
 	config.Runtime = config.Runtime.WithDefaults()
 	config.Costs = config.Costs.withDefaults()
+	if config.Operations != nil {
+		policy := *config.Operations
+		policy.Vault = policy.Vault.WithDefaults()
+		config.Operations = &policy
+	}
 	config.PlannerCache = config.PlannerCache.WithDefaults()
 	config.Router, config.Workflows = config.workflowDefaults()
 	if config.Admin != nil {
@@ -329,105 +273,6 @@ func (config Config) yamlOverrides() Config {
 	return config
 }
 
-func (settings *Settings) apply(overrides Settings) {
-	if overrides.Priority != nil {
-		settings.Priority = overrides.Priority
-	}
-
-	if overrides.Schedule != nil {
-		settings.Schedule = overrides.Schedule
-	}
-
-	if overrides.Cooldown != 0 {
-		settings.Cooldown = overrides.Cooldown
-		settings.CooldownRequests = overrides.CooldownRequests
-	}
-
-	if overrides.ReasoningEffort != "" {
-		settings.ReasoningEffort = overrides.ReasoningEffort
-	}
-
-	if overrides.ContextTokens != 0 {
-		settings.ContextTokens = overrides.ContextTokens
-	}
-
-	if overrides.MaxInputTokens != 0 {
-		settings.MaxInputTokens = overrides.MaxInputTokens
-	}
-
-	if overrides.MaxOutputTokens != 0 {
-		settings.MaxOutputTokens = overrides.MaxOutputTokens
-	}
-
-	if overrides.Specialties != nil {
-		settings.Specialties = overrides.Specialties
-	}
-}
-
-func (group PoolConfig) endpoint(model Model, member Member) Endpoint {
-	settings := group.Defaults
-	settings.apply(model.Settings)
-	settings.apply(member.Settings)
-	worker := Endpoint{
-		Target:                  model.Target,
-		Name:                    model.Name,
-		Remote:                  model.Remote,
-		APIs:                    model.APIs,
-		Disabled:                group.Disabled || model.Disabled || member.Disabled,
-		Capacity:                model.Capacity,
-		Workloads:               group.Classifications,
-		Vision:                  model.Vision,
-		ReasoningEfforts:        model.ReasoningEfforts,
-		FixedReasoningEffort:    model.FixedReasoningEffort,
-		ChatToolReasoningEffort: model.ChatToolReasoningEffort,
-		DisableChatTools:        model.DisableChatTools,
-		ReasoningEffort:         settings.ReasoningEffort,
-		ContextTokens:           settings.ContextTokens,
-		MaxInputTokens:          settings.MaxInputTokens,
-		MaxOutputTokens:         settings.MaxOutputTokens,
-		TokenCounter:            cmp.Or(model.TokenCounter, openai.ProviderCount),
-		Exceptional:             group.Name == exceptionalPool,
-		Specialties:             settings.Specialties,
-		Cooldown:                settings.Cooldown,
-		CooldownRequests:        settings.CooldownRequests,
-		Schedule:                settings.Schedule,
-		Pool:                    group.Name,
-		effortMap:               group.ReasoningEffortMap,
-		planningAPI:             model.PlanningAPI,
-	}
-	if worker.planningAPI == "" {
-		worker.planningAPI = ChatAPI
-		if !slices.Contains(model.APIs, ChatAPI) {
-			worker.planningAPI = ResponsesAPI
-		}
-	}
-
-	if settings.Priority != nil {
-		worker.Priority = *settings.Priority
-	}
-
-	if member.Capacity != 0 && member.Capacity != units.UnlimitedSlots {
-		worker.Capacity = member.Capacity
-	}
-
-	if (group.Name == classifierPool || group.Name == exceptionalPool) && slices.Contains(worker.APIs, ChatAPI) {
-		worker.APIs = []string{ChatAPI}
-	}
-
-	switch group.Name {
-	case classifierPool:
-		worker.planningAPI = ChatAPI
-		worker.Vision = false
-		worker.ReasoningEfforts = nil
-		worker.FixedReasoningEffort = ""
-		worker.DisableChatTools = false
-	case plannerPool:
-		worker.Specialties = nil
-	}
-
-	return worker
-}
-
 func (config *Config) Pool(name string) *PoolConfig {
 	for index := range config.Pools {
 		if config.Pools[index].Name == name {
@@ -582,96 +427,6 @@ func (config Config) mixedProfile() error {
 	return nil
 }
 
-func (settings Settings) validate(specialties map[string]bool) error {
-	if (settings.Priority != nil && *settings.Priority < 0) || settings.Cooldown < 0 || settings.ContextTokens < 0 || settings.MaxInputTokens < 0 || settings.MaxOutputTokens < 0 {
-		return errors.New("priority, cooldown and token limits cannot be negative")
-	}
-
-	if settings.CooldownRequests != nil && (settings.Cooldown == 0 || *settings.CooldownRequests < 1) {
-		return errors.New("cooldown_requests must be positive and requires a cooldown at the same level")
-	}
-
-	if !settings.Schedule.Valid() {
-		return errors.New("invalid schedule")
-	}
-
-	if settings.ReasoningEffort != "" && !validEffort(settings.ReasoningEffort) {
-		return fmt.Errorf("invalid reasoning effort %q", settings.ReasoningEffort)
-	}
-
-	for index, name := range settings.Specialties {
-		if slices.Contains(settings.Specialties[:index], name) || !specialties[name] {
-			return fmt.Errorf("invalid or duplicate specialty %q", name)
-		}
-	}
-
-	return nil
-}
-
-func (group PoolConfig) validate(policy ClassificationPolicy, labels []Workload, specialties map[string]bool, compactor bool) error {
-	if !routeName.MatchString(group.Name) || group.Priority < 0 || group.Capacity < 0 {
-		return fmt.Errorf("invalid pool name, priority or capacity for %q", group.Name)
-	}
-
-	switch group.Strategy {
-	case "", priorityStrategy, roundRobinStrategy:
-	case fastestStrategy:
-		if group.Name == classifierPool || group.Name == plannerPool || group.Name == exceptionalPool {
-			return errors.New("fastest requires an ordinary answer pool")
-		}
-	case specializationStrategy:
-		if group.Name != exceptionalPool {
-			return errors.New("specialization requires the exceptional pool")
-		}
-	default:
-		return fmt.Errorf("unknown pool strategy %q", group.Strategy)
-	}
-
-	if err := group.Defaults.validate(specialties); err != nil {
-		return fmt.Errorf("pool %q defaults: %w", group.Name, err)
-	}
-
-	for input, output := range group.ReasoningEffortMap {
-		if (input != "default" && !validEffort(input)) || !validEffort(output) {
-			return fmt.Errorf("pool %q: invalid reasoning_effort_map entry %q: %q", group.Name, input, output)
-		}
-	}
-
-	if group.Name == plannerPool {
-		if len(group.Classifications) != 0 {
-			return errors.New("planner pool cannot accept ordinary classifications")
-		}
-
-		return nil
-	}
-
-	if group.Name == classifierPool {
-		if len(group.ReasoningEffortMap) > 0 {
-			return errors.New("classification pool cannot map reasoning effort")
-		}
-
-		if !slices.Equal(group.Classifications, []Workload{Classification}) {
-			return errors.New("classification pool must be dedicated to classification")
-		}
-
-		return nil
-	}
-
-	builtin := group.Name == string(Simple) || group.Name == string(Standard) || group.Name == string(Complex)
-	dedicated := !builtin && group.Classifications != nil
-	if len(group.Classifications) == 0 && !dedicated && group.Name != exceptionalPool && group.Name != policy.RetryPool && !compactor {
-		return fmt.Errorf("pool %q has no classifications", group.Name)
-	}
-
-	for index, name := range group.Classifications {
-		if (!slices.Contains(labels, name) && !policy.Labels[name].Disabled) || slices.Contains(group.Classifications[:index], name) {
-			return fmt.Errorf("pool %q: unknown or duplicate classification %q", group.Name, name)
-		}
-	}
-
-	return nil
-}
-
 func (config Config) validatePools(port string) error {
 	if err := config.Watchdog.validate(); err != nil {
 		return fmt.Errorf("reasoning_watchdog: %w", err)
@@ -697,7 +452,7 @@ func (config Config) validatePools(port string) error {
 	}
 
 	for index, rule := range stages.Category {
-		if rules.category == nil || !slices.Contains(rules.category.choices, rule.Then) {
+		if rules.Category == nil || !slices.Contains(rules.Category.Choices, rule.Then) {
 			return fmt.Errorf("rules.category[%d]: unknown or disabled category %q",
 				index,
 				rule.Then)
@@ -705,7 +460,7 @@ func (config Config) validatePools(port string) error {
 	}
 
 	for _, rule := range stages.PromotedLabel {
-		if !slices.Contains(rules.labels, rule.Then) && !config.Classification.Labels[rule.Then].Disabled {
+		if !slices.Contains(rules.Labels, rule.Then) && !config.Classification.Labels[rule.Then].Disabled {
 			return fmt.Errorf("rules.promoted_label: unknown classification %q", rule.Then)
 		}
 	}
@@ -774,7 +529,7 @@ func (config Config) validatePools(port string) error {
 
 		groups[group.Name] = true
 		compactor := slices.Contains(config.Planner.Compaction.SpecialistEscalation.Pools, group.Name)
-		if err := group.validate(config.Classification, rules.labels, specialties, compactor); err != nil {
+		if err := group.validate(config.Classification, rules.Labels, specialties, compactor); err != nil {
 			return err
 		}
 
@@ -873,7 +628,7 @@ func (config Config) validatePools(port string) error {
 		}
 		for _, step := range definition.Steps {
 			for category, pool := range step.CategoryPools {
-				if category != "*" && (rules.category == nil || !slices.Contains(rules.category.choices, category)) {
+				if category != "*" && (rules.Category == nil || !slices.Contains(rules.Category.Choices, category)) {
 					return fmt.Errorf("workflows.%s step %s: unknown or disabled category %q", name, step.Name, category)
 				}
 
@@ -917,13 +672,13 @@ func (config Config) validatePools(port string) error {
 	}
 
 	for role, label := range config.Planner.RoleRoutes {
-		if !slices.Contains(rules.labels, label) || !availableRoutes[label] {
+		if !slices.Contains(rules.Labels, label) || !availableRoutes[label] {
 			return fmt.Errorf("planner.role_routes: role %q requires an enabled ordinary pool for %q", role, label)
 		}
 	}
 
 	for label := range config.Planner.Workflows {
-		if label != Simple && label != Standard && label != Complex && !slices.Contains(rules.labels, label) {
+		if label != Simple && label != Standard && label != Complex && !slices.Contains(rules.Labels, label) {
 			return fmt.Errorf("planner.workflows: unknown classification %q", label)
 		}
 	}

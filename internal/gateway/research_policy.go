@@ -5,12 +5,20 @@ import (
 	"fmt"
 	"math"
 	"net"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/heucuva/llmgw/internal/research"
 	"github.com/heucuva/llmgw/internal/units"
+)
+
+type (
+	ResearchSource    = research.Source
+	WebResearchPolicy = research.WebPolicy
+	ReportPolicy      = research.ReportPolicy
+	ResearchGrant     = research.Grant
+	SearchProvider    = research.SearchProvider
 )
 
 type ResearchPolicy struct {
@@ -36,54 +44,18 @@ func (policy ResearchPolicy) validate(access *ListenerAccess) error {
 	}
 
 	for name, source := range policy.Sources {
-		if !routeName.MatchString(name) || len(source.Users) == 0 || !source.validURL() {
+		if !routeName.MatchString(name) || len(source.Users) == 0 || !source.ValidURL() {
 			return errors.New("research.sources requires valid names, users and fixed HTTPS pages without credentials, query or fragment")
 		}
 
 		for index, username := range source.Users {
-			if slices.Contains(source.Users[:index], username) || !slices.Contains(access.Users[username], scopeResearchRead) {
+			if slices.Contains(source.Users[:index], username) || !slices.Contains(access.grantedScopes(username), scopeResearchRead) {
 				return fmt.Errorf("research.sources.%s requires distinct listener users with research:read", name)
 			}
 		}
 	}
 
 	return nil
-}
-
-type WebResearchPolicy struct {
-	Users        map[string]ResearchGrant  `json:"users"`
-	Providers    map[string]SearchProvider `json:"providers,omitempty"`
-	MaxResults   int                       `json:"max_results"`
-	MaxRedirects int                       `json:"max_redirects"`
-	Reports      *ReportPolicy             `json:"reports,omitempty"`
-}
-
-type ResearchGrant struct {
-	Hosts     []string `json:"hosts,omitempty"`
-	Public    bool     `json:"public,omitempty"`
-	Providers []string `json:"providers,omitempty"`
-}
-
-type SearchProvider struct {
-	Kind       string   `json:"kind"`
-	Endpoint   string   `json:"endpoint"`
-	KeyEnv     string   `json:"key_env,omitempty"`
-	Model      string   `json:"model,omitempty"`
-	USDPerCall *float64 `json:"usd_per_call,omitempty"`
-}
-
-type ReportPolicy struct {
-	MaxJobs     int            `json:"max_jobs"`
-	MaxSources  int            `json:"max_sources"`
-	MaxFollow   int            `json:"max_follow"`
-	MaxBytes    units.ByteSize `json:"max_bytes"`
-	Timeout     units.Duration `json:"timeout"`
-	Retention   units.Duration `json:"retention"`
-	ModelTokens int            `json:"model_tokens,omitempty"`
-}
-
-func (p SearchProvider) native() bool {
-	return p.Kind == "openai" || p.Kind == "anthropic"
 }
 
 func (c Config) validateWebResearch() error {
@@ -108,8 +80,8 @@ func (c Config) validateWebResearch() error {
 		u := oauthURL(provider.Endpoint, port)
 		if !routeName.MatchString(name) || u == nil || !slices.Contains([]string{"searxng", "brave", "tavily", "exa", "parallel", "firecrawl", "openai", "anthropic"}, provider.Kind) ||
 			(provider.Kind != "searxng" || provider.KeyEnv != "") && !providerKeyName.MatchString(provider.KeyEnv) ||
-			provider.native() != (provider.Model != "") || strings.TrimSpace(provider.Model) != provider.Model ||
-			!net.ParseIP(u.Hostname()).IsLoopback() && (!c.AllowRemote || !(ResearchSource{URL: provider.Endpoint}).validURL()) {
+			provider.Native() != (provider.Model != "") || strings.TrimSpace(provider.Model) != provider.Model ||
+			!net.ParseIP(u.Hostname()).IsLoopback() && (!c.AllowRemote || !(ResearchSource{URL: provider.Endpoint}).ValidURL()) {
 			return fmt.Errorf("research provider %q requires a supported kind, fixed HTTPS or numeric loopback endpoint, credentials and a model only for native search", name)
 		}
 
@@ -119,13 +91,13 @@ func (c Config) validateWebResearch() error {
 	}
 
 	for user, grant := range p.Users {
-		scopes := c.ListenerAccess.Users[user]
+		scopes := c.ListenerAccess.grantedScopes(user)
 		if !slices.Contains(scopes, scopeResearchWeb) || grant.Public && len(grant.Hosts) != 0 {
 			return errors.New("research.web users need research:web and either exact hosts or public access")
 		}
 
 		for _, host := range grant.Hosts {
-			if host != strings.ToLower(host) || !researchHost.MatchString(host) || !(ResearchSource{URL: "https://" + host}).validURL() {
+			if host != strings.ToLower(host) || !research.ValidHost(host) {
 				return errors.New("research hosts must be lower-case public DNS names")
 			}
 		}
@@ -138,14 +110,4 @@ func (c Config) validateWebResearch() error {
 	}
 
 	return nil
-}
-
-func (grant ResearchGrant) allows(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || len(raw) > 8192 || strings.ContainsAny(raw, "#\\") || u.User != nil || u.Scheme != "https" {
-		return false
-	}
-
-	u.RawQuery, u.ForceQuery = "", false
-	return (ResearchSource{URL: u.String()}).validURL() && (grant.Public || slices.Contains(grant.Hosts, strings.ToLower(u.Hostname())))
 }

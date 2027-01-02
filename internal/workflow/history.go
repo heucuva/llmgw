@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/gofrs/flock"
 	"github.com/heucuva/llmgw/internal/apikey"
@@ -20,14 +19,6 @@ import (
 type History struct {
 	dir string
 	box cipher.AEAD
-}
-
-type Summary struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	Directory string    `json:"directory"`
-	State     string    `json:"state"`
-	Started   time.Time `json:"started"`
 }
 
 func NewHistory(profile string, keys *apikey.Store) (*History, error) {

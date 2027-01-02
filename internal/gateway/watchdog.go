@@ -24,14 +24,6 @@ type ReasoningWatchdog struct {
 	Weights          *ReasoningWeights `json:"weights,omitempty"`
 }
 
-type ReasoningWeights struct {
-	Repetition float64 `json:"repetition"`
-	LowNovelty float64 `json:"low_novelty"`
-	Cycling    float64 `json:"cycling"`
-	Revision   float64 `json:"revision"`
-	Budget     float64 `json:"budget"`
-}
-
 func (policy ReasoningWatchdog) withDefaults() ReasoningWatchdog {
 	if policy.Models == nil {
 		policy.Models = []string{}

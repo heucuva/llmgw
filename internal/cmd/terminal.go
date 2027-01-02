@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -56,6 +57,44 @@ func (ui *terminalUI) read(ctx context.Context, prompt *terminalPrompt) (string,
 	}
 
 	return prompt.answer, err
+}
+
+func newConfirmationPrompt(mode, detail, action string) *terminalPrompt {
+	return newTerminalPrompt(mode, detail, setup.Prompt{
+		Title: action, Default: "no",
+		ChoiceButtons: []setup.Choice{
+			{Value: "no", Label: "No", Description: "Leave this unchanged and continue."},
+			{Value: "yes", Label: "Yes", Description: "Apply this change now."},
+		},
+	})
+}
+
+func (ui *terminalUI) confirm(ctx context.Context, mode, detail, action string, input *bufio.Scanner, out io.Writer) (bool, error) {
+	if ui != nil {
+		answer, err := ui.read(ctx, newConfirmationPrompt(mode, detail, action))
+		return answer == "yes", err
+	}
+
+	if _, err := fmt.Fprintf(out, "%s [y/N] ", cleanText(action)); err != nil {
+		return false, err
+	}
+
+	if !input.Scan() {
+		if err := input.Err(); err != nil {
+			return false, err
+		}
+
+		return false, io.EOF
+	}
+
+	switch strings.ToLower(strings.TrimSpace(input.Text())) {
+	case "yes", "y":
+		return true, nil
+	case "/cancel":
+		return false, io.EOF
+	default:
+		return false, nil
+	}
 }
 
 type terminalPrompt struct {
@@ -357,7 +396,12 @@ func (prompt *terminalPrompt) View() tea.View {
 	question := prompt.question
 	if prompt.submitted {
 		if len(prompt.commands) > 0 {
-			line := terminalAccent.Render("  > ") + cleanText(prompt.answer)
+			answer := cleanText(prompt.answer)
+			if !strings.HasPrefix(strings.TrimSpace(answer), "/") {
+				answer = renderMarkdown(answer, max(1, prompt.width-4))
+			}
+
+			line := terminalAccent.Render("  > ") + answer
 			return tea.NewView(ansi.Wrap(line, prompt.width, "") + "\n")
 		}
 
@@ -405,7 +449,7 @@ func (prompt *terminalPrompt) View() tea.View {
 		if prompt.selected >= 0 {
 			description = cleanText(choices[prompt.selected].Description)
 		} else if prompt.filter == "/cancel" {
-			description = "Enter to cancel setup."
+			description = "Enter to cancel."
 		}
 
 		fmt.Fprintln(&view, ansi.Wrap(description, prompt.width, ""))
@@ -419,7 +463,7 @@ func (prompt *terminalPrompt) View() tea.View {
 		hint := "Enter: accept   Esc: cancel"
 		switch {
 		case len(prompt.commands) > 0:
-			hint = "Enter: send   Alt+Enter: newline   /help: commands   /exit: quit"
+			hint = "Enter: send   Alt+Enter: newline   /read: reader   /help: commands   /exit: quit"
 			if matches := prompt.suggestions(); len(matches) > 0 {
 				index := prompt.selected % len(matches)
 				items := append(matches[index:], matches[:index]...)

@@ -23,22 +23,6 @@ type IdentitySender struct {
 	Device  string `json:"device,omitempty"`
 }
 
-type IdentityRegistration struct {
-	Sender  IdentitySender `json:"sender"`
-	User    string         `json:"user"`
-	Bridge  string         `json:"bridge"`
-	KeyName string         `json:"key_name"`
-	Profile string         `json:"profile"`
-}
-
-type IdentityBinding struct {
-	Account string `json:"account"`
-	Peer    string `json:"peer,omitempty"`
-	Thread  string `json:"thread,omitempty"`
-	Agent   string `json:"agent"`
-	Project string `json:"project,omitempty"`
-}
-
 func (p IdentityPolicy) validateBindings(config Config, permissions listenerPermissions) error {
 	seen := make(map[IdentitySender]bool)
 	for name, reg := range p.Registrations {

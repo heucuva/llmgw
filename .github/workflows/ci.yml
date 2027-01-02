@@ -1,6 +1,15 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      appliance:
+        description: Additional disposable Linux runner
+        type: choice
+        options: [none, wsl2, nix]
+        default: none
 
 permissions:
   contents: read
@@ -39,12 +48,102 @@ jobs:
           args: check
       - run: go vet -mod=readonly ./...
       - run: go build -mod=readonly ./...
+      - name: Require synthetic doctor contracts and full doctor statement coverage
+        shell: pwsh
+        run: |
+          $coverage = Join-Path $env:RUNNER_TEMP 'doctor.out'
+          go test -mod=readonly -count=1 -run '^Test(Doctor|WorkflowDoctor)' "-coverprofile=$coverage" ./internal/cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $blocks = @(Get-Content $coverage | Where-Object { $_ -match '/internal/cmd/doctor[^/]*\.go:' })
+          if (!$blocks.Count) { throw 'Missing doctor coverage' }
+          $missed = $blocks -match ' [1-9][0-9]* 0$'
+          if ($missed) { throw "Add synthetic doctor cases for:`n$($missed -join "`n")" }
       - name: Test with race detection
         if: runner.os == 'Linux'
         run: go test -mod=readonly -race ./...
       - name: Test Windows integration
         if: runner.os == 'Windows'
         run: go test -mod=readonly ./...
+
+  operations:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Use an unlinked temporary directory for macOS recovery tests
+        if: runner.os == 'macOS'
+        run: echo "TMPDIR=$(cd "$RUNNER_TEMP" && pwd -P)" >> "$GITHUB_ENV"
+      - name: Service, release, recovery, budgets and privacy scorecard
+        run: go test -mod=readonly -v ./build/release ./gateway ./internal/service ./internal/updates ./internal/recovery ./internal/migration ./internal/accounting ./internal/diagnostics ./internal/telemetry
+      - name: Mock provider, channel and recovery scorecard
+        run: go test -mod=readonly -v ./internal/gateway ./internal/cmd -run '^Test(OperationalBilling|ProviderStatement|IdentityWebhookReview|ShareApproval|WorkEventAndDelivery|WorkBackoffAndRestore|QuarantineInstance|RecoveryCoreRoundTrip|InertMigrationCLI|ExtensionLifecycle|ServiceRecipe)$'
+      - name: Managed host and small ARM smoke
+        if: runner.os == 'Linux'
+        run: |
+          CGO_ENABLED=0 go build -mod=readonly -o "$RUNNER_TEMP/llmgw" .
+          GOMEMLIMIT=128MiB bash deploy/smoke.sh "$RUNNER_TEMP/llmgw"
+      - name: Stage isolated container context
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          mkdir "$RUNNER_TEMP/image"
+          cp deploy/Containerfile /etc/ssl/certs/ca-certificates.crt "$RUNNER_TEMP/image"
+          cp "$RUNNER_TEMP/llmgw" "$RUNNER_TEMP/image/"
+          mkdir "$RUNNER_TEMP/profile"
+          "$RUNNER_TEMP/llmgw" --config "$RUNNER_TEMP/profile/config.yaml" setup --non-interactive --listen 127.0.0.1:18280
+          chmod 755 "$RUNNER_TEMP/profile"
+          chmod 644 "$RUNNER_TEMP/profile/config.yaml"
+      - name: Docker, Compose and Podman smoke
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          for engine in docker podman; do
+            "$engine" build -t llmgw:local -f "$RUNNER_TEMP/image/Containerfile" "$RUNNER_TEMP/image"
+            "$engine" run --rm --network none llmgw:local --version
+          done
+          export LLMGW_IMAGE=llmgw:local LLMGW_DATA="$RUNNER_TEMP/profile"
+          docker compose -f deploy/compose.yaml up -d
+          trap 'docker compose -f deploy/compose.yaml down' EXIT
+          timeout 30 bash -c 'until docker compose -f deploy/compose.yaml exec -T gateway /llmgw --config /data/config.yaml status --json --watch=0 >/dev/null; do sleep 1; done'
+          podman run --rm --network none --read-only -v "$LLMGW_DATA:/data:ro" llmgw:local service check /data/config.yaml
+      - name: Kubernetes in an isolated kind cluster
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          export KUBECONFIG="$RUNNER_TEMP/kind.yml"
+          kind create cluster --name llmgw --wait 120s
+          trap 'kind delete cluster --name llmgw' EXIT
+          kind load docker-image llmgw:local --name llmgw
+          kubectl create configmap smoke --from-file="$RUNNER_TEMP/profile/config.yaml"
+          kubectl kustomize deploy | kubectl patch --local -f - --type=json -o yaml \
+            -p='[{"op":"replace","path":"/spec/template/spec/volumes/0","value":{"name":"profile","configMap":{"name":"smoke"}}}]' | kubectl apply -f -
+          kubectl rollout status deployment/llmgw --timeout=90s
+          kubectl exec deployment/llmgw -- /llmgw --config /data/config.yaml status --json --watch=0
+
+  appliance:
+    if: github.event_name == 'workflow_dispatch' && inputs.appliance != 'none' && github.ref_name == github.event.repository.default_branch
+    runs-on: [self-hosted, linux, "${{ inputs.appliance }}"]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify the selected host and test a disposable package
+        run: |
+          CGO_ENABLED=0 go build -mod=readonly -o "$RUNNER_TEMP/llmgw" .
+          binary="$RUNNER_TEMP/llmgw"
+          if [[ "${{ inputs.appliance }}" == nix ]]; then
+            digest=$(sha256sum "$binary" | cut -d' ' -f1)
+            result=$(nix-build deploy/default.nix --no-out-link --argstr binary "$binary" --argstr sha256 "$digest")
+            binary="$result/bin/llmgw"
+          else
+            grep -qi microsoft /proc/sys/kernel/osrelease
+          fi
+          bash deploy/smoke.sh "$binary"
+          go test -mod=readonly ./internal/service ./internal/updates ./gateway
 
   console:
     runs-on: ubuntu-latest
@@ -66,7 +165,7 @@ jobs:
           git diff --exit-code --stat HEAD -- assets
 
   release:
-    needs: [go, console]
+    needs: [go, console, operations]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
     runs-on: ubuntu-latest
     permissions:

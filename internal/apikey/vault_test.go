@@ -666,6 +666,39 @@ func TestSlots(t *testing.T) {
 	}
 }
 
+func TestProbeKeyRotation(t *testing.T) {
+	config := testConfig(t)
+	if err := config.Init(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := config.Open(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var replacement []byte
+	err = store.WithProbeKey("health", func(token []byte) {
+		entry, err := store.Authenticate(string(token))
+		if err != nil || entry.ID == "" {
+			t.Fatal("probe key was not active", err)
+		}
+
+		replacement, err = store.IssueFor(entry.Username, entry.Name, 0, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer clear(replacement)
+	if entry, err := store.Authenticate(string(replacement)); err != nil || entry.ID == "" {
+		t.Fatal("probe cleanup removed a replacement credential", err)
+	}
+}
+
 func TestKeyLifecycle(t *testing.T) {
 	config := testConfig(t)
 	if err := config.Init(nil); err != nil {

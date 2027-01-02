@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/heucuva/llmgw/internal/accounting"
 	"github.com/heucuva/llmgw/internal/apikey"
 )
 
@@ -111,13 +112,13 @@ func (h *Handler) serveMedia(out http.ResponseWriter, req *http.Request) {
 		writeError(out, 504, "media operation interrupted")
 	case errors.Is(err, errMediaType):
 		writeError(out, 422, err.Error())
-	case errors.Is(err, errMediaBusy):
+	case errors.Is(err, errMediaBusy), errors.Is(err, accounting.ErrBudget):
 		writeError(out, 429, err.Error())
 	case errors.Is(err, errMediaLimit):
 		writeError(out, 413, err.Error())
 	case errors.Is(err, errMediaDenied):
 		writeError(out, 403, err.Error())
-	case errors.Is(err, errMediaTool):
+	case errors.Is(err, errMediaTool), errors.Is(err, errLedgerUnavailable):
 		writeError(out, 503, err.Error())
 	case errors.Is(err, errMediaProvider):
 		writeError(out, 502, err.Error())
@@ -298,6 +299,13 @@ func (h *Handler) mediaAction(ctx context.Context, out http.ResponseWriter, entr
 		client, err := pool.client(endpoint, int64(p.MaxFileBytes))
 		if err != nil {
 			return nil, err
+		}
+		if h.operations != nil {
+			finish, err := h.operations.media(entry.Username, in.Pool, pool.Model, &charge)
+			if err != nil {
+				return nil, err
+			}
+			defer finish()
 		}
 		if action == "realtime" {
 			charge, err = h.realtime(ctx, out, entry, in, client, source.Info.Duration)

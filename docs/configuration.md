@@ -7,6 +7,73 @@ that can handle a workload. A **member** connects a registration to a pool
 and can override settings just for that pool. Register the same model once
 and reuse its name in several pools to share capacity across them.
 
+## Operational accounting and telemetry
+
+Both sections are optional and absent by default. Merge only what you need.
+Use distinct, absolute, protected file paths. Initialize the store with
+`llmgw diagnostics init PROFILE` before starting the gateway. For scripted
+setup, `--operations` and `--telemetry` each accept the corresponding JSON
+object or `null` to remove it.
+
+```yaml
+costs:
+  enabled: true
+  currency: USD
+operations:
+  vault:
+    vault: D:\LLMGW\private\operations.vault
+    unlock_file: D:\LLMGW\private\operations.unlock
+  retention_days: 90
+  reserve_per_attempt: 0.25
+  limits:
+    - window: day
+      user: alice
+      attempts: 200
+      alert_percent: 80
+    - window: month
+      provider: named-account
+      spend: 100
+      alert_percent: 80
+telemetry:
+  prometheus: 127.0.0.1:9109
+  otlp: https://collector.example
+  trace_percent: 5
+```
+
+- `retention_days` is required (1-365, at least 31 for monthly limits).
+  Expired receipts disappear from reports and are discarded on the next
+  successful write. The encrypted v1 state is capped at 32 MiB; a full or
+  unavailable ledger blocks new reservations. Keep enough space for peaks.
+  A monthly report only includes retained receipts.
+- Windows start at UTC midnight on the current day or first day of the
+  month. Every matching rule applies. Omit either selector for all values.
+  `user` matches the listener username (`@local` for unnamed traffic);
+  `provider` matches the provider account, otherwise the worker registration,
+  or the media pool for media requests. `attempts` counts upstream attempts,
+  including classification and retries, not end-user requests.
+- Set a positive `attempts`, `spend` or both per rule. `alert_percent` is
+  1-100 (zero or omitted means 100). `spend` requires `costs.enabled` and
+  a positive `reserve_per_attempt` no larger than that limit. Use the
+  [cost estimate](#cost-estimates) currency and rates. Each admission adds
+  the full reserve before sending. Measured prices replace the hold;
+  missing or partially priced usage retains the unaccounted balance.
+  Interrupted calls retain their hold. Choose a reserve covering the largest
+  allowed attempt: a measured charge can exceed it. This is **not** a cap on
+  the provider invoice. Media estimates are in USD only.
+- `prometheus` binds a separate numeric loopback socket. Scrape `GET /metrics`
+  with that exact Host, not from a browser. `otlp` is an HTTPS origin or
+  numeric-loopback HTTP origin without credentials, path, query or fragment.
+  Metrics go to `/v1/metrics`; `trace_percent` (0-100, default zero) samples
+  anonymous attempts for `/v1/traces`. No OTLP setting means no export.
+  The 64-event queue drops observations rather than waiting for a collector;
+  requests time out after three seconds. Shutdown does not flush the queue.
+  Configure retention on the collector separately.
+
+Restart after changing either section, or prices while accounting is enabled.
+Removing the policy stops further recording but does not delete data. The
+ledger currency is fixed; use a separately initialized vault for a new
+currency. See [private reports and repairs](operations.md#diagnostics-and-usage).
+
 ## Paired control and daily clients
 
 Both are optional. Merge this example into an existing [encrypted sessions

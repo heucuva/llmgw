@@ -40,13 +40,6 @@ type Config struct {
 	MaxPending              int            `json:"max_pending,omitempty"`
 }
 
-type Provider struct {
-	Issuer    string   `json:"issuer"`
-	ClientID  string   `json:"client_id"`
-	SecretEnv string   `json:"client_secret_env,omitempty"`
-	Subjects  []string `json:"subjects"`
-}
-
 func (config Config) WithDefaults() Config {
 	const (
 		sessionTTL   = 30 * time.Minute

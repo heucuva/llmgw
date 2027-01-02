@@ -5,14 +5,15 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
-	"strings"
-	"unicode/utf8"
 
 	"github.com/heucuva/llmgw/internal/codec"
 	"github.com/heucuva/llmgw/internal/decision"
-	"github.com/heucuva/llmgw/internal/units"
+	"github.com/heucuva/llmgw/internal/routing"
+)
+
+type (
+	ClassifierLimits = routing.Limits
 )
 
 //go:embed rules.yaml
@@ -51,7 +52,7 @@ func (rules RuleSet) withDefaults() RuleSet {
 	primary := defaultRuleSet.Classify[len(defaultRuleSet.Classify)-1].Then
 	for index := range classify {
 		limits := &classify[index].Then
-		limits.SampleSeparator = cmp.Or(limits.SampleSeparator, sampleSeparator)
+		limits.SampleSeparator = cmp.Or(limits.SampleSeparator, routing.SampleSeparator)
 		limits.WatchNPU = cmp.Or(limits.WatchNPU, primary.WatchNPU)
 		limits.NPURetries = cmp.Or(limits.NPURetries, primary.NPURetries)
 	}
@@ -84,139 +85,6 @@ func stageRules[Action any](configured, defaults []decision.Rule[Action]) []deci
 	}
 
 	return configured
-}
-
-type RoutePreference struct {
-	Workflow string   `json:"workflow,omitempty"`
-	Prefer   []string `json:"prefer,omitempty"`
-}
-
-func (route RoutePreference) validate() error {
-	if route.Workflow == "" && len(route.Prefer) == 0 {
-		return errors.New("expected a workflow or preferred workers")
-	}
-
-	if route.Workflow != "" && !routeName.MatchString(route.Workflow) {
-		return fmt.Errorf("invalid planner workflow %q", route.Workflow)
-	}
-
-	for index, name := range route.Prefer {
-		if strings.TrimSpace(name) == "" || slices.Contains(route.Prefer[:index], name) {
-			return fmt.Errorf("blank or duplicate preferred worker %q", name)
-		}
-	}
-
-	return nil
-}
-
-type Promotion struct {
-	Promote       string       `json:"promote,omitempty"`
-	Skip          bool         `json:"skip,omitempty"`
-	DeduplicateBy string       `json:"deduplicate_by,omitempty"`
-	Judge         *JudgePolicy `json:"judge,omitempty"`
-}
-
-type JudgePolicy struct {
-	Prompt     string         `json:"prompt"`
-	Ordinary   string         `json:"ordinary"`
-	Specialist string         `json:"specialist"`
-	Examples   []JudgeExample `json:"examples"`
-}
-
-type JudgeExample struct {
-	Task   string `json:"task"`
-	Solver string `json:"solver"`
-}
-
-func (action Promotion) validate() error {
-	if action.Skip {
-		if action.Promote != "" || action.DeduplicateBy != "" || action.Judge != nil {
-			return errors.New("skip cannot be combined with a promotion")
-		}
-
-		return nil
-	}
-
-	if !routeName.MatchString(action.Promote) {
-		return errors.New("promote requires a reason name")
-	}
-
-	if action.DeduplicateBy != "" && action.DeduplicateBy != "task" && action.DeduplicateBy != "answer" {
-		return errors.New("deduplicate_by must be task or answer")
-	}
-
-	judge := action.Judge
-	if judge == nil {
-		return nil
-	}
-
-	if strings.TrimSpace(judge.Prompt) == "" || judge.Ordinary == judge.Specialist ||
-		!routeName.MatchString(judge.Ordinary) || !routeName.MatchString(judge.Specialist) {
-		return errors.New("judge requires a prompt and distinct ordinary and specialist names")
-	}
-
-	for _, example := range judge.Examples {
-		if strings.TrimSpace(example.Task) == "" || (example.Solver != judge.Ordinary && example.Solver != judge.Specialist) {
-			return errors.New("judge examples require a task and one of the configured solvers")
-		}
-	}
-
-	return nil
-}
-
-type QueueLimits struct {
-	MaxWaiters     int            `json:"max_waiters"`
-	Timeout        units.Duration `json:"timeout"`
-	WaitInactive   bool           `json:"wait_inactive"`
-	InitialBackoff units.Duration `json:"initial_backoff,omitempty"`
-	MaxBackoff     units.Duration `json:"max_backoff,omitempty"`
-	BackoffFactor  int            `json:"backoff_factor,omitempty"`
-}
-
-type ClassifierLimits struct {
-	Timeout          units.Duration `json:"timeout"`
-	SampleRunes      units.Count    `json:"sample_runes"`
-	SampleSeparator  string         `json:"sample_separator,omitempty"`
-	Temperature      float64        `json:"temperature"`
-	MaxTokens        units.Count    `json:"max_tokens"`
-	MaxResponseBytes units.ByteSize `json:"max_response_bytes"`
-	WatchNPU         *bool          `json:"watch_npu,omitempty"`
-	NPURetries       *int           `json:"npu_retries,omitempty"`
-	EffortOrder      []string       `json:"effort_order,omitempty"`
-}
-
-func (limits ClassifierLimits) validate() error {
-	if limits.Timeout <= 0 {
-		return errors.New("expected a positive timeout")
-	}
-
-	if int(limits.SampleRunes) < utf8.RuneCountInString(cmp.Or(limits.SampleSeparator, sampleSeparator))+2 {
-		return errors.New("sample_runes must fit both ends of the sample")
-	}
-
-	if math.IsNaN(limits.Temperature) || limits.Temperature < 0 || limits.Temperature > 2 {
-		return errors.New("temperature must be between 0 and 2")
-	}
-
-	if limits.MaxTokens <= 0 || limits.MaxResponseBytes <= 0 {
-		return errors.New("expected positive max_tokens and max_response_bytes")
-	}
-
-	if limits.MaxResponseBytes >= math.MaxInt {
-		return errors.New("max_response_bytes is too large")
-	}
-
-	if limits.NPURetries != nil && *limits.NPURetries < 0 {
-		return errors.New("npu_retries cannot be negative")
-	}
-
-	for index, effort := range limits.EffortOrder {
-		if !validEffort(effort) || slices.Contains(limits.EffortOrder[:index], effort) {
-			return fmt.Errorf("invalid or duplicate effort %q", effort)
-		}
-	}
-
-	return nil
 }
 
 type requestFacts struct {
@@ -305,7 +173,7 @@ func (rules RuleSet) compile() (ruleEngine, error) {
 		return engine, err
 	}
 
-	if err := engine.classify.Compile("classify", rules.Classify, true, ClassifierLimits.validate); err != nil {
+	if err := engine.classify.Compile("classify", rules.Classify, true, ClassifierLimits.Validate); err != nil {
 		return engine, err
 	}
 

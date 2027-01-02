@@ -76,7 +76,7 @@ func (f *codingFixture) op(action string, in CodingRequest, want int) CodingView
 
 func (f *codingFixture) startSession(name string) string {
 	f.t.Helper()
-	v := f.op("new", CodingRequest{CodingTarget: CodingTarget{name, "project"}}, 200)
+	v := f.op("new", CodingRequest{CodingTarget: CodingTarget{Runtime: name, Workspace: "project"}}, 200)
 	if v.ID == "" || v.Billing != "cli-managed" {
 		f.t.Fatal("missing local session or billing attribution")
 	}
@@ -110,7 +110,7 @@ func TestCodingLifecycle(t *testing.T) {
 	stop := f.start()
 	id := f.startSession("acp")
 	f.request(f.bob, "POST", "/v1/coding/get", string(planJSON(CodingRequest{ID: id})), "", 404)
-	f.op("new", CodingRequest{CodingTarget: CodingTarget{"bob", "project"}}, 403)
+	f.op("new", CodingRequest{CodingTarget: CodingTarget{Runtime: "bob", Workspace: "project"}}, 403)
 	task := f.send(id, "permission")
 	v := f.wait(id, "permission")
 	f.op("decide", CodingRequest{ID: id, Task: task, Review: "stale", Approved: true}, 412)
@@ -257,7 +257,7 @@ func TestCodingCatalog(t *testing.T) {
 	}
 	f.start()
 	for _, name := range []string{"acp", "codex", "claude"} {
-		in := CodingRequest{CodingTarget: CodingTarget{name, "project"}}
+		in := CodingRequest{CodingTarget: CodingTarget{Runtime: name, Workspace: "project"}}
 		data, _ := f.request(f.alice, "POST", "/v1/coding/catalog", string(planJSON(in)), "", 200)
 		var catalog struct{ Sessions []codingCandidate }
 		if json.Unmarshal([]byte(data), &catalog) != nil || len(catalog.Sessions) != 1 || strings.Contains(data, "native-secret") || strings.Contains(data, id) || strings.Contains(data, "not visible") {
@@ -282,7 +282,7 @@ func TestCodingRetainedBinding(t *testing.T) {
 	f := newCodingFixture(t)
 	f.p.MaxSessions = 1
 	stop := f.start()
-	selection := CodingRequest{CodingTarget: CodingTarget{"acp", "project"}}
+	selection := CodingRequest{CodingTarget: CodingTarget{Runtime: "acp", Workspace: "project"}}
 	catalog := func() []codingCandidate {
 		data, _ := f.request(f.alice, "POST", "/v1/coding/catalog", string(planJSON(selection)), "", 200)
 		var result struct{ Sessions []codingCandidate }

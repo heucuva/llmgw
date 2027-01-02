@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/heucuva/llmgw/internal/research"
 )
 
 type researchFinding struct {
@@ -58,14 +60,14 @@ func (h *Handler) collectEvidence(run *reportFlight, in researchInput, grant Res
 			return
 		}
 		if len(page.Text) > remaining {
-			page.Text = researchClip(page.Text, remaining)
+			page.Text = research.Clip(page.Text, remaining)
 			page.Truncated = true
 		}
 		remaining -= len(page.Text)
 		if page.Truncated {
 			report.Gaps = append(report.Gaps, fmt.Sprintf("Source %d truncated.", len(report.Sources)+1))
 		}
-		page.links = nil
+		page.Links = nil
 		report.Sources = append(report.Sources, page)
 		seen[page.URL] = true
 	}
@@ -101,8 +103,8 @@ func (h *Handler) collectEvidence(run *reportFlight, in researchInput, grant Res
 
 		page.Name = name
 		if !follow && in.Follow > 0 && len(links) < 64 {
-			page.links = page.links[:min(len(page.links), 64-len(links))]
-			links = append(links, page.links...)
+			page.Links = page.Links[:min(len(page.Links), 64-len(links))]
+			links = append(links, page.Links...)
 		}
 		add(*page)
 		seen[address] = true
@@ -150,7 +152,7 @@ func (h *Handler) collectEvidence(run *reportFlight, in researchInput, grant Res
 			}
 
 			attempted[raw] = true
-			if !grant.allows(raw) {
+			if !grant.Allows(raw) {
 				if !slices.Contains(report.Gaps, "Links outside the fetch grant were skipped.") {
 					report.Gaps = append(report.Gaps, "Links outside the fetch grant were skipped.")
 				}
@@ -194,7 +196,7 @@ func (r *researchReport) compare(question string) {
 	for i, page := range r.Sources {
 		best, score := "", 0
 		for _, sentence := range passageBoundary.Split(page.Text, -1) {
-			sentence = researchClip(strings.TrimSpace(sentence), 768)
+			sentence = research.Clip(strings.TrimSpace(sentence), 768)
 			n := 0
 			for _, word := range evidenceWords(sentence) {
 				if terms[word] {

@@ -29,6 +29,8 @@ func Execute(ctx context.Context) error {
 }
 
 type app struct {
+	ready           func()
+	supervised      bool
 	path            string
 	reuseOllamaOnly bool
 	chat            *conversation
@@ -82,6 +84,7 @@ func (application *app) root() *cobra.Command {
 		},
 	}
 	root.PersistentFlags().StringVarP(&application.path, "config", "c", "", "JSON or YAML configuration file (default: user config directory/llmgw/config.yaml; also finds config.yml and config.json)")
+	root.PersistentFlags().String("env-file", "", "Read fallback model provider credentials from a local file (doctor, serve, cli, models and workflows)")
 	root.PersistentFlags().String("admin-key-file", "", "Private RSA PEM or generated admin key file for local administration")
 	root.PersistentFlags().Bool("admin-browser", false, "Authorize this command with an enrolled passkey or OpenID Connect in a browser")
 	root.MarkFlagsMutuallyExclusive("admin-key-file", "admin-browser")
@@ -89,6 +92,7 @@ func (application *app) root() *cobra.Command {
 	root.PersistentFlags().Bool("provider-passphrase", false, "Prompt for the separate provider vault passphrase, or add a recovery slot during providers init")
 	root.PersistentFlags().Bool("assistant-passphrase", false, "Prompt for the assistant data vault passphrase, or add a recovery slot during assistant init")
 	root.AddCommand(adminCommand())
+	root.AddCommand(serviceCommand(), updateCommand(), migrationCommand())
 	root.AddCommand(extensionsCommand(), skillsCommand(), browserCommand(), recoveryCommand(), diagnosticsCommand())
 	root.AddCommand(application.models(), application.providers(), application.assistant())
 	root.AddCommand(webChatCommand())

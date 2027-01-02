@@ -24,6 +24,7 @@ archives:
     files:
       - README.md
       - docs/*.md
+      - deploy/*
       - internal/gateway/rules.yaml
       - src: internal/gateway/pricing/*.json
         dst: pricing
@@ -37,6 +38,18 @@ archives:
       - src: build/out/go-notices.txt
         strip_parent: true
       - '{{ if and (eq .Os "windows") (eq .Arch "amd64") }}install-ollama.ps1{{ end }}'
+
+nfpms:
+  - package_name: llmgw
+    maintainer: llmgw contributors
+    description: Local-first LLM gateway and per-profile service manager
+    bindir: /usr/bin
+    formats: [deb, rpm]
+    contents:
+      - src: docs/operations.md
+        dst: /usr/share/doc/llmgw/operations.md
+      - src: build/out/go-notices.txt
+        dst: /usr/share/doc/llmgw/go-notices.txt
 
 checksum:
   name_template: checksums.txt

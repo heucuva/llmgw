@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/heucuva/llmgw/internal/codec"
+	"github.com/heucuva/llmgw/internal/routing"
 )
 
 var (
@@ -67,23 +68,16 @@ func promptReformat(prompt string) string {
 }
 
 type promptMessages struct {
-	QuotaMessage      string          `json:"quota_message"`
-	ProbePrompt       string          `json:"probe_prompt"`
-	ProbeToolPrompt   string          `json:"probe_tool_prompt"`
-	ProbeSchemaPrompt string          `json:"probe_schema_prompt"`
-	ReadMatches       string          `json:"read_matches"`
-	Router            WorkflowRouting `json:"router"`
-	Classification    struct {
-		ClassificationPolicy
-		FallbackDescriptions map[Workload]string `json:"fallback_descriptions"`
-		Examples             []struct {
-			Task string   `json:"task"`
-			Work Workload `json:"workload"`
-		} `json:"examples"`
-	} `json:"classification"`
-	Planner  PlannerPolicy     `json:"planner"`
-	Watchdog ReasoningWatchdog `json:"reasoning_watchdog"`
-	ReadLoop ReadLoopPolicy    `json:"read_loop"`
+	QuotaMessage      string            `json:"quota_message"`
+	ProbePrompt       string            `json:"probe_prompt"`
+	ProbeToolPrompt   string            `json:"probe_tool_prompt"`
+	ProbeSchemaPrompt string            `json:"probe_schema_prompt"`
+	ReadMatches       string            `json:"read_matches"`
+	Router            WorkflowRouting   `json:"router"`
+	Classification    routing.Defaults  `json:"classification"`
+	Planner           PlannerPolicy     `json:"planner"`
+	Watchdog          ReasoningWatchdog `json:"reasoning_watchdog"`
+	ReadLoop          ReadLoopPolicy    `json:"read_loop"`
 }
 
 func loadMessages() promptMessages {
@@ -97,5 +91,7 @@ func loadMessages() promptMessages {
 		panic(err)
 	}
 
+	messages.Classification.Prompt = defaultClassifierPrompt
+	messages.Classification.CategoryPrompt = defaultCategoryPrompt
 	return messages
 }

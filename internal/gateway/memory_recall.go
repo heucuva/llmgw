@@ -27,7 +27,7 @@ func (selection memorySelection) filter() NoteOrganization {
 }
 
 func (selection memorySelection) validate(query string) error {
-	if !selection.filter().validFilter() || memorySecret(query) || strings.TrimSpace(query) == "" ||
+	if !selection.filter().ValidFilter() || memorySecret(query) || strings.TrimSpace(query) == "" ||
 		selection.Mode != "keyword" && selection.Mode != "vector" && selection.Mode != "hybrid" ||
 		selection.Mode == "keyword" && len(strings.FieldsFunc(query, noteSeparator)) == 0 {
 		return errMemoryInput
@@ -90,7 +90,7 @@ func (index sessionIndex) noteCandidates(owner, username, agent string, selectio
 
 		note := stored.Note
 		if note.Draft || !note.Recall || note.FactID != "" || note.Agent != "" && note.Agent != agent ||
-			!selection.filter().matches(note.NoteOrganization) || memorySecret(note.Text) {
+			!selection.filter().Matches(note.NoteOrganization) || memorySecret(note.Text) {
 			continue
 		}
 

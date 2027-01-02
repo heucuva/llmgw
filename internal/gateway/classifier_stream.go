@@ -43,12 +43,6 @@ func classifierGenerationError(data []byte) error {
 	return errClassifierGeneration
 }
 
-type decisionSchema struct {
-	format  string
-	field   string
-	choices []string
-}
-
 type decisionPrefix struct {
 	field  string
 	labels []string

@@ -8,6 +8,7 @@ import (
 	"embed"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"io"
 	"net/http"
 	"path/filepath"
@@ -36,6 +37,7 @@ type Console struct {
 	timing       gateway.Runtime
 	actions      chan Action
 	host         string
+	entryAlias   string
 	digest       [sha256.Size]byte
 	login        *adminauth.Login
 	profile      string
@@ -51,6 +53,7 @@ type Console struct {
 	api          http.ServeMux
 	workflows    *workflowControl
 	wizard       *SetupWizard
+	doctor       http.Handler
 }
 
 func New(host, path string, handler *gateway.Handler, store *apikey.Store, config *apikey.Config, lifetime func(string) (time.Duration, error)) (*Console, string) {
@@ -68,6 +71,12 @@ func newConsole(host, path string, handler *gateway.Handler, store *apikey.Store
 		keys: store, keyConfig: config, lifetime: lifetime, actions: make(chan Action, 1),
 		state: "running", timing: gateway.Runtime{}.WithDefaults(),
 	}
+	if port, ok := strings.CutPrefix(host, "localhost:"); ok {
+		console.entryAlias = "127.0.0.1:" + port
+	} else if port, ok := strings.CutPrefix(host, "127.0.0.1:"); ok {
+		console.entryAlias = "localhost:" + port
+	}
+
 	if handler == nil {
 		console.state = "stopped"
 	} else {
@@ -172,33 +181,55 @@ func (console *Console) runtime() gateway.Runtime {
 
 func (console *Console) control(action Action) http.HandlerFunc {
 	return func(out http.ResponseWriter, req *http.Request) {
-		console.controlMu.Lock()
-		defer console.controlMu.Unlock()
-		allowed := console.state == "running" && action != Start || (console.state == "stopped" || console.state == "failed") && action == Start
-		if !allowed {
-			http.Error(out, "Gateway state changed; refresh before retrying", http.StatusConflict)
+		if err := console.request(action); err != nil {
+			http.Error(out, err.Error(), http.StatusConflict)
 			return
 		}
 
-		if action != Stop && console.CheckRestart != nil {
-			if err := console.CheckRestart(); err != nil {
-				http.Error(out, err.Error(), http.StatusConflict)
-				return
-			}
-		}
-
-		switch action {
-		case Start:
-			console.state = "starting"
-		case Stop:
-			console.state = "stopping"
-		case Restart:
-			console.state = "restarting"
-		}
-
-		console.actions <- action
 		out.WriteHeader(http.StatusAccepted)
 	}
+}
+
+// RequestStart is for the local serve supervisor, not the inference listener.
+func (console *Console) RequestStart(restart bool) error {
+	console.bindings.RLock()
+	defer console.bindings.RUnlock()
+	if console.SetupOnly {
+		return errors.New("finish setup and relaunch serve")
+	}
+
+	if restart {
+		return console.request(Restart)
+	}
+
+	return console.request(Start)
+}
+
+func (console *Console) request(action Action) error {
+	console.controlMu.Lock()
+	defer console.controlMu.Unlock()
+	allowed := console.state == "running" && action != Start || (console.state == "stopped" || console.state == "failed") && action == Start
+	if !allowed {
+		return errors.New("Gateway state changed; refresh before retrying")
+	}
+
+	if action != Stop && console.CheckRestart != nil {
+		if err := console.CheckRestart(); err != nil {
+			return err
+		}
+	}
+
+	switch action {
+	case Start:
+		console.state = "starting"
+	case Stop:
+		console.state = "stopping"
+	case Restart:
+		console.state = "restarting"
+	}
+
+	console.actions <- action
+	return nil
 }
 
 func (console *Console) ServeHTTP(out http.ResponseWriter, req *http.Request) {
@@ -214,8 +245,22 @@ func (console *Console) ServeHTTP(out http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if req.Host != console.host || (origin != "" && origin != "http://"+console.host) || req.Header.Get("Sec-Fetch-Site") == "cross-site" {
+	// Keep passkeys, login callbacks and API calls on a single browser origin.
+	local := (origin == "" || origin == "http://"+req.Host) && req.Header.Get("Sec-Fetch-Site") != "cross-site"
+	if local && console.entryAlias != "" && req.Host == console.entryAlias &&
+		(req.Method == http.MethodGet || req.Method == http.MethodHead) &&
+		(req.URL.Path == "/" || req.URL.Path == "/index.html") {
+		http.Redirect(out, req, "http://"+console.host+"/", http.StatusTemporaryRedirect)
+		return
+	}
+
+	if req.Host != console.host || !local {
 		http.Error(out, "Use the local console address", http.StatusForbidden)
+		return
+	}
+
+	if console.doctor != nil {
+		console.serveDoctor(out, req)
 		return
 	}
 

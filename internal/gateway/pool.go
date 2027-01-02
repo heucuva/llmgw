@@ -12,17 +12,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/heucuva/llmgw/internal/routing"
 	"github.com/heucuva/llmgw/internal/schedule"
 	"github.com/heucuva/llmgw/internal/units"
 )
 
-type Workload string
+type Workload = routing.Workload
 
 const (
-	Classification Workload = "classification"
-	Simple         Workload = "simple"
-	Standard       Workload = "standard"
-	Complex        Workload = "complex"
+	Classification = routing.Classification
+	Simple         = routing.Simple
+	Standard       = routing.Standard
+	Complex        = routing.Complex
 )
 
 var (

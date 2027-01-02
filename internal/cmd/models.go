@@ -33,6 +33,10 @@ func (application *app) models() *cobra.Command {
 				return err
 			}
 
+			if err := bindEnvironment(cmd, &config); err != nil {
+				return err
+			}
+
 			encoder := json.NewEncoder(cmd.OutOrStdout())
 			encoder.SetIndent("", "  ")
 			if inventory {

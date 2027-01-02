@@ -55,29 +55,6 @@ type WorkPolicy struct {
 	Webhooks    map[string]WorkWebhook `json:"webhooks,omitempty"`
 }
 
-type WorkLane struct {
-	Model          string   `json:"model"`
-	Agents         []string `json:"agents"`
-	Parallel       int      `json:"parallel"`
-	Capacity       int      `json:"capacity"`
-	InputTokens    int64    `json:"input_tokens"`
-	OutputTokens   int64    `json:"output_tokens"`
-	MicrosPerToken int64    `json:"micros_per_token"`
-}
-
-type WorkSource struct {
-	Kind    string   `json:"kind"`
-	Users   []string `json:"users"`
-	Bridge  string   `json:"bridge,omitempty"`
-	KeyName string   `json:"key_name,omitempty"`
-}
-
-type WorkWebhook struct {
-	URL    string   `json:"url"`
-	KeyEnv string   `json:"key_env"`
-	Users  []string `json:"users"`
-}
-
 func (config Config) localChatModel(name string) bool {
 	model := config.Model(name)
 	if model == nil || model.Disabled || model.Remote || model.NPU != nil || model.Protocol != "" || model.Account != "" ||
@@ -140,7 +117,7 @@ func (config Config) validateWork() error {
 				return errWorkInput
 			}
 		case "gmail", "imap", "mcp", "webhook":
-			if !apikey.ValidName(source.KeyName) || !slices.Contains(config.ListenerAccess.Users[source.Bridge], scopeWorkEvents) {
+			if !apikey.ValidName(source.KeyName) || !slices.Contains(config.ListenerAccess.grantedScopes(source.Bridge), scopeWorkEvents) {
 				return errors.New("each work source requires a named bridge key with work:events")
 			}
 		default:

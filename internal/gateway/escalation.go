@@ -71,7 +71,7 @@ func (workers *pool) evaluateEscalation(ctx context.Context, classifier Endpoint
 	}
 
 	needs.escalation = action.Promote
-	if slices.Contains(workers.rules.labels, label) {
+	if slices.Contains(workers.rules.Labels, label) {
 		needs.promotedLabel = label
 	}
 
@@ -104,7 +104,7 @@ func (needs *requirements) scopedDigest(data []byte) [sha256.Size]byte {
 func (needs *requirements) inspectEscalation(raw json.RawMessage, text string, limits ClassifierLimits) (routingFacts, string) {
 	task := userRequest(text)
 	needs.taskID = needs.scopedDigest([]byte(task))
-	facts := routingFacts{Text: limits.sample(task)}
+	facts := routingFacts{Text: limits.Sample(task)}
 	facts.Runes = utf8.RuneCountInString(facts.Text)
 	var messages []openai.ChatMessage
 	if json.Unmarshal(raw, &messages) != nil || len(messages) == 0 {

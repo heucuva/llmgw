@@ -141,7 +141,7 @@ func (policy SessionPolicy) validate() error {
 			return errors.New("sessions.memory.evidence requires positive max_revisions and max_bytes within the assistant quota")
 		}
 
-		if err := memory.validate(policy.QuotaBytes); err != nil {
+		if err := memory.Validate(policy.QuotaBytes); err != nil {
 			return err
 		}
 	}

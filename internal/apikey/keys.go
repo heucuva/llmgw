@@ -54,15 +54,6 @@ func (entry Entry) Expired(now time.Time) bool {
 	return !entry.Expires.IsZero() && !now.Before(entry.Expires)
 }
 
-type Metadata struct {
-	Username string    `json:"username"`
-	Name     string    `json:"name"`
-	Created  time.Time `json:"created"`
-	Duration string    `json:"duration"`
-	Expires  time.Time `json:"expires,omitzero"`
-	Status   string    `json:"status"`
-}
-
 func (entry Entry) Metadata(now time.Time) Metadata {
 	const day = 24 * time.Hour
 	info := Metadata{
@@ -217,8 +208,17 @@ func (store *Store) Delete(name string) error {
 }
 
 func (store *Store) DeleteFor(username, name string) error {
+	return store.deleteFor(username, name, "")
+}
+
+func (store *Store) deleteFor(username, name, id string) error {
 	return store.records(true, func(rows *[]record) error {
 		index := find(*rows, username, name)
+		if id != "" && (index < 0 || (*rows)[index].ID != id) {
+			// A concurrent deletion or rotation already revoked this key.
+			return nil
+		}
+
 		if index < 0 {
 			return errors.New("API key not found")
 		}
@@ -234,6 +234,32 @@ func (store *Store) Issue(name string, lifetime time.Duration, rotate bool) ([]b
 }
 
 func (store *Store) IssueFor(username, name string, lifetime time.Duration, rotate bool) ([]byte, error) {
+	return store.issueFor(username, name, lifetime, rotate, rand.Text())
+}
+
+func (store *Store) WithProbeKey(username string, probe func([]byte)) (err error) {
+	const lifetime = time.Minute
+	if username == "" || probe == nil {
+		return errors.New("expected a named probe user and callback")
+	}
+
+	name, id := "doctor-probe-"+rand.Text(), rand.Text()
+	token, err := store.issueFor(username, name, lifetime, false, id)
+	if err != nil {
+		return errors.New("could not issue a temporary listener key")
+	}
+
+	defer func() {
+		clear(token)
+		if revokeErr := store.deleteFor(username, name, id); revokeErr != nil {
+			err = fmt.Errorf("could not revoke %s for %s; the key expires after one minute", name, username)
+		}
+	}()
+	probe(token)
+	return nil
+}
+
+func (store *Store) issueFor(username, name string, lifetime time.Duration, rotate bool, id string) ([]byte, error) {
 	if username != "" && !validName.MatchString(username) || !validName.MatchString(name) || lifetime < 0 {
 		return nil, errors.New("expected 1-64 character names (letters, digits, ., _, @, -; alphanumeric first) and nonnegative lifetime")
 	}
@@ -250,7 +276,7 @@ func (store *Store) IssueFor(username, name string, lifetime time.Duration, rota
 		}
 
 		now := time.Now().UTC()
-		entry := Entry{Username: username, Name: name, ID: rand.Text(), Created: now}
+		entry := Entry{Username: username, Name: name, ID: id, Created: now}
 		if lifetime > 0 {
 			entry.Expires = now.Add(lifetime)
 		}

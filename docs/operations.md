@@ -2,6 +2,373 @@
 
 [Home](../README.md) | [Status](#watch-routing-and-performance) | [Costs](#estimated-costs) | [Console](#local-web-console) | [Cache](#browse-cached-files) | [Reload](#reloading-profiles) | [Logs](#routing-logs) | [Troubleshooting](#troubleshooting)
 
+## Profile services
+
+Use one explicit absolute profile per service. Prepare it as the intended
+service user; initialize vaults before registration. Supply unlock files for
+the active listener, provider, assistant and operations stores. Run these
+commands with the installed executable, not a temporary copy:
+
+```powershell
+$p = 'D:\LLMGW\config.yaml'
+llmgw service check $p
+llmgw service install $p
+llmgw service start $p
+llmgw service status $p
+llmgw service restart $p
+llmgw service stop $p
+llmgw service uninstall $p
+```
+
+`check` validates profile, paths, required files and noninteractive policy,
+not the service identity's effective permissions, upstream health or actual
+unlock. A first start may precede owner-file creation. `install` registers,
+but does not start, a profile-path-derived service. `uninstall` removes its
+registration, not data. Moving a profile changes its service name; remove
+the old registration first.
+
+- Windows: use an elevated shell for SCM registration. Grant LocalService
+  read/execute on the binary, read on configuration and unlock files, and
+  modify on **only** designated state directories. The automatic service
+  attempts two restarts after failure. No personal environment is inherited.
+- Linux: `systemctl --user` installs and enables a user unit. Run as the
+  intended user with a session bus. Login-independent startup requires
+  separately administered lingering. macOS: use the logged-in GUI user;
+  `launchctl` loads a per-user LaunchAgent. Both restart on failure.
+- Allow the configured request timeout for graceful drain; set it below
+  the supervisor's stop deadline (the supplied recipes use five minutes).
+  Check [local health](#local-health-probes) separately. Web administration
+  is off in service mode. Run `service run PROFILE` directly only on Unix;
+  on Windows it is the SCM entry point.
+
+For embedding, import `github.com/heucuva/llmgw/gateway` and call
+`gateway.Serve(ctx, profilePath, logWriter, ready)`. It blocks until shutdown
+or error and uses the same profile and request path. Supply a short readiness
+callback after listener startup, or nil. Cancel the context to drain and wait
+for the return. Nil logging discards output. See [deployment recipes](build.md#deployment-recipes).
+
+### Signed updates
+
+Use a dedicated binary directory **separate from the profile**. Run updates
+from a trusted helper outside that directory, particularly on Windows.
+Do not manage a package-manager-owned executable with this command.
+Pass the same independently pinned key and channel on every invocation.
+
+```powershell
+$dir = 'D:\LLMGW\managed'
+$manifest = 'D:\Reviewed\release.json'
+$pin = @('--channel', 'stable', '--key', $publicKeyHex)
+llmgw update check $dir @pin --manifest $manifest
+$stage = llmgw update stage $dir @pin --manifest $manifest | ConvertFrom-Json
+$stage
+# Review the candidate, then choose install (first use) OR apply (upgrade).
+llmgw update install $dir @pin --revision $stage.revision
+llmgw update status $dir @pin
+```
+
+`check` reads only the local or HTTPS manifest; there is no polling.
+`stage` downloads sibling artifacts and verifies signatures, platform,
+size and SHA-256. Use `stable` or `preview`; keep distinct roots for
+different channels or keys. Only increasing signed sequences are admitted.
+If packages are included, pass `--publisher NAME=HEX` for each publisher
+on staging and subsequent operations. Use `DIRECTORY/REVISION` as the
+reviewed directory feed for [extension preview and upgrade](#extension-lifecycle).
+The binary switch never activates extensions. Review native executable
+pins separately and roll extensions back independently.
+
+Before `update apply DIRECTORY --revision REVISION`, back up the profile
+and stop every service using the binary. After switching, run preflight,
+start and verify readiness. `update rollback DIRECTORY` swaps to the
+previous verified release without lowering the sequence floor. If status
+shows `interrupted`, `update recover DIRECTORY` finishes the journaled
+transition. An unexpected binary or damaged stage requires manual review.
+After unregistering, `update uninstall DIRECTORY` removes only the managed
+executable. It retains pins, stages and the previous revision so `rollback`
+can reinstate it. All examples require the same pin arguments.
+
+## Diagnostics and usage
+
+Start with `llmgw doctor` (or `go run . doctor` from source). It checks
+the selected profile, access policy, storage dependencies, routing,
+workflow definitions, local backends and the loopback gateway. The report
+includes next steps and separate `PASS`, `WARN`, `FAIL`, `SUGG` and `SKIP`
+counts. A stopped gateway or
+a missing project directory is a warning, not a reason to stop checking.
+Failed checks return a nonzero exit status. Use `--config PATH` to choose
+a different profile. Persistent administrators must use local proof.
+
+```powershell
+llmgw doctor
+llmgw doctor --interactive
+llmgw doctor --web
+llmgw doctor --offline --json
+llmgw doctor --api-key-env LLMGW_MONITOR_KEY
+llmgw doctor --deep
+llmgw doctor --fix
+llmgw doctor --fix --suggestions
+```
+
+- By default the only network check is the local `/v1/models` endpoint
+  and its profile fingerprint. For authenticated liveness and readiness,
+  explicitly supply a [health:read key](#local-health-probes) with
+  `--api-key-env` or `--api-key-file`. `--offline` skips network checks.
+- `--deep` contacts eligible configured provider catalogs using the
+  registration's credentials and checks advertised model IDs. It never
+  sends a prompt or requests inference. Unsupported registrations and
+  OAuth accounts that could require refresh are skipped. Catalog access
+  is not proof of inference capability.
+- `--interactive` opens a full-screen report on a terminal. The command
+  line stays at the bottom after checks finish. Scroll with PgUp/PgDn.
+  Use Up/Down and Enter to choose a repair (**No** is selected initially).
+  Esc or `/cancel` cancels a prompt without undoing earlier approvals.
+  Exit with `/exit`, `/quit` or `/q`. With redirected streams, `TERM=dumb`
+  or machine output, doctor uses the previous one-pass text review instead
+  of opening a screen. Access setup and secret entry require the full
+  screen or browser doctor.
+- `--web`, `--interactive` and `--fix` offer to create a missing configured
+  workflow directory with an existing, unlinked local parent. `--dir`
+  overrides are never created.
+- Request logging (when it can be disabled) and optional telemetry are
+  suggestions, not warnings. They appear as `sugg` in JSON and count
+  toward `suggestions` only. Add `--suggestions` to `--fix`, `--interactive` or `--web`
+  to include them in that review. This still requires confirmation.
+- Stop profile writers before approving changes. Each approved profile edit
+  saves a private copy of the original bytes as `PROFILE.REVISION.bak`.
+  Restart the gateway to apply changes. Doctor does not restart services.
+- `--json` or `--output json` produces one local report on stdout;
+  prompts and project warnings go to stderr. `--output quiet` is for
+  exit status checks. Use the redacted bundle below for sharing, not the
+  local report, which can contain paths and registration names.
+
+### Browser doctor
+
+`llmgw doctor --web` opens the default browser on a temporary loopback
+port. No running gateway is needed for local checks or repairs. Complete
+any administrator prompt in the terminal, or supply `--admin-key-file`.
+Browser-based administrator approval (`--admin-browser`) is not supported here.
+The terminal prints a **private link** that grants access to this doctor
+session. Keep it private and use the full link to reconnect if the tab
+closes, reloads or does not open automatically.
+
+Doctor opens a WebChat conversation with local guidance. **Findings**
+opens a left overlay with the full report and issue/suggestion filters.
+Use **Close** or Escape to return without losing your draft or place in
+the conversation. Review and approve changes on the current inline card.
+Completed steps are read-only. Enter secrets only in masked fields, never
+in the message box.
+
+The composer starts in **Local commands** mode. Choose **Commands** or
+type `/help`, `/check --deep`, `/fix`, `/fix --suggestions`, `/env` or
+`/access`. Enter submits; Shift+Enter adds a line. `/chat` opts into
+model messages through a running gateway, which may incur charges.
+With [WebChat enabled](clients.md#webchat), enter a one-time WebChat
+code and select a saved conversation, or choose **Use session-only chat**.
+Without WebChat configured, `/chat` uses session-only chat directly.
+`/help` also works **inside chat**: it shows commands locally without
+leaving the conversation or sending a model request. Doctor does not
+append checks, repair cards or credentials to your questions. `/back` leaves chat,
+signs out of saved WebChat and resumes a pending repair. Reconnecting to
+doctor restores local history, not a saved WebChat sign-in.
+
+When doctor starts a **temporary gateway**, all clients using that gateway
+get built-in reference notes for relevant questions like "Tell me more about
+llmgw." These cover setup, model routing, diagnostics, permissions, WebChat
+and memory. They describe the product, not your installation. No memory
+vault is needed for those notes. A separately running `serve` is unchanged.
+
+For [private recall](sessions.md#doctor-gateway-recall), check **Use my notes**
+before sending a message in session-only or saved chat. In terminal doctor
+use `/notes QUESTION` inside `/chat`. This option requires an active-recall
+policy on the temporary gateway. It applies to one message, not the rest
+of the conversation. **Matching notes can go to a remote provider and the
+reply can quote them.**
+
+`--offline` disables deep checks and model chat, not local guidance.
+Use `--env-file PATH` to supply an existing provider file. Do not combine
+`--web` with `--interactive`, JSON or quiet output.
+
+Closing the tab does not shut down doctor. Choose **End session** or press
+Ctrl+C in the terminal to stop the local server.
+
+### Interactive doctor console
+
+`/issues` shows only warnings and failures. `/all` restores the full report,
+including suggestions. `/check` repeats the
+startup checks. `/check --deep` also checks provider catalogs for that run
+without sending inference requests. It cannot override `--offline`.
+`/fix` reviews available repairs. `/fix --suggestions` includes optional
+privacy changes for **one review** without changing later checks or `/fix`.
+`/log` shows actions, backup paths and next steps. `/help` lists commands.
+Restart doctor after editing the profile externally.
+
+The terminal and browser offer these independent access repairs when applicable:
+
+- **Listener permissions:** With listener authentication configured, choose
+  **Listener access** in the browser or type `/access` in the terminal.
+  Doctor also offers this during initial setup. Use a case-sensitive
+  username, not a key name or key value. In the browser, select or type
+  a username and check **Superuser** or choose individual roles, groups
+  and permissions. In the terminal, Tab cycles through existing usernames.
+  Enter opens the checklist. Type to filter, use Up/Down to move, Space to
+  toggle and Enter to review. Superuser is first and never selected by
+  default for a new user.
+
+  For quick entry, type `alice=*` at the username prompt. For several
+  users, enter `alice=*; bob=role:chat,group:staff; monitor=health:read`
+  or use **Enter multiple users manually** in the browser. Each entry replaces
+  that user's assignments; `bob=-` clears them. Other users and policy
+  settings are preserved. When enabling the policy for the first time,
+  **unlisted users and unassigned keys lose access after restart.**
+
+  Review the resulting [permissions](security.md#listener-permissions)
+  before confirming the backup and save. **Superuser includes future
+  listener permissions**, not separate administrator access. Doctor does
+  not create keys or remove limits, profiles or other dependencies to
+  make a change valid. Restart the gateway to apply approved edits.
+- **Inference limits:** Enter one request count and window, such as
+  `60/1m` or `100/30s`. Review the affected usernames and backup before
+  saving. Each user has a separate allowance, shared by that user's keys.
+  Doctor includes users with effective chat or embedding access and no
+  user or profile limit. It preserves existing limits and profiles.
+  Restart the gateway to apply the change.
+- **Administrator:** To replace ephemeral administration, review the
+  new paths under `PROFILE.admin` beside the profile. Doctor creates a
+  separate vault, unlock file and private `admin.key`, then verifies the
+  saved key against the reopened vault before updating the profile.
+  Protect these files. Future local administration needs the key, for
+  example `llmgw doctor --interactive --admin-key-file "PROFILE.admin/admin.key"`.
+  Doctor keeps the exact `--admin-key-file` option visible after enrollment
+  and prints it in the terminal when you exit. Use `admin.key`, **not**
+  `admin.unlock` (which unlocks the vault) or a listener key. For the
+  default Windows profile, run
+  `llmgw doctor --web --admin-key-file "$env:APPDATA\llmgw\config.yaml.admin\admin.key"`.
+  Doctor does not display the key contents or automatically use the file.
+- **Gateway:** After an authentication response, enter an existing
+  `health:read` listener key in the masked field, or select **Generate
+  temporary key** (F2 or `/generate` in the terminal). Generation requires
+  a listener vault with an unlock file. Doctor uses only a dedicated
+  `health:read` username. If none exists, review the proposed new username
+  and backup before saving. Review the restart to activate the new grant.
+  No existing permissions are broadened.
+
+  Doctor remembers the generation choice for this session. Each check
+  issues a fresh key for `/livez` and `/readyz`, then revokes it, including
+  on a failed probe. The key expires after one minute if cleanup is
+  interrupted. Neither generated nor manually entered health keys are
+  used for chat or provider requests.
+
+  If `/livez` or `/readyz` returns 404, doctor checks whether any user has
+  effective `health:read` access. If not, review adding a dedicated user.
+  Otherwise, review activation of the existing grant by restarting the
+  gateway. If the listener refuses the connection, doctor offers to start
+  it instead. Check the displayed listener and profile before approving:
+  restarts apply all saved changes and may interrupt active work.
+
+  - **Restart gateway** or **Start via console** (`/serve` at the terminal
+    prompt): enter the private one-use doctor code printed by the running
+    `serve`, `serve --web`, or stopped `serve --console-only` process. The
+    code authorizes only that start or restart, not chat or administration.
+    Keep the terminal output private. The separate loopback control verifies
+    the operation, profile path, listener and saved configuration. A new
+    code is issued when the gateway changes state. This reuses the running
+    binary and environment; changes to console administration still require
+    relaunching `serve`.
+  - **Restart service** or **Start service** (`/service`): run doctor from
+    the installed executable with permission to manage the matching native
+    service. Doctor does not install services or stop arbitrary processes.
+  - **Start for this session** (`/temporary` in terminal doctor): available
+    at the top of doctor when there is no verified gateway. No separate
+    `serve` process, restart code or service installation is needed. Review
+    the prompt to run the full gateway on the configured loopback port.
+    If that port is busy or another server answers without verifying the
+    gateway, doctor offers a free `127.0.0.1` port instead. Confirm this
+    separately. Checks and chat use the displayed temporary address, without
+    changing the saved profile or stopping the other process. The gateway
+    stops on **End session**, `/exit` or terminal cancellation.
+    It uses the normal access policy, vaults,
+    configured workers and provider credentials. Active vaults need file
+    unlock. Local clients can connect and incur charges. Paired control,
+    discovery, the management console and standalone WebChat stay off.
+    Use `/chat` with a chat-capable listener key. Browser doctor can
+    also use configured saved WebChat through its own private listener:
+    request the code at the displayed primary address and enter it in
+    doctor, not at the standalone URL printed by `llmgw webchat`. Closing
+    the tab does not stop the temporary gateway. A separate `serve` process
+    or installed service stays running when doctor exits.
+
+  Doctor checks the listener after activation. For a newly added user, enter
+  or generate that user's key. For older or unverified gateways, restart
+  manually and choose **Retry health checks** (Yes in the terminal). This
+  only probes the listener. Each retry shows its result in the guided panel
+  and session activity. **Review repairs** or `/fix` revisits skipped steps.
+
+`/chat` opts into model chat through the **running** local gateway. Chat
+can incur inference charges and follows that gateway's routing policy.
+Use a listener key with inference permission; a health-only key cannot
+send messages. Doctor asks for a masked listener key when required and
+not supplied by flag. `/back` returns to local commands. The report,
+repair answers and masked fields are never added to chat history.
+`--offline` disables chat and provider probes.
+
+Both doctor interfaces render Markdown in your messages and model replies,
+not in repair prompts. In terminal chat, long replies open in a full-screen
+reader. Type `/read` to reopen the latest reply, page with PgUp/PgDn and
+use End to see numbered link references. Press `q` or Esc to return to
+chat without ending doctor.
+
+### Temporary provider credentials
+
+Doctor groups missing model and account `key_env` names. During review
+or with `/env`, approve the offer to use `.env` beside the selected profile.
+This **plaintext** file is a temporary alternative to a provider vault.
+Enter each missing value once in the masked prompt, or choose **Skip**
+in the browser (press Enter in the terminal).
+Confirm before saving. Existing assignments and comments are preserved;
+only missing names are added. A shared name covers all its models.
+
+Doctor uses the values for this session only. It cannot change a running
+gateway's credentials. Explicitly select the file on future runs, e.g.:
+
+```powershell
+$envFile = Join-Path $env:APPDATA 'llmgw\.env'
+llmgw doctor --env-file $envFile
+llmgw serve --env-file $envFile
+```
+
+The loader accepts literal `NAME=value` lines, optional quotes and `#`
+comments. There is no shell expansion. Nonempty process variables take
+priority. File values are scoped to configured model provider keys, not
+the shell, listener keys or child tools. Keep the file private, outside
+version control, and remove it when it is no longer needed.
+
+### Offline diagnostics
+
+`diagnostics doctor PROFILE` checks policy and local dependencies, with a
+nonzero exit on gaps or errors. `diagnostics bundle PROFILE` emits the same
+redacted JSON for support, including counts and manual checks, not raw
+registrations, paths or logs. Neither contacts a provider. Use service
+status and authenticated health probes to check the running instance.
+
+Preview `diagnostics repair PROFILE`; stop writers before applying with
+`--apply REVISION`. Safe changes disable optional telemetry and request
+logging where compatible. Local admin proof is required. Restore the exact
+`PROFILE.REVISION.bak` copy with the gateway stopped to undo the change.
+Review secrets, service policy, running jobs and held sends manually.
+
+After [configuring accounting](configuration.md#operational-accounting-and-telemetry),
+run `diagnostics init PROFILE` once with local admin proof. Keep the generated
+unlock file separate. `diagnostics usage PROFILE` returns UTC day/month
+totals, held costs and zero-based indices of rules at threshold. Add
+`--detail` **only locally** for monthly breakdowns and retained attempts
+and sharing decisions. For durable execution receipts correlate the
+`X-LLMGW-Run` response header, workflow run ID or work item ID with `run`.
+Approval receipts use the approval ID and do not consume an attempt.
+`status`, `/v1/status` and the dashboard show aggregate information, not
+the private receipts. The gateway cannot re-send a completed request to
+fix a failed settlement; check the unavailable indicator and outstanding
+holds before retrying manually. [Estimated costs](#estimated-costs) are
+separate from provider statements, which require their own read grants.
+
 ## Control deployment
 
 Keep the primary API, WebChat and administrator console local. Only expose
@@ -458,8 +825,13 @@ require a fresh `serve`. Update `-c` if the file extension changed.
 Open the address printed at startup and use the configured
 [administration sign-in](security.md#administration-sign-in). Use `--web-port 0` for an
 automatically assigned port. The console binds only to `127.0.0.1` and is off
-by default. In ephemeral mode the URL defaults to `http://127.0.0.1:8081/`.
-Each `serve` process prints one temporary key granting full administration.
+by default. At the default port, either `http://localhost:8081/` or
+`http://127.0.0.1:8081/` opens the console. The browser redirects to the
+printed address on the same port: `localhost` for persistent administrator
+sign-in, `127.0.0.1` for ephemeral sign-in.
+
+In ephemeral mode, each `serve` process prints one temporary key granting
+full administration.
 Keep the terminal and redirected stderr private. The key is never written to
 the API vault or profile. Ctrl+C exits the process and invalidates it.
 
@@ -783,8 +1155,9 @@ Use a restricted, single-line file (at most 4 KiB, optional LF or CRLF).
 Do not use a vault unlock file or an admin key as the archive passphrase.
 
 The archive contains the original JSON or YAML profile, configured listener,
-provider, assistant and administrator vaults, listener owner records, assistant
-state and configured admin public key, passkeys and console settings.
+provider, assistant, operations and administrator vaults, listener owner
+records, assistant and operations state and configured admin public key,
+passkeys and console settings.
 The profile limit is 4 MiB; the combined core file limit is 64 MiB. Processing
 is in memory and requires more RAM than the input size. Owner records are
 required when both listener and assistant vaults are configured. An unused
@@ -825,7 +1198,7 @@ continue using the original profile, not the recovered copy.
 Before using the copy:
 
 1. Supply each separately retained unlock file at its new configured
-   location (`listener.unlock`, `assistant.unlock`, `provider.unlock` or
+   location (`listener.unlock`, `assistant.unlock`, `provider.unlock`, `operations.unlock` or
    `admin.unlock`) or point the corresponding `unlock_file` at a protected
    copy. For passphrase-only vaults, keep using the original passphrases.
 2. Review the restored profile. Only core paths are remapped. Model and
@@ -840,6 +1213,75 @@ Before using the copy:
 
 If interrupted during apply, inspect the incomplete directory and choose a
 fresh destination. The command never merges with an existing installation.
+
+## Instance recovery
+
+Use the [core backup precautions](#create-a-backup), then opt into a locked
+instance archive. Select at most one absolute directory per class; omit
+any class you do not want. Use a curated export, not your home directory.
+
+```powershell
+llmgw recovery backup D:\LLMGW\config.yaml D:\Backups\instance.enc --instance `
+  --workspace D:\Export\workspace --history D:\LLMGW\config.yaml.runs `
+  --artifact D:\Export\results
+llmgw recovery copy D:\Backups\instance.enc E:\Managed
+llmgw recovery prune E:\Managed --keep 7
+```
+
+Instance v2 adds up to 4,096 regular files and 64 MiB combined to the
+64 MiB core (192 MiB sealed archive bound). Links, hidden components,
+protected key extensions and configured secrets are rejected; run-history
+lock files are skipped. Inspect other documents for embedded secrets.
+Encrypted workflow `.run` files are distinct from executable definitions.
+The assistant state includes work history and stored results.
+
+`copy SOURCE DESTINATION` accepts a local archive or explicit HTTPS GET
+object and an existing absolute directory or HTTPS PUT object. At most
+one side can be remote. PUT requests use `If-None-Match: *` and verify
+with GET. No redirects, URL credentials or query tokens. Use a protected
+mount or a trusted endpoint with independently configured access controls.
+Only authenticated instance ciphertext is transferred. Mounted names are
+`SHA256.llmgw`. `prune` checks managed copies with the same passphrase;
+review its proposed removals, then repeat with `--apply REVISION`. It keeps
+at least one newest verified file by modification time. Do not run other
+writers during pruning. Use remote storage policy for HTTPS retention.
+
+Preview and apply `recovery restore` as above. A whole-instance restore
+writes `profile.locked`, **not** a usable config. Resources land in
+`recovered/workspace`, `recovered/history` and `recovered/artifact`, never
+the old paths. Bring the original unlock files to the new directory
+independently. Use `--passphrase` for a listener prompt and the corresponding
+provider, assistant and administrator options if needed.
+
+```powershell
+$review = llmgw recovery release D:\Recovery\isolated | ConvertFrom-Json
+$review
+llmgw recovery release D:\Recovery\isolated --apply $review.revision
+```
+
+Release verifies local administration and unlocks, validates assistant
+indexes, holds pending work, pauses recurrence, invalidates approval gates
+and removes device and sender links. Uncertain sends are not replayed.
+It publishes a minimal loopback `config.json` with relocated stores, existing
+session read access and accounting. It does not start anything. The full
+relocated settings stay in `profile.locked` for manual reference. Reconfigure
+models, integrations, workspaces, cache, grants and telemetry deliberately;
+do not copy the locked settings wholesale. Rebuild disposable caches locally.
+Keep the original intact for rollback.
+
+### Inert migration
+
+Run `llmgw migrate FORMAT EXPORT NEW-STAGE --kind KIND [--against PROFILE]`
+on an explicit UTF-8 export up to 16 MiB. Use `openclaw`, `claude`, `codex`
+or `hermes` with `json` or `jsonl` for user/assistant messages (including
+Claude chat messages and Codex response items). OpenClaw also maps agent IDs,
+primary model and provider model IDs. Use `memory` or `skill` for one
+reviewed text or Markdown document. Inspect mapped counts, unsupported
+items, conflicts and reauthorization categories. Conflicting names are
+omitted. Repeat with `--apply REVISION` and a separate passphrase to produce
+an encrypted v1 record set. `--passphrase-file` is supported. Treat text
+as untrusted; staging neither executes content nor imports authentication
+fields, binds an owner, enables accounts or activates tools or jobs.
 
 ## Local health probes
 

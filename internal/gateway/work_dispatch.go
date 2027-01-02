@@ -434,7 +434,12 @@ func (handler *Handler) generateWork(ctx context.Context, flight *workFlight, co
 
 	start := time.Now()
 	var usage *tokenUsage
-	defer func() { workers.stats.generation(worker.Name, worker.Pool, start, usage) }()
+	ctx = context.WithValue(ctx, operationRun{}, item.ID)
+	attempt, err := workers.stats.reserveAttempt(ctx, worker, item.Entry.Username)
+	if err != nil {
+		return workOutcome{state: workHeld, alert: "budget exhausted or unavailable"}
+	}
+	defer func() { workers.stats.finishAttempt(attempt, worker, start, usage) }()
 	unknown := workOutcome{state: workInterrupted, alert: "uncertain provider outcome; not replayed", usage: -1}
 	response, err := worker.post(ctx, ChatAPI, payload)
 	if err != nil {

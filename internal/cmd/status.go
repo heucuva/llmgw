@@ -230,6 +230,10 @@ func writeStatus(out io.Writer, status gateway.Status) error {
 	if status.Costs != nil {
 		fmt.Fprintln(out, costSummary(status.Costs))
 	}
+	if ops := status.Operations; ops != nil {
+		fmt.Fprintf(out, "UTC month: %d attempts | %.6f %s estimated | %.6f held | %d budget alerts | ledger unavailable: %t\n",
+			ops.Month.Calls, ops.Month.Estimated, ops.Currency, ops.Month.Held, len(ops.Alerts), ops.Unavailable)
+	}
 
 	fmt.Fprintf(out, "Capacity: %d busy responses | %d planner recoveries\n",
 		status.GatewayBusy,

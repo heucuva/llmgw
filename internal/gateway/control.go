@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,17 +43,6 @@ type ControlPolicy struct {
 	NodeModels     map[string]NodeRoute `json:"node_models,omitempty"`
 }
 
-type NodeRoute struct {
-	Device  string   `json:"device"`
-	Service string   `json:"service"`
-	Users   []string `json:"users"`
-}
-
-type DailyPolicy struct {
-	Offline bool `json:"offline_drafts,omitempty"`
-	Widgets bool `json:"interactive_widgets,omitempty"`
-}
-
 func (c Config) validateControl() error {
 	p := c.Sessions.Control
 	if p == nil {
@@ -83,12 +71,6 @@ func (c Config) validateControl() error {
 		}
 	}
 	return c.validateNodeModels(p)
-}
-
-type DeviceInvite struct {
-	Role     string   `json:"role"`
-	Scopes   []string `json:"scopes"`
-	Commands []string `json:"commands,omitempty"`
 }
 
 type pairedDevice struct {
@@ -312,48 +294,6 @@ func (hub *controlHub) devices(index sessionIndex, owner, user string, admin boo
 		rows = append(rows, row)
 	}
 	return rows
-}
-
-type DeviceProof struct {
-	ID        string `json:"id"`
-	PublicKey string `json:"publicKey"`
-	Signature string `json:"signature"`
-	SignedAt  int64  `json:"signedAt"`
-	Nonce     string `json:"nonce"`
-}
-
-type ControlConnect struct {
-	Min    int `json:"minProtocol"`
-	Max    int `json:"maxProtocol"`
-	Client struct {
-		ID       string `json:"id"`
-		Mode     string `json:"mode"`
-		Platform string `json:"platform"`
-		Family   string `json:"deviceFamily,omitempty"`
-		Version  string `json:"version"`
-	} `json:"client"`
-	Auth struct {
-		Token string `json:"token,omitempty"`
-	} `json:"auth"`
-	Device DeviceProof `json:"device"`
-	DeviceInvite
-	Caps      []string `json:"caps,omitempty"`
-	Locale    string   `json:"locale,omitempty"`
-	UserAgent string   `json:"userAgent,omitempty"`
-}
-
-func (c ControlConnect) payload(binding string) string {
-	fields := []string{"v3", c.Device.ID, c.Client.ID, c.Client.Mode, c.Role, strings.Join(c.Scopes, ","), strconv.FormatInt(c.Device.SignedAt, 10), c.Auth.Token, c.Device.Nonce, strings.ToLower(strings.TrimSpace(c.Client.Platform)), strings.ToLower(strings.TrimSpace(c.Client.Family))}
-	if c.Role != "operator" {
-		fields = append(fields, workDigest([]any{c.Min, c.Max, c.Commands, binding}))
-	}
-	return strings.Join(fields, "|")
-}
-
-func (c *ControlConnect) Sign(key ed25519.PrivateKey, nonce, binding string) {
-	pub := key.Public().(ed25519.PublicKey)
-	c.Device = DeviceProof{ID: fmt.Sprintf("%x", sha256.Sum256(pub)), PublicKey: base64.RawURLEncoding.EncodeToString(pub), Nonce: nonce, SignedAt: time.Now().UnixMilli()}
-	c.Device.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(key, []byte(c.payload(binding))))
 }
 
 func (hub *controlHub) authenticate(ctx context.Context, c ControlConnect, nonce, binding string) (pairedDevice, error) {

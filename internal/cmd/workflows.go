@@ -26,7 +26,7 @@ func (application *app) workflowCommands(root *cobra.Command) {
 		cmd := &cobra.Command{Use: use, Short: short, Args: check}
 		cmd.RunE = func(cmd *cobra.Command, args []string) error {
 			options.Profile = application.path
-			return runWorkflowCommand(cmd, args, options, application.chat != nil && application.chat.showSetup)
+			return application.runWorkflowCommand(cmd, args, options, application.chat != nil && application.chat.showSetup)
 		}
 
 		workflowFlags(cmd, &options)
@@ -43,7 +43,23 @@ func (application *app) workflowCommands(root *cobra.Command) {
 	add("roles", "List resolved workflow roles", cobra.NoArgs)
 	add("teams", "List workflow teams", cobra.NoArgs)
 	add("ecosystems", "List workflow project relationships", cobra.NoArgs)
-	add("doctor", "Check workflow definitions and backend availability offline", cobra.NoArgs)
+	doctor := add("doctor", "Check gateway health, configuration, storage, providers and workflows", cobra.NoArgs)
+	doctor.Long = "Check the selected profile and local gateway without running workflows. Read-only by default.\n" +
+		"Use --web for a private local browser dashboard, --interactive for the terminal, or --fix for confirmation prompts.\n" +
+		"Use --deep for provider catalog requests or --offline to skip network checks.\n" +
+		"Warnings do not fail the command. Failed checks return a nonzero exit status."
+	doctor.Flags().Bool("interactive", false, "Review findings, confirm individual repairs and recheck in this terminal")
+	doctor.Flags().Bool("web", false, "Open interactive doctor in a browser and keep it running until End session or Ctrl+C")
+	doctor.Flags().Bool("offline", false, "Skip the local gateway check")
+	doctor.Flags().Bool("deep", false, "Check supported provider catalogs without sending inference requests")
+	doctor.Flags().Bool("fix", false, "Review and confirm safe repairs individually")
+	doctor.Flags().Bool("suggestions", false, "Include optional privacy changes in --fix, --interactive or --web review")
+	doctor.Flags().Bool("json", false, "Print machine-readable results")
+	doctor.MarkFlagsMutuallyExclusive("json", "output")
+	doctor.MarkFlagsMutuallyExclusive("deep", "offline")
+	doctor.MarkFlagsMutuallyExclusive("web", "interactive")
+	doctor.MarkFlagsMutuallyExclusive("web", "json")
+	clientTokenFlags(doctor)
 	add("validate NAME", "Validate a workflow without running it", cobra.ExactArgs(1))
 	initCmd := add("init", "Create a starter workflow without overwriting files", cobra.NoArgs)
 	initCmd.Flags().Bool("project", false, "Initialize the project workflow directory")
@@ -67,7 +83,17 @@ func (application *app) workflowCommands(root *cobra.Command) {
 		&cobra.Command{Use: "list", Args: cobra.NoArgs, Short: "List saved runs", RunE: runs.RunE})
 }
 
-func runWorkflowCommand(cmd *cobra.Command, args []string, options workflow.Options, showSetup bool) error {
+func workflowDefaults(cmd *cobra.Command, options *workflow.Options, settings gateway.Runtime) {
+	if !cmd.Flags().Changed("dir") && settings.WorkflowDirectory != "" {
+		options.Directory = settings.WorkflowDirectory
+	}
+
+	if !cmd.Flags().Changed("team") {
+		options.Team = settings.WorkflowTeam
+	}
+}
+
+func (application *app) runWorkflowCommand(cmd *cobra.Command, args []string, options workflow.Options, showSetup bool) error {
 	format, _ := cmd.Flags().GetString("output")
 	if format != "console" && format != "json" && format != "quiet" {
 		return errors.New("expected --output console, json or quiet")
@@ -126,6 +152,30 @@ func runWorkflowCommand(cmd *cobra.Command, args []string, options workflow.Opti
 	}
 
 	options.Profile = path
+	if cmd.Name() == "doctor" {
+		if web, _ := cmd.Flags().GetBool("web"); web {
+			if format != "console" {
+				return errors.New("--web cannot be combined with machine output")
+			}
+
+			return application.webDoctor(cmd, options)
+		}
+
+		interactive, _ := cmd.Flags().GetBool("interactive")
+		fix, _ := cmd.Flags().GetBool("fix")
+		if suggestions, _ := cmd.Flags().GetBool("suggestions"); suggestions && !interactive && !fix {
+			return errors.New("--suggestions requires --fix or --interactive or --web")
+		}
+
+		if interactive && format == "console" && !cmd.Flags().Changed("json") {
+			if ui := newTerminalUI(cmd.InOrStdin(), cmd.OutOrStdout()); ui != nil {
+				return ui.doctor(cmd, options)
+			}
+		}
+
+		return runDoctor(cmd, options, format)
+	}
+
 	config, err := gateway.Load(path)
 	if err != nil {
 		return err
@@ -135,18 +185,16 @@ func runWorkflowCommand(cmd *cobra.Command, args []string, options workflow.Opti
 		return err
 	}
 
+	if err := bindEnvironment(cmd, &config); err != nil {
+		return err
+	}
+
 	settings := config.Runtime.WithDefaults()
 	if !cmd.Flags().Changed("output") {
 		format = settings.WorkflowOutput
 	}
 
-	if !cmd.Flags().Changed("dir") && settings.WorkflowDirectory != "" {
-		options.Directory = settings.WorkflowDirectory
-	}
-
-	if !cmd.Flags().Changed("team") {
-		options.Team = settings.WorkflowTeam
-	}
+	workflowDefaults(cmd, &options, settings)
 
 	if cmd.Name() == "init" {
 		dir := filepath.Dir(path)
@@ -245,14 +293,6 @@ func runWorkflowCommand(cmd *cobra.Command, args []string, options workflow.Opti
 		return printValue(runner.Teams, nil)
 	case "ecosystems":
 		return printValue(runner.Ecosystems, nil)
-	case "doctor":
-		for _, name := range runner.Names() {
-			if _, err := runner.Plan(workflow.Request{Name: name}, true); err != nil {
-				return fmt.Errorf("%s: %w", name, err)
-			}
-		}
-
-		return printValue(map[string]any{"workflows": runner.Names(), "backends": runner.BackendsStatus(), "team": runner.Team, "ecosystem": runner.Ecosystem}, nil)
 	case "validate":
 		return printValue(runner.Plan(workflow.Request{Name: args[0]}, true))
 	case "run":

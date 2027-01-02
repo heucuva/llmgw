@@ -8,8 +8,6 @@ import (
 	"maps"
 	"net/http"
 	"os"
-	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -26,23 +24,6 @@ type SkillPolicy struct {
 	MaxVersions  int            `json:"max_versions"`
 	MaxBytes     units.ByteSize `json:"max_bytes"`
 	ContextBytes units.ByteSize `json:"context_bytes"`
-}
-
-type SkillRoot struct {
-	Source    string              `json:"source"`
-	Directory string              `json:"directory"`
-	Users     []string            `json:"users"`
-	Agents    []string            `json:"agents,omitempty"`
-	Project   string              `json:"project,omitempty"`
-	Pins      map[string]SkillPin `json:"pins"`
-}
-
-type SkillPin struct {
-	SHA256       string            `json:"sha256"`
-	Resources    map[string]string `json:"resources,omitempty"`
-	Platforms    []string          `json:"platforms,omitempty"`
-	Dependencies map[string]string `json:"dependencies,omitempty"`
-	Override     bool              `json:"override,omitempty"`
 }
 
 var skillSources = []string{"bundled", "managed", "personal", "workspace"}
@@ -135,60 +116,6 @@ func (index *sessionIndex) initSkills() error {
 		}
 	}
 	return nil
-}
-
-func (root SkillRoot) inspect(name string, limit int64) skillView {
-	v := skillView{Name: name, Source: root.Source, skillReference: skillReference{ID: root.Source + ":" + name}}
-	pin, ok := root.Pins[name]
-	if !ok {
-		v.Reason = "unreviewed"
-		return v
-	}
-	if len(pin.Platforms) > 0 && !slices.Contains(pin.Platforms, runtime.GOOS) {
-		v.Reason = "unsupported platform"
-		return v
-	}
-	for path, digest := range pin.Dependencies {
-		if _, err := readPinnedFile(path, digest, limit); err != nil {
-			v.Reason = "missing or changed dependency"
-			return v
-		}
-	}
-	base := filepath.Join(root.Directory, name)
-	if _, err := runtimePath(base, true); err != nil {
-		v.Reason = "missing or linked directory"
-		return v
-	}
-	path := filepath.Join(base, skillFilename)
-	data, err := readPinnedFile(path, pin.SHA256, limit)
-	if err != nil {
-		v.Reason = "missing, oversized or changed SKILL.md"
-		return v
-	}
-	report, err := inspectSkillBytes(path, pin.SHA256, data)
-	if err != nil || len(report.Unsupported) > 0 || len(report.Unchecked) > 0 {
-		v.Reason = "unsupported metadata, requirements or malformed skill"
-		return v
-	}
-	limit -= int64(len(data))
-	resources := make(map[string]string)
-	for file, digest := range pin.Resources {
-		path := filepath.Join(base, filepath.FromSlash(file))
-		if _, err := runtimePath(path, false); err != nil {
-			v.Reason = "missing or linked resource"
-			return v
-		}
-		value, err := readPinnedFile(path, digest, limit)
-		if err != nil || !utf8.Valid(value) || strings.ContainsRune(string(value), 0) {
-			v.Reason = "invalid or changed resource"
-			return v
-		}
-		limit -= int64(len(value))
-		resources[file] = string(value)
-	}
-	v.Revision = workDigest([]any{root.Source, root.Project, root.Directory, root.Users, root.Agents, name, pin})
-	v.Text, v.Resources = string(data), resources
-	return v
 }
 
 func (index sessionIndex) skillViews(policy SkillPolicy, owner, user, agent, project string) ([]skillView, error) {

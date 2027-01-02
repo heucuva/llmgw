@@ -272,6 +272,64 @@ func TestKnowledgeCorrectionsAndForget(t *testing.T) {
 	}
 }
 
+func TestDoctorGatewayRecall(t *testing.T) {
+	f := newMemoryFixture(t)
+	f.options.Doctor = true
+	f.start()
+	const notes = "/v1/memory/notes"
+	f.request(f.alice, "POST", notes, `{"text":"llmgw personal-orchid","recall":true}`, "", 201)
+	f.request(f.alice, "POST", notes, `{"text":"llmgw excluded"}`, "", 201)
+	f.request(f.bob, "POST", notes, `{"text":"llmgw foreign","recall":true}`, "", 201)
+	other := f.issue("other", "chat", false)
+	send := func(key, question string, status int, consent ...string) string {
+		t.Helper()
+		payload := planJSON(map[string]any{"model": ModelID, "messages": []planTurn{textTurn("user", question)}})
+		req, err := http.NewRequestWithContext(t.Context(), "POST", f.server.URL+"/v1/"+ChatAPI, strings.NewReader(string(payload)))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req.Header.Set("Authorization", "Bearer "+key)
+		for _, value := range consent {
+			req.Header.Add(DoctorNotesHeader, value)
+		}
+
+		resp, err := f.server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		defer resp.Body.Close()
+		if resp.StatusCode != status {
+			t.Fatalf("chat status %d, expected %d", resp.StatusCode, status)
+		}
+
+		payloads := f.drain()
+		if strings.Contains(payloads, "foreign") || strings.Contains(payloads, "excluded") || status != 200 && payloads != "" {
+			t.Fatal("unauthorized note or request reached the provider")
+		}
+
+		return payloads
+	}
+	const question = "tell me more about the llmgw."
+	send(other, question, 403, "once")
+	send(f.alice, question, 400, "once", "once")
+	if got := send(f.alice, question, 200, "once"); !strings.Contains(got, "personal-orchid") || !strings.Contains(got, "OpenAI-compatible gateway") {
+		t.Fatal("missing private or built-in references")
+	}
+
+	if got := send(f.alice, question, 200); strings.Contains(got, "personal-orchid") || !strings.Contains(got, "OpenAI-compatible gateway") {
+		t.Fatal("per-request consent was reused or product guidance missing")
+	}
+
+	if got := send(other, "What is a CPU?", 200); strings.Contains(got, "OpenAI-compatible gateway") {
+		t.Fatal("unrelated question received product notes")
+	}
+
+	f.request(f.alice, "PUT", memoryPausePath, `{"paused":true}`, "", 200)
+	send(f.alice, question, 409, "once")
+}
+
 func TestMemoryActiveRecallAndCompaction(t *testing.T) {
 	f := newMemoryFixture(t)
 	stop := f.start()

@@ -31,29 +31,6 @@ var (
 
 const noteEvidencePath = "/v1/memory/notes/{id}/evidence"
 
-type MemoryPolicy struct {
-	MaxNotes            int                   `json:"max_notes"`
-	MaxBytes            units.ByteSize        `json:"max_bytes"`
-	Recall              *MemoryRecallPolicy   `json:"recall,omitempty"`
-	Evidence            *MemoryEvidencePolicy `json:"evidence,omitempty"`
-	Capture             *MemoryCapturePolicy  `json:"capture,omitempty"`
-	Knowledge           *KnowledgePolicy      `json:"knowledge,omitempty"`
-	MaintenanceInterval units.Duration        `json:"maintenance_interval,omitempty"`
-}
-
-type MemoryEvidencePolicy struct {
-	MaxRevisions int            `json:"max_revisions"`
-	MaxBytes     units.ByteSize `json:"max_bytes"`
-}
-
-type MemoryRecallPolicy struct {
-	MaxResults     int            `json:"max_results"`
-	MaxBytes       units.ByteSize `json:"max_bytes"`
-	AllowAttach    bool           `json:"allow_attach,omitempty"`
-	AllowActive    bool           `json:"allow_active,omitempty"`
-	EmbeddingSpace string         `json:"embedding_space,omitempty"`
-}
-
 type storedNote struct {
 	Owner    string        `json:"owner"`
 	Username string        `json:"username"`
@@ -129,7 +106,7 @@ func (stored storedNote) valid(id string) bool {
 		latest := note.Updated
 		for _, prior := range evidence.History {
 			if !apikey.ValidName(prior.Revision) || seen[prior.Revision] || prior.Updated.After(latest) ||
-				prior.Updated.Before(note.Created) || strings.TrimSpace(prior.Text) == "" || !prior.Sources.valid() || !prior.NoteOrganization.valid() {
+				prior.Updated.Before(note.Created) || strings.TrimSpace(prior.Text) == "" || !prior.Sources.valid() || !prior.NoteOrganization.Valid() {
 				return false
 			}
 
@@ -138,7 +115,7 @@ func (stored storedNote) valid(id string) bool {
 		}
 	}
 
-	if !note.NoteOrganization.valid() || note.Draft && (note.Kind != "daily" || note.Recall || stored.Evidence != nil || note.FactID != "") {
+	if !note.NoteOrganization.Valid() || note.Draft && (note.Kind != "daily" || note.Recall || stored.Evidence != nil || note.FactID != "") {
 		return false
 	}
 
@@ -177,7 +154,7 @@ func (index sessionIndex) listNotes(owner, username, query string, filter NoteOr
 			}
 		}
 
-		if !filter.matches(stored.Note.NoteOrganization) || query != "" && !strings.Contains(strings.ToLower(stored.Note.Text), query) {
+		if !filter.Matches(stored.Note.NoteOrganization) || query != "" && !strings.Contains(strings.ToLower(stored.Note.Text), query) {
 			continue
 		}
 
@@ -359,7 +336,7 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 				Drafts bool   `json:"drafts"`
 				Query  string `json:"query"`
 			}
-			if !utf8.Valid(data) || codec.Decode(data, &input) != nil || !input.NoteOrganization.validFilter() ||
+			if !utf8.Valid(data) || codec.Decode(data, &input) != nil || !input.NoteOrganization.ValidFilter() ||
 				recall && (input.Drafts || input.NoteOrganization != (NoteOrganization{})) ||
 				strings.TrimSpace(input.Query) == "" && !input.Drafts && input.NoteOrganization == (NoteOrganization{}) {
 				writeError(out, http.StatusBadRequest, "expected a memory search query")
@@ -387,7 +364,7 @@ func (handler *Handler) serveMemoryNote(out http.ResponseWriter, req *http.Reque
 				Sources json.RawMessage `json:"sources"`
 			}
 			if jsonv2.Unmarshal(data, &input, jsonv2.RejectUnknownMembers(true)) != nil || strings.TrimSpace(input.Text) == "" ||
-				memorySecret(input.Text) || !input.NoteOrganization.valid() {
+				memorySecret(input.Text) || !input.NoteOrganization.Valid() {
 				writeError(out, http.StatusBadRequest, "expected memory note text")
 				return
 			}

@@ -22,6 +22,59 @@ import (
 
 const testHost = "127.0.0.1:8081"
 
+func TestConsoleEntryAlias(t *testing.T) {
+	const persistent = "localhost:8081"
+	login := adminauth.NewLogin(adminauth.Config{Mode: adminauth.Vault}, nil, persistent, 4096)
+	for _, test := range []struct {
+		host, alias string
+		login       *adminauth.Login
+	}{
+		{persistent, testHost, login},
+		{"127.0.0.1:49152", "localhost:49152", nil},
+	} {
+		console, _ := NewManager(test.host, "", gateway.DefaultConfig(), time.ParseDuration, test.login)
+		req := httptest.NewRequest("GET", "http://"+test.alias+"/", nil)
+		out := httptest.NewRecorder()
+		console.ServeHTTP(out, req)
+		location := out.Header().Get("Location")
+		if out.Code != http.StatusTemporaryRedirect || location != "http://"+test.host+"/" {
+			t.Fatalf("opening %s returned %d, location %q",
+				test.alias,
+				out.Code,
+				location)
+		}
+
+		out = httptest.NewRecorder()
+		console.ServeHTTP(out, httptest.NewRequest("GET", location, nil))
+		if out.Code != http.StatusOK || !strings.Contains(out.Body.String(), `id="login"`) {
+			t.Fatalf("%s did not reach the console sign-in page", test.alias)
+		}
+	}
+
+	console, _ := NewManager(persistent, "", gateway.DefaultConfig(), time.ParseDuration, login)
+	for _, test := range []struct {
+		method, address, origin, site string
+	}{
+		{"GET", "127.0.0.1:8082/", "", ""},
+		{"GET", "example.org:8081/", "", ""},
+		{"GET", testHost + "/", "https://example.org", ""},
+		{"GET", testHost + "/", "", "cross-site"},
+		{"POST", testHost + "/", "", ""},
+		{"GET", testHost + "/auth/callback", "", ""},
+		{"GET", testHost + "/api/status", "", ""},
+		{"GET", persistent + "/api/status", "http://" + testHost, ""},
+	} {
+		req := httptest.NewRequest(test.method, "http://"+test.address, nil)
+		req.Header.Set("Origin", test.origin)
+		req.Header.Set("Sec-Fetch-Site", test.site)
+		out := httptest.NewRecorder()
+		console.ServeHTTP(out, req)
+		if out.Code != http.StatusForbidden || out.Header().Get("Location") != "" {
+			t.Errorf("expected rejection for %+v, got %d", test, out.Code)
+		}
+	}
+}
+
 func TestSetupWorkflow(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "profile.yaml")
 	config := gateway.DefaultConfig()

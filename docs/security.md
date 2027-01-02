@@ -13,6 +13,32 @@ you configure `api_keys`.
 | Gateway to a remote model | Provider API key or OAuth bearer token | Environment (`key_env`, API keys only) or the [provider vault](#provider-vault) |
 | Gateway to an encrypted vault | Unlock file or recovery passphrase | Private storage separate from the vault and its backups |
 
+### Operational trust boundaries
+
+Service registration, checking for updates, uploading a backup and exporting
+metrics are separate opt-ins. Protect the service executable and update
+directory against writes by the service account. Obtain the release key and
+each extension publisher key independently of the download. A release
+signature does not enable a plugin. Keep signing material off deployment hosts.
+
+Treat selected recovery roots as private input: filesystem checks cannot
+recognize credentials embedded in ordinary documents. Review and sanitize
+exports before packaging. Keep unlock material, backup passwords and original
+admin proof out of those directories. A locked restore is not a secret store:
+its profile and selected files are plaintext in a private directory. Protect
+it with filesystem permissions and disk encryption. [Instance release](operations.md#instance-recovery)
+retains ownership but removes device links, approvals and active destinations.
+Review listener keys for revocations after the snapshot. Staged migrations
+do not authorize any account or run imported instructions.
+
+The separate encrypted ledger contains private user, model, reviewer and run
+identifiers. `diagnostics usage --detail` requires local administrator access
+under the profile's policy. Protect its output and the exact rollback copy
+created by repair. Treat listener status as aggregate billing information:
+restrict `status:read`. Telemetry sends only anonymous counters and sampled
+timings, not the local run ID. Timing and volumes can still reveal activity.
+Do not attach a raw profile, logs or ledger to a support report.
+
 For a shared machine, start with [listener keys](#listener-api-keys), then
 choose who can administer the [console](operations.md#local-web-console).
 Administrators can change routing and may see cached content across users.
@@ -150,7 +176,9 @@ directory. After signing in, use **Administration > Add passkey** in a modern
 WebAuthn browser. Enrollment and sign-in require a user-verified resident
 credential. The file holds public credential records and counters. Use
 **Remove all passkeys** to remove enrollment for that file. Each profile
-should have its own file. Use the printed `localhost` URL, not an IP alias.
+should have its own file. Opening the console at `127.0.0.1` redirects to
+`localhost` on the same port before sign-in. Passkeys and login callbacks
+still use the printed `localhost` origin.
 
 For federation add the following under `admin` in either persistent mode.
 Register the exact redirect URLs `http://localhost:8081/auth/callback` and
@@ -342,12 +370,40 @@ cannot confer access. Unknown or duplicate scopes fail profile validation.
 Restart the listener to apply policy changes. No listener scope grants
 administrative access or changes provider-account eligibility.
 
+The `users` list for each username accepts individual scopes, `role:NAME`
+assignments and `group:NAME` memberships. Their permissions are combined,
+then the user's access profile filters the result. A group is a set of
+scopes and roles, not a list of usernames; listing `group:staff` on a
+user makes that user a member. Custom roles contain only concrete scopes.
+Group nesting, role nesting, unknown references and overriding built-in
+roles are rejected. Overlap between different grants is allowed.
+
+| Built-in grant | Listener permissions |
+| --- | --- |
+| `role:monitor` | `status:read`, `health:read` |
+| `role:chat` | `chat`, `models:read`, `progress:read` |
+| `role:workflow-author` | Chat role permissions plus `workflows:run`, `workflows:write` |
+| `role:reviewer` | `approvals:decide`, `actions:decide` |
+| `role:superuser` or `*` | **Every current and future listener permission** |
+
+Quote `"*"` in YAML. It is a live grant, not a snapshot or a wildcard
+username. Removing the direct grant does not remove access inherited
+through a group. Even Superuser remains subject to profile denials,
+limits, ownership, resource allowlists, independent approvals and separate
+administrator authentication. Use explicit scopes or a narrower role
+if you want to review new permissions on upgrade.
+
 ```yaml
 listener_access:
+  roles:
+    author: [workflows:run, workflows:write]
+  groups:
+    staff: [role:chat, role:author]
   users:
-    alice: [models:read, chat, progress:read, workflows:run, workflows:write]
+    alice: [group:staff]
     indexer: [models:read, embeddings]
-    monitor: [status:read]
+    monitor: [role:monitor]
+    operator: ["*"]
   limits:
     alice: {requests: 30, window: 1m}
     indexer: {requests: 10, window: 5s}
@@ -621,6 +677,16 @@ Optional [Media and Talk](clients.md#media-and-talk) adds owner file access
 and explicit reviewed text handoff, not arbitrary session control.
 
 ### Manage keys and unlock slots
+
+Interactive [doctor](operations.md#interactive-doctor-console) can generate
+a temporary probe key through the local listener vault. It requires a
+username granted only `health:read`, not Superuser, `role:monitor`, or a
+broader role narrowed by a profile. Doctor offers a reviewed grant and
+backup if this username is missing. The generated token is never shown,
+sent to the browser or written to a credentials file. The encrypted vault
+holds its verifier only until revocation after the probe. If doctor stops
+abruptly, the key expires within one minute; an expired record may remain
+in the vault until deleted.
 
 Run the desired command from a separate terminal while serving. These are
 independent examples. Rotating a key replaces the client's credential;

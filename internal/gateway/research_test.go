@@ -60,7 +60,7 @@ func TestResearchProviders(t *testing.T) {
 	web := &WebResearchPolicy{MaxResults: 3, Providers: map[string]SearchProvider{}, Users: map[string]ResearchGrant{}}
 	for kind := range replies {
 		provider := SearchProvider{Kind: kind, Endpoint: server.URL + "/" + kind, KeyEnv: "SEARCH_FIXTURE", USDPerCall: new(0.01)}
-		if provider.native() {
+		if provider.Native() {
 			provider.Model = "fixture"
 		}
 		grant.Providers = append(grant.Providers, kind)
@@ -72,14 +72,14 @@ func TestResearchProviders(t *testing.T) {
 	f.start()
 	for kind, p := range web.Providers {
 		in := researchInput{Provider: kind, Query: "find this"}
-		if p.native() {
+		if p.Native() {
 			f.request(f.alice, "POST", "/v1/research/search", string(planJSON(in)), "", 403)
 			in.AllowNative = true
 		}
 		raw, _ := f.request(f.alice, "POST", "/v1/research/search", string(planJSON(in)), "", 200)
 		var result searchResponse
 		if json.Unmarshal([]byte(raw), &result) != nil || len(result.Results) != 1 || result.Results[0].URL != "https://example.org/doc" ||
-			result.Usage.USD == nil || *result.Usage.USD != 0.01 || p.native() && result.Usage.Input == nil || strings.Contains(raw, "private") {
+			result.Usage.USD == nil || *result.Usage.USD != 0.01 || p.Native() && result.Usage.Input == nil || strings.Contains(raw, "private") {
 			t.Fatal(kind, raw)
 		}
 	}
@@ -329,37 +329,13 @@ func TestResearchPolicy(t *testing.T) {
 		"https://example.org/path?foo", "https://example.org/path#foo", "https://example.org/%0a", "https://example.org:/", "https://localhost/",
 		"https://docs.localhost/", "https://docs.local/", "https://127.0.0.1/", "https://[::1]/", "https://bad..org/", "https://-bad.org",
 	} {
-		if (ResearchSource{URL: address}).validURL() {
+		if (ResearchSource{URL: address}).ValidURL() {
 			t.Fatal("accepted invalid source", address)
 		}
 	}
 
-	if !(ResearchSource{URL: "https://pages.example.org:443/one%20page"}).validURL() {
+	if !(ResearchSource{URL: "https://pages.example.org:443/one%20page"}).ValidURL() {
 		t.Fatal("rejected fixed page on HTTPS port")
-	}
-}
-
-func TestResearchText(t *testing.T) {
-	const page = `<head><title>hidden</title></head><main>Read &amp; <b>check</b><script>hidden</script>
-		<style>hidden</style><p hidden>hidden</p><aside aria-hidden="true">hidden</aside>
-		<a href="https://example.org/hidden">facts</a><template>hidden</template></main>`
-	result, err := extractResearchPage("text/html; charset=UTF-8", []byte(page), len(page))
-	if err != nil || result.Text != "Read & check facts" || result.ContentType != "text/html" || result.Truncated {
-		t.Fatal("unexpected HTML extraction", result, err)
-	}
-
-	result, err = extractResearchPage("text/plain", []byte("ab\u20ac"), 4)
-	if err != nil || result.Text != "ab" || !result.Truncated {
-		t.Fatal("incorrect UTF-8 truncation", result, err)
-	}
-
-	for kind, data := range map[string]string{
-		"application/json": "{}", "text/plain; charset=latin1": "test", "text/html": "<script>empty</script>",
-		"text/plain": "\xff", "text/plain; charset=utf-8": "x\x00y", "": "missing type",
-	} {
-		if page, err := extractResearchPage(kind, []byte(data), 16); err == nil || page != nil {
-			t.Fatal("accepted unsupported page", kind)
-		}
 	}
 }
 

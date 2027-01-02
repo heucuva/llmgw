@@ -18,17 +18,6 @@ import (
 	"github.com/heucuva/llmgw/internal/profile"
 )
 
-type Request struct {
-	Name string            `json:"name"`
-	Args map[string]string `json:"args,omitempty"`
-}
-
-type Preview struct {
-	Step
-	Targets []Status `json:"targets,omitempty"`
-	Reused  bool     `json:"reused,omitempty"`
-}
-
 type Plan struct {
 	Request
 	Directory   string       `json:"directory"`

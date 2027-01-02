@@ -32,18 +32,6 @@ type CacheNamespace struct {
 	Ranges      []CacheRange    `json:"ranges"`
 }
 
-type CacheDocument struct {
-	Label      string    `json:"label"`
-	Details    bool      `json:"details"`
-	Live       bool      `json:"live,omitempty"`
-	State      string    `json:"state"`
-	Checkpoint bool      `json:"checkpoint"`
-	Bytes      int64     `json:"bytes"`
-	Accessed   time.Time `json:"accessed"`
-	Expires    time.Time `json:"expires,omitzero"`
-	Ranges     int       `json:"ranges"`
-}
-
 func cacheLabel(kind, id string) string {
 	const labelBytes = 12
 	digest := sha256.Sum256([]byte("llmgw/cache-" + kind + "/" + id))
@@ -70,18 +58,6 @@ func describeDocument(item documents.DocumentInfo, preview bool) CacheDocument {
 		Accessed:   item.Accessed,
 		Expires:    item.Expires,
 	}
-}
-
-type DocumentSummary struct {
-	Kind              string `json:"kind"`
-	API               string `json:"api"`
-	Rounds            int    `json:"rounds"`
-	Messages          int    `json:"messages"`
-	ComponentMessages int    `json:"component_messages"`
-	Components        int    `json:"components"`
-	Completed         int    `json:"completed"`
-	Pending           int    `json:"pending"`
-	Lookups           int    `json:"lookups"`
 }
 
 type transcriptPart[Message any] struct {
@@ -171,10 +147,6 @@ func (plan transcript[Message]) summary(kind string) DocumentSummary {
 	return summary
 }
 
-type DocumentContents struct {
-	Text string `json:"text"`
-}
-
 func documentContents(cache *documents.Cache, item documents.DocumentInfo) (DocumentContents, error) {
 	var plan transcript[planTurn]
 	if err := cache.Describe(item, &plan); err != nil {
@@ -245,18 +217,6 @@ func renderTranscript(plan transcript[planTurn]) DocumentContents {
 	}
 
 	return DocumentContents{Text: text.String()}
-}
-
-type CacheRange struct {
-	documents.FileRange
-	Document string    `json:"document"`
-	Ref      string    `json:"ref,omitempty"`
-	Expires  time.Time `json:"expires"`
-}
-
-type CachePreview struct {
-	CacheRange
-	Text string `json:"text"`
 }
 
 func indexRanges(data []byte) ([]documents.FileRange, error) {

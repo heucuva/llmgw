@@ -63,6 +63,10 @@ var (
 )
 
 type serveSession struct {
+	temporary *gateway.Config
+	bound     net.Listener
+	doctor    *temporaryGateway
+	pending   *serveRequest
 	reload    chan struct{}
 	assistant *apikey.AssistantStore
 	providers *apikey.ProviderStore
@@ -116,7 +120,13 @@ func (application *app) run(cmd *cobra.Command, startChat func(*conversation) er
 	}
 
 	if !web && !consoleOnly {
-		return application.runOnce(cmd, nil, &session)
+		for {
+			err = application.runOnce(cmd, nil, &session)
+			if !errors.Is(err, errRestart) || cmd.Context().Err() != nil {
+				session.completeControl(false)
+				return err
+			}
+		}
 	}
 
 	if !cmd.Flags().Changed("workflow-dir") {
@@ -235,6 +245,8 @@ func (application *app) run(cmd *cobra.Command, startChat func(*conversation) er
 			if errors.Is(err, errRestart) && ctx.Err() == nil {
 				continue
 			}
+
+			session.completeControl(false)
 		}
 
 		consoleOnly = false
@@ -250,12 +262,12 @@ func (application *app) run(cmd *cobra.Command, startChat func(*conversation) er
 			fmt.Fprintln(cmd.ErrOrStderr(), "Gateway stopped. Console remains available.")
 		}
 
-		select {
-		case <-ctx.Done():
+		if err := application.waitForStart(cmd, &session, config); err != nil {
+			return err
+		}
+
+		if ctx.Err() != nil {
 			return nil
-		case <-session.webDone:
-			return session.webErr
-		case <-session.actions:
 		}
 	}
 }
@@ -270,13 +282,33 @@ func (application *app) runOnce(cmd *cobra.Command, startChat func(*conversation
 		return err
 	}
 
+	if session.pending != nil && session.pending.revision != config.Fingerprint() {
+		return errors.New("profile changed during gateway restart")
+	}
+
+	if session.temporary != nil {
+		if config.Fingerprint() != session.temporary.Fingerprint() {
+			return errors.New("profile changed before temporary gateway activation")
+		}
+
+		config = *session.temporary
+		config.Listen = session.bound.Addr().String()
+		if err := config.ValidateProfile(application.path); err != nil {
+			return err
+		}
+	}
+
 	if err := overrideClassifier(cmd, &config); err != nil {
+		return err
+	}
+
+	if err := bindEnvironment(cmd, &config); err != nil {
 		return err
 	}
 
 	ctx := cmd.Context()
 	baseURL := "http://" + config.Listen + "/v1"
-	options := gateway.Options{Fingerprint: config.Fingerprint()}
+	options := gateway.Options{Fingerprint: config.Fingerprint(), Doctor: session.temporary != nil}
 	var listener net.Listener
 	var chat *conversation
 	if startChat != nil {
@@ -326,9 +358,12 @@ func (application *app) runOnce(cmd *cobra.Command, startChat func(*conversation
 			options.Logger = log.New(cmd.ErrOrStderr(), "", log.Ltime)
 		}
 
-		listener, err = net.Listen("tcp", config.Listen)
-		if err != nil {
-			return err
+		listener = session.bound
+		if listener == nil {
+			listener, err = net.Listen("tcp", config.Listen)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -448,7 +483,7 @@ func (application *app) runOnce(cmd *cobra.Command, startChat func(*conversation
 	servers := []*http.Server{server}
 	done := make(chan error, 3)
 	var profiles *gateway.Profiles
-	if startChat == nil {
+	if startChat == nil && session.temporary == nil {
 		profiles = session.monitorProfile(cmd, application.path, handler)
 		stopped := make(chan struct{})
 		go func() {
@@ -466,7 +501,7 @@ func (application *app) runOnce(cmd *cobra.Command, startChat func(*conversation
 		}
 	}
 
-	if startChat == nil && config.Sessions != nil && config.Sessions.Control != nil {
+	if startChat == nil && session.temporary == nil && config.Sessions != nil && config.Sessions.Control != nil {
 		p := config.Sessions.Control
 		address, err := net.Listen("tcp", p.Listen)
 		if err != nil {
@@ -494,7 +529,7 @@ func (application *app) runOnce(cmd *cobra.Command, startChat func(*conversation
 		fmt.Fprintln(cmd.ErrOrStderr(), "Paired control:", p.Listen)
 	}
 
-	if startChat == nil && config.Sessions != nil && config.Sessions.WebChat != nil {
+	if startChat == nil && session.temporary == nil && config.Sessions != nil && config.Sessions.WebChat != nil {
 		local, err := net.Listen("tcp", config.Sessions.WebChat.Listen)
 		if err != nil {
 			return fmt.Errorf("listen for WebChat: %w", err)
@@ -516,8 +551,24 @@ func (application *app) runOnce(cmd *cobra.Command, startChat func(*conversation
 	}
 
 	go func() { done <- server.Serve(listener) }()
+	if session.doctor != nil && session.doctor.host != "" && config.Sessions != nil && config.Sessions.WebChat != nil {
+		session.doctor.webchat = handler.DoctorWebChat(session.doctor.host)
+	}
+
+	session.completeControl(true)
+	if application.ready != nil {
+		application.ready()
+	}
+
 	if startChat != nil {
 		return startChat(chat)
+	}
+
+	var requests <-chan *serveRequest
+	if !application.supervised && session.temporary == nil {
+		incoming, closeControl := offerServeControl(cmd, application.path, config.Listen, "restart")
+		defer closeControl()
+		requests = incoming
 	}
 
 	fmt.Fprintf(cmd.ErrOrStderr(), "Serving %s (remote routing: %t)\n",
@@ -536,6 +587,18 @@ func (application *app) runOnce(cmd *cobra.Command, startChat func(*conversation
 			if err := profiles.Request(handler.Status().Change.Revision); err != nil {
 				fmt.Fprintln(cmd.ErrOrStderr(), err)
 			}
+
+		case request := <-requests:
+			if !session.acceptControl(cmd, request, application.path, config, true) {
+				continue
+			}
+
+			if session.admin != nil {
+				continue // The console queued its normal, preflighted restart.
+			}
+
+			drainServer(ctx, time.Duration(handler.Runtime().RequestTimeout), servers...)
+			return errRestart
 
 		case action := <-session.actions:
 			fmt.Fprintf(cmd.ErrOrStderr(), "Draining gateway for %s.\n", action)

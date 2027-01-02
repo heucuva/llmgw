@@ -2,6 +2,7 @@ import { icons } from './vendor.js';
 import { mountApp } from './mcp-app.js';
 import { mediaPanel } from './media.js';
 import { dailyPanel } from './daily.js';
+import { appendTurns, bindComposer, conversationTitle as title } from './conversation.js';
 
 icons();
 const byId = id => document.getElementById(id);
@@ -95,7 +96,7 @@ function status(text = '', error = false) {
 
 function controls() {
   const busy = Boolean(active);
-  for (const element of workspace.querySelectorAll('button, input, textarea')) {
+  for (const element of workspace.querySelectorAll('button, input:not(.markdown input), textarea')) {
     element.disabled = busy && element.id !== 'stop';
   }
   const empty = !prompt.value.trim();
@@ -194,10 +195,6 @@ async function run(action) {
   }
 }
 
-function title(item) {
-  return item.title || (item.agent ? `agent:${item.agent}` : 'Conversation') + ' / ' + item.id.slice(0, 7);
-}
-
 function canLeave() {
   return !prompt.value || draft?.user === prompt.value || confirm('Discard unsaved message?');
 }
@@ -234,19 +231,7 @@ function render() {
   byId('detail').textContent = [current.agent && `agent:${current.agent}`, current.project, current.id, current.archived && 'Archived', current.parent && 'Child task'].filter(Boolean).join(' / ');
   composer.hidden = Boolean(current.parent || current.archived);
   messages.replaceChildren();
-  for (const turn of current.turns || []) {
-    for (const role of ['user', 'assistant']) {
-      const article = document.createElement('article');
-      article.className = role;
-      const name = document.createElement('b');
-      name.textContent = role === 'user' ? 'You' : current.agent || 'llmgw';
-      const text = document.createElement('p');
-      text.textContent = turn[role];
-      article.append(name, text);
-      if (role === 'assistant' && grant.daily) daily.rich(article, turn.assistant);
-      messages.append(article);
-    }
-  }
+  appendTurns(messages, current, grant.daily ? daily.rich : undefined);
   byId('empty').hidden = messages.childElementCount > 0;
   byId('empty-title').textContent = 'No messages yet';
   byId('start').hidden = true;
@@ -347,15 +332,7 @@ byId('discard').onclick = () => {
   });
 };
 byId('stop').onclick = () => active?.abort();
-prompt.oninput = controls;
-prompt.onkeydown = event => {
-  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
-    event.preventDefault();
-    if (!byId('send').disabled) composer.requestSubmit();
-  }
-};
-composer.onsubmit = event => {
-  event.preventDefault();
+bindComposer(composer, prompt, byId('send'), controls, () => {
   if (grant.daily && daily.command(prompt.value)) return;
   run(async () => {
     const input = { id: crypto.randomUUID(), user: prompt.value };
@@ -373,7 +350,7 @@ composer.onsubmit = event => {
     render();
     await loadList();
   });
-};
+});
 document.addEventListener('visibilitychange', checkExpiry);
 const saved = sessionStorage.getItem(storageKey);
 if (saved) {

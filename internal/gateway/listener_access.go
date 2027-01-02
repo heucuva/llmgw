@@ -3,10 +3,13 @@ package gateway
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/heucuva/llmgw/internal/apikey"
+	"github.com/heucuva/llmgw/internal/rbac"
 )
 
 const (
@@ -103,6 +106,8 @@ const (
 type ListenerAccess struct {
 	ShareApproval *ShareApprovalPolicy     `json:"share_approval,omitempty"`
 	Users         map[string][]string      `json:"users"`
+	Roles         map[string][]string      `json:"roles,omitempty"`
+	Groups        map[string][]string      `json:"groups,omitempty"`
 	Limits        map[string]ListenerLimit `json:"limits,omitempty"`
 	Profiles      map[string]AccessProfile `json:"profiles,omitempty"`
 	UserProfiles  map[string]string        `json:"user_profiles,omitempty"`
@@ -112,12 +117,27 @@ type ListenerAccess struct {
 type listenerPermissions map[string]*listenerGrant
 
 func (access ListenerAccess) InferenceLimitCoverage() (limited, total int) {
+	missing, total := access.inferenceUsers()
+	return total - len(missing), total
+}
+
+func (access *ListenerAccess) MissingInferenceLimits() []string {
+	if access == nil {
+		return nil
+	}
+
+	missing, _ := access.inferenceUsers()
+	slices.Sort(missing)
+	return missing
+}
+
+func (access ListenerAccess) inferenceUsers() (missing []string, total int) {
 	for username := range access.Users {
 		for _, scope := range access.effectiveScopes(username) {
 			if scope == scopeChat || scope == scopeEmbeddings {
 				total++
-				if _, ok := access.Limits[username]; ok || access.profile(username).Limit != nil {
-					limited++
+				if _, ok := access.Limits[username]; !ok && access.profile(username).Limit == nil {
+					missing = append(missing, username)
 				}
 
 				break
@@ -125,24 +145,32 @@ func (access ListenerAccess) InferenceLimitCoverage() (limited, total int) {
 		}
 	}
 
-	return limited, total
+	return missing, total
 }
 
-func listenerScope(scope string) bool {
-	switch scope {
-	case scopeControlPair, scopeControlAdmin, scopeControlReload, scopeDaily, scopeNodeHost, scopeNodeFiles, scopeNodeModels, scopeNodeNotify:
-		return true
-	case scopeMediaRead, scopeMediaWrite, scopeMediaRun, scopeMediaRemote, scopeTalk:
-		return true
-	case scopeResearchWeb, scopeResearchNative, scopeResearchReport:
-		return true
-	case scopeCodingRead, scopeCodingRun, scopeCodingImport, scopeCodingApprove, scopeCodingDelegate, scopeCodingA2A:
-		return true
-	case scopeSkillRead, scopeSkillUse, scopeSkillWrite, scopeSkillShare, scopeExtensions:
-		return true
-	case scopeDecide, scopeFileRoute, scopeMCPConnect, scopeMCPServe, scopeMCPApp:
-		return true
-	case scopeChat, scopeEmbeddings, scopeModels, scopeStatus, scopeProgress, scopeCache, scopeKeys, scopeRun, scopeWrite, scopeApprove, scopeFlowRun, scopeFlowAnswer,
+func (access *ListenerAccess) HasHealthGrant() bool {
+	if access == nil {
+		return false
+	}
+
+	for username := range access.Users {
+		if slices.Contains(access.effectiveScopes(username), scopeHealth) {
+			return true
+		}
+	}
+
+	return false
+}
+
+var listenerCatalog = func() rbac.Policy {
+	permissions := []string{
+		scopeControlPair, scopeControlAdmin, scopeControlReload, scopeDaily, scopeNodeHost, scopeNodeFiles, scopeNodeModels, scopeNodeNotify,
+		scopeMediaRead, scopeMediaWrite, scopeMediaRun, scopeMediaRemote, scopeTalk,
+		scopeResearchWeb, scopeResearchNative, scopeResearchReport,
+		scopeCodingRead, scopeCodingRun, scopeCodingImport, scopeCodingApprove, scopeCodingDelegate, scopeCodingA2A,
+		scopeSkillRead, scopeSkillUse, scopeSkillWrite, scopeSkillShare, scopeExtensions,
+		scopeDecide, scopeFileRoute, scopeMCPConnect, scopeMCPServe, scopeMCPApp,
+		scopeChat, scopeEmbeddings, scopeModels, scopeStatus, scopeProgress, scopeCache, scopeKeys, scopeRun, scopeWrite, scopeApprove, scopeFlowRun, scopeFlowAnswer,
 		scopeSessionRead, scopeSessionWrite, scopeSessionShare, scopeSessionDetach, scopeSessionQueue, scopeSessionTransfer, scopeSessionDelegate,
 		scopeSessionSteer, scopeSessionLive, scopeSessionLink, scopeSessionTools, scopeIncognito,
 		scopeWorkRead, scopeWorkWrite, scopeWorkSchedule, scopeWorkEvents, scopeWorkDeliver,
@@ -150,11 +178,75 @@ func listenerScope(scope string) bool {
 		scopeKnowledgeRead, scopeKnowledgeWrite, scopeMemoryCapture,
 		scopeReminderRead, scopeReminderWrite, scopeAttachmentRead, scopeAttachmentWrite,
 		scopeControlRead, scopeWebChatLogin, scopeToolsRead, scopeToolsInvoke, scopeMCPRead, scopeAgentCardsRead, scopeResearchRead,
-		scopeNotifyPair, scopeNotifySend, scopeHealth, scopeBridge, scopePair, scopeReceipts, scopeDecideAction, scopeWorkspace:
-		return true
+		scopeNotifyPair, scopeNotifySend, scopeHealth, scopeBridge, scopePair, scopeReceipts, scopeDecideAction, scopeWorkspace,
 	}
 
-	return false
+	slices.Sort(permissions)
+	return rbac.Policy{Permissions: permissions, Builtins: map[string][]string{
+		"monitor":         {scopeStatus, scopeHealth},
+		"chat":            {scopeChat, scopeModels, scopeProgress},
+		"workflow-author": {scopeChat, scopeModels, scopeProgress, scopeRun, scopeWrite},
+		"reviewer":        {scopeApprove, scopeDecideAction},
+	}}
+}()
+
+func (access *ListenerAccess) policy() rbac.Policy {
+	policy := listenerCatalog
+	if access != nil {
+		policy.Roles, policy.Groups = access.Roles, access.Groups
+	}
+
+	return policy
+}
+
+func (access *ListenerAccess) GrantChoices() []string {
+	return access.policy().Choices()
+}
+
+// A wider role narrowed by a profile is not a dedicated probe identity.
+func (access *ListenerAccess) HealthUser() string {
+	if access == nil {
+		return ""
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(access.Users)) {
+		scopes := access.grantedScopes(name)
+		if len(scopes) == 1 && scopes[0] == scopeHealth && access.profile(name).Scopes.permits(scopeHealth) {
+			return name
+		}
+	}
+
+	return ""
+}
+
+// Resource registrations require a grant. An access profile may still
+// suspend its use without invalidating the registration.
+func (access *ListenerAccess) grantedScopes(user string) []string {
+	scopes, _, err := access.policy().Resolve(access.Users[user])
+	if err != nil {
+		return nil
+	}
+
+	return scopes
+}
+
+func (access *ListenerAccess) EffectiveGrants(user string) ([]string, bool, error) {
+	scopes, live, err := access.policy().Resolve(access.Users[user])
+	if err != nil {
+		return nil, false, err
+	}
+
+	rule := access.profile(user).Scopes
+	return slices.DeleteFunc(scopes, func(scope string) bool { return !rule.permits(scope) }), live, nil
+}
+
+func (access *ListenerAccess) effectiveScopes(user string) []string {
+	scopes, _, err := access.EffectiveGrants(user)
+	if err != nil {
+		return nil
+	}
+
+	return scopes
 }
 
 func (config Config) listenerPermissions() (listenerPermissions, error) {
@@ -166,22 +258,24 @@ func (config Config) listenerPermissions() (listenerPermissions, error) {
 		return nil, errors.New("listener_access requires api_keys")
 	}
 
+	policy := config.ListenerAccess.policy()
+	if err := policy.Validate(); err != nil {
+		return nil, fmt.Errorf("listener_access.%w", err)
+	}
+
 	permissions := make(listenerPermissions, len(config.ListenerAccess.Users))
-	for username, scopes := range config.ListenerAccess.Users {
+	for username, assignments := range config.ListenerAccess.Users {
 		if !apikey.ValidName(username) {
 			return nil, errors.New("listener_access.users requires valid listener usernames")
 		}
 
+		scopes, _, err := policy.Resolve(assignments)
+		if err != nil {
+			return nil, fmt.Errorf("listener_access.users.%s: %w", username, err)
+		}
+
 		grants := make(map[string]bool, len(scopes))
 		for _, scope := range scopes {
-			if !listenerScope(scope) {
-				return nil, fmt.Errorf("listener_access.users.%s: unknown scope %q", username, scope)
-			}
-
-			if grants[scope] {
-				return nil, fmt.Errorf("listener_access.users.%s: duplicate scope %q", username, scope)
-			}
-
 			grants[scope] = true
 		}
 

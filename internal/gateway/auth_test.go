@@ -18,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/heucuva/llmgw/internal/accounting"
 	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/documents"
 	"github.com/heucuva/llmgw/internal/units"
@@ -187,10 +188,66 @@ func TestListenerAccess(t *testing.T) {
 		t.Fatal("permission change did not require a new listener")
 	}
 
-	for _, scopes := range [][]string{{"admin"}, {"chat", "chat"}, {"*"}} {
+	for _, scopes := range [][]string{{"admin"}, {"chat", "chat"}, {"chat:*"}, {"*", "role:superuser"}, {"role:missing"}, {"group:missing"}} {
 		next.ListenerAccess.Users = map[string][]string{"alice": scopes}
 		if next.Validate() == nil {
 			t.Fatal("accepted invalid scopes")
+		}
+	}
+}
+
+func TestListenerRolesAndRelations(t *testing.T) {
+	fixture := &libraryFixture{config: DefaultConfig(), t: t}
+	fixture.options.Keys = testVault(t, &fixture.config)
+	owner := fixture.issue("Owner", "owner-key", false)
+	reader := fixture.issue("reader", "reader-key", false)
+	other := fixture.issue("owner", "other-key", false)
+	access := &ListenerAccess{
+		Users: map[string][]string{
+			"Owner":  {"*"},
+			"reader": {"group:staff", scopeHealth},
+			"capped": {"role:superuser"},
+		},
+		Roles:  map[string][]string{"library": {scopeModels, scopeKeys}},
+		Groups: map[string][]string{"staff": {"role:library", "role:monitor"}},
+		Profiles: map[string]AccessProfile{
+			"limited": {Scopes: AccessRule{Allow: []string{scopeModels, scopeHealth}, Deny: []string{scopeModels}}},
+		},
+		UserProfiles: map[string]string{"capped": "limited"},
+	}
+	fixture.config.ListenerAccess = access
+	permissions, err := fixture.config.listenerPermissions()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, scope := range listenerCatalog.Permissions {
+		if !permissions.allows("Owner", scope) || permissions.allows("capped", scope) != (scope == scopeHealth) {
+			t.Fatalf("unexpected superuser or profile permission: %s", scope)
+		}
+	}
+
+	if permissions.allows("Owner", "unknown") || permissions.allows("", scopeChat) || permissions.allows("reader", scopeChat) {
+		t.Fatal("granted an unrelated permission")
+	}
+
+	fixture.start()
+	fixture.request(owner, "GET", "/livez", "", "", 200)
+	fixture.request(reader, "GET", "/v1/models", "", "", 200)
+	fixture.request(reader, "GET", "/v1/status", "", "", 200)
+	fixture.request(other, "GET", "/v1/models", "", "", 403)
+
+	for _, bad := range []ListenerAccess{
+		{Roles: map[string][]string{"monitor": {scopeChat}}},
+		{Roles: map[string][]string{"superuser": {scopeChat}}},
+		{Roles: map[string][]string{"unused": {"role:chat"}}},
+		{Groups: map[string][]string{"cycle": {"group:cycle"}}},
+		{Groups: map[string][]string{"unused": {"role:missing"}}},
+	} {
+		cfg := fixture.config
+		cfg.ListenerAccess = &bad
+		if cfg.Validate() == nil {
+			t.Fatal("accepted invalid role or group definition")
 		}
 	}
 }
@@ -313,6 +370,10 @@ func TestShareApproval(t *testing.T) {
 		ShareApproval: &ShareApprovalPolicy{TTL: units.Duration(time.Minute), MaxPending: 1},
 	}
 	path := filepath.Join(t.TempDir(), "approvals.yaml")
+	config.Operations = &accounting.Policy{Vault: apikey.Config{Vault: path + ".ops", UnlockFile: path + ".unlock"}, Days: 30}
+	if err := config.Operations.Init(config.BillingCurrency()); err != nil {
+		t.Fatal(err)
+	}
 	if err := config.Save(path); err != nil {
 		t.Fatal(err)
 	}
@@ -405,6 +466,15 @@ func TestShareApproval(t *testing.T) {
 	call(sibling, "POST", "approvals/"+id, approve, "", 403)
 	call(reviewer, "GET", "approvals/"+id, "", "", 200)
 	call(reviewer, "POST", "approvals/"+id, `{"decision":"deny"}`, "", 200)
+	ledger, err := config.Operations.Open(config.BillingCurrency())
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := ledger.Report(time.Now(), true)
+	if err != nil || len(report.Receipts) != 1 || report.Receipts[0].User != "reviewer" ||
+		report.Receipts[0].State != "deny" || report.Receipts[0].Run != id || report.Day.Calls != 0 {
+		t.Fatal("incorrect durable approval receipt", err)
+	}
 	call(alice, "PATCH", target, share, id, 403)
 	visible(false)
 	id = propose()

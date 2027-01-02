@@ -1,0 +1,66 @@
+#workspace { grid-template-columns: minmax(0,1fr); overflow-wrap: anywhere }
+#messages:empty { display: block }
+#chat > .toolbar { justify-content: start; gap: 18px }
+#end { color: var(--danger) }
+#toggle { flex: none }
+#issues { color: var(--secondary); font-variant-numeric: tabular-nums }
+#drawer {
+  position: fixed; inset: 0 auto 0 0; margin: 0; padding: 0; border: 0; border-radius: 0;
+  height: 100dvh; max-height: 100dvh; width: min(460px, 94vw); max-width: none;
+  overflow-wrap: anywhere; box-shadow: 4px 0 32px #071b1830;
+}
+#drawer[open] { display: flex; flex-direction: column }
+#drawer::backdrop { background: #071b1838 }
+#counts, .filters, .choices, #failure { display: flex; flex-wrap: wrap; align-items: center; gap: 8px }
+#counts, .filters, #profile { padding: 12px 18px; color: var(--muted); font-size: 13px }
+#profile { border-top: 1px solid var(--rule); font-family: monospace }
+#counts b { color: var(--ink) }
+.filters { padding-top: 0; gap: 2px }
+.filters button { background: transparent; border-color: transparent; color: var(--muted) }
+.filters button[aria-pressed=true] { background: var(--tint); color: var(--accent) }
+#findings { flex: 1; list-style: none; overflow-y: auto; overscroll-behavior: contain; margin: 0; padding: 0 }
+#findings li { display: flex; align-items: baseline; gap: 12px; padding: 14px 18px; border-top: 1px solid var(--rule) }
+#findings strong { display: block; font-weight: 780 }
+#findings p { margin-top: 4px }
+.badge { font: 700 12px/1.9 monospace; min-width: 50px; text-align: center; border-radius: 5px; background: var(--paper); color: var(--muted) }
+.pass { color: var(--accent); background: var(--tint) }
+.fail { color: var(--danger); background: light-dark(#fff0ec, #421e14) }
+.warn { color: light-dark(#875400, #ffcb7e); background: light-dark(#fff6da, #422f14) }
+.sugg { color: var(--secondary); background: light-dark(#edf3ff, #233349) }
+#failure { color: var(--danger); margin-bottom: 12px }
+#notice { max-height: 16dvh; overflow: auto }
+#messages .card { background: var(--paper); padding: 16px 18px; border: 1px solid var(--rule); border-radius: 12px; margin-bottom: 14px; gap: 8px }
+#messages .card h2 { font-size: 16px }
+#messages .card p { font-size: 14px }
+#messages .muted { color: var(--muted); font-size: 13px }
+#messages .card label { margin: 6px 0 }
+#messages .card button { font-size: 13px; height: auto; min-height: 38px; padding: 6px 12px }
+#messages .card pre { white-space: pre-wrap; padding: 10px; background: var(--surface); border-radius: 6px; margin: 0; user-select: all }
+.choices { margin-top: 6px }
+.card form .choices { margin-top: 12px }
+#grants p { margin-top: 6px }
+#messages #grants .grant { display: flex; gap: 10px; align-items: center; padding: 7px; margin: 0; cursor: pointer; border-radius: 6px }
+#grants .grant:hover, #grants .grant:has(:checked) { color: var(--accent); background: var(--tint) }
+#grants .grant input { width: 17px; height: 17px; margin: 0; flex: none; accent-color: var(--accent) }
+#messages #grants .superuser { padding: 12px; border: 1px solid var(--border); margin: 14px 0 6px }
+#grants .superuser small { display: block; font-weight: 560; margin-top: 3px }
+.grant-list { max-height: clamp(120px, 22dvh, 280px); overflow-y: auto; margin-top: 8px }
+.mono { font-family: monospace }
+#messages .manual-grants { font: inherit; white-space: normal; margin-top: 8px }
+.manual-grants p, .manual-grants button { margin-top: 8px }
+#composer button:not([aria-label]) { padding-inline: 9px; font-size: 13px; border-color: transparent; color: var(--accent) }
+#recall { margin: 4px 8px; font-size: 13px; cursor: pointer }
+#use-notes { width: auto; margin: 0 4px 0 0; vertical-align: middle; accent-color: var(--accent) }
+#recall small { margin-left: 4px; font-weight: 510 }
+#draft-state { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+@media (max-width: 500px) {
+  .brand > span:last-child { display: none }
+  #end, #toggle, .filters button { padding-inline: 8px; font-size: 13px }
+  #chat > .toolbar { gap: 10px; padding: 8px 12px }
+  #title { font-size: 16px }
+  #messages .card { padding: 12px }
+}
+@media (max-width: 360px) {
+  #theme { grid-template-columns: repeat(3, 30px) }
+  #commands { display: none }
+}

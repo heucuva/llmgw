@@ -232,9 +232,16 @@ func (gateway *router) generateTurn(ctx context.Context, selected reservation, r
 		Timings *modelTimings
 	}
 	completed := false
+	attempt, err := gateway.workers.stats.reserveAttempt(ctx, worker, activity.username)
+	if err != nil {
+		return planTurn{}, http.StatusTooManyRequests, err
+	}
 	start := time.Now()
 	response, err := gateway.postGeneration(ctx, selected, api, body, request.budget.limit, activity)
 	if errors.Is(err, ErrBusy) {
+		if attempt != "" {
+			gateway.workers.stats.operations.settle(attempt, start, CostTotals{MissingUsage: 1})
+		}
 		return planTurn{}, http.StatusServiceUnavailable, err
 	}
 
@@ -249,7 +256,7 @@ func (gateway *router) generateTurn(ctx context.Context, selected reservation, r
 			gateway.workers.recordResponse(worker, elapsed, completed && ctx.Err() == nil)
 		}
 
-		gateway.workers.stats.generation(worker.Name, worker.Pool, start, metrics.Usage)
+		gateway.workers.stats.finishAttempt(attempt, worker, start, metrics.Usage)
 		activity.generation(selected, upstreamStatus, elapsed, metrics.Usage, metrics.Timings)
 	}()
 

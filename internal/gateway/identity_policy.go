@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"sync"
 	"time"
 
@@ -18,34 +17,6 @@ const (
 	actionWebhook  = "webhook"
 	maxIdentityTTL = 15 * time.Minute
 )
-
-type AccessRule struct {
-	Allow []string `json:"allow,omitempty"`
-	Deny  []string `json:"deny,omitempty"`
-}
-
-func (rule AccessRule) permits(value string) bool {
-	return !slices.Contains(rule.Deny, value) && (len(rule.Allow) == 0 || slices.Contains(rule.Allow, value))
-}
-
-func (rule AccessRule) valid(known func(string) bool) bool {
-	for _, list := range [][]string{rule.Allow, rule.Deny} {
-		for i, value := range list {
-			if !known(value) || slices.Contains(list[:i], value) {
-				return false
-			}
-		}
-	}
-
-	return true
-}
-
-type AccessProfile struct {
-	Scopes       AccessRule     `json:"scopes,omitzero"`
-	Tools        AccessRule     `json:"tools,omitzero"`
-	Destinations AccessRule     `json:"destinations,omitzero"`
-	Limit        *ListenerLimit `json:"limit,omitempty"`
-}
 
 type IdentityPolicy struct {
 	TTL           units.Duration                  `json:"ttl"`
@@ -63,16 +34,6 @@ func (access *ListenerAccess) profile(username string) AccessProfile {
 	}
 
 	return access.Profiles[access.UserProfiles[username]]
-}
-
-func (access *ListenerAccess) effectiveScopes(user string) []string {
-	scopes := access.Users[user]
-	if access.UserProfiles[user] == "" {
-		return scopes
-	}
-
-	rule := access.profile(user).Scopes
-	return slices.DeleteFunc(slices.Clone(scopes), func(scope string) bool { return !rule.permits(scope) })
 }
 
 func (access *ListenerAccess) permitsTarget(user, action, target string) bool {
@@ -96,7 +57,7 @@ func (config Config) applyProfiles(permissions listenerPermissions) error {
 		return config.Sessions != nil && config.Sessions.Work != nil && config.Sessions.Work.Webhooks[name].URL != ""
 	}
 	for name, p := range access.Profiles {
-		if !routeName.MatchString(name) || !p.Scopes.valid(listenerScope) || !p.Tools.valid(tool) || !p.Destinations.valid(hook) ||
+		if !routeName.MatchString(name) || !p.Scopes.valid(listenerCatalog.Known) || !p.Tools.valid(tool) || !p.Destinations.valid(hook) ||
 			p.Limit != nil && (p.Limit.Requests < 1 || p.Limit.Window <= 0) {
 			return fmt.Errorf("listener_access.profiles.%s: invalid name, scope, target or limit", name)
 		}

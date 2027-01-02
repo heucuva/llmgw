@@ -180,11 +180,16 @@ func (chat *conversation) writeHelp(width int) error {
 		return chat.writeHelpTable(width, "Session commands:", sessionCommands)
 	}
 
-	return chat.writeHelpTable(width, "", [][]string{
+	entries := [][]string{
 		{"/new", "clear conversation"},
 		{"/help", "commands"},
 		{"/exit", "quit"},
-	})
+	}
+	if chat.markdownTerminal() {
+		entries = append(entries, []string{"/read", "read last reply"})
+	}
+
+	return chat.writeHelpTable(width, "", entries)
 }
 
 func (chat *conversation) writeFullHelp(width int, root *cobra.Command) error {
@@ -290,7 +295,7 @@ func (chat *conversation) interactive(cmd *cobra.Command, input *os.File) error 
 	ctx := cmd.Context()
 	chat.ui = newTerminalUI(input, chat.status)
 	chat.showRoute = true
-	commands := []string{"/help", "/new", "/exit"}
+	commands := []string{"/help", "/new", "/read", "/exit"}
 	if chat.session != nil {
 		commands = nil
 		for _, command := range sessionCommands {
@@ -351,6 +356,10 @@ func (chat *conversation) interactive(cmd *cobra.Command, input *os.File) error 
 
 func (chat *conversation) handleLine(cmd *cobra.Command, line string, width int) (bool, error) {
 	text := strings.TrimSpace(line)
+	if text == "/read" {
+		return false, chat.readLast(cmd.Context())
+	}
+
 	if chat.session != nil && strings.HasPrefix(text, "/") {
 		return chat.sessionCommand(cmd.Context(), text, width)
 	}
@@ -443,6 +452,10 @@ func (chat *conversation) runCommand(cmd *cobra.Command, text string) error {
 }
 
 func (chat *conversation) ask(ctx context.Context, prompt string) error {
+	return chat.askWithNotes(ctx, prompt, false)
+}
+
+func (chat *conversation) askWithNotes(ctx context.Context, prompt string, useNotes bool) error {
 	text := strings.TrimSpace(prompt)
 	if text == "" {
 		return errors.New("empty prompt")
@@ -473,6 +486,10 @@ func (chat *conversation) ask(ctx context.Context, prompt string) error {
 	}
 
 	req.Header.Set("Content-Type", "application/json")
+	if useNotes {
+		req.Header.Set(gateway.DoctorNotesHeader, "once")
+	}
+
 	clearStatus := chat.waiting()
 	response, err := chat.send(req)
 	clearStatus()
@@ -480,8 +497,8 @@ func (chat *conversation) ask(ctx context.Context, prompt string) error {
 		return err
 	}
 
-	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
+		defer response.Body.Close()
 		var failure struct{ Error struct{ Message string } }
 		json.NewDecoder(io.LimitReader(response.Body, int64(chat.settings.WithDefaults().EventBytes))).Decode(&failure)
 		return fmt.Errorf("%s: %s",
@@ -510,13 +527,17 @@ func (chat *conversation) ask(ctx context.Context, prompt string) error {
 		chat.writeRoute(route, cleanText(response.Header.Get(gateway.EndpointHeader)))
 	}
 
-	var answer strings.Builder
-	if err := readStream(response.Body, io.MultiWriter(chat.out, &answer), int(chat.settings.WithDefaults().EventBytes)); err != nil {
+	answer, err := chat.streamAnswer(response.Body, int(chat.settings.WithDefaults().EventBytes))
+	response.Body.Close()
+	if err != nil {
 		return err
 	}
 
-	fmt.Fprintln(chat.out)
-	chat.history = append(messages, message{Role: "assistant", Content: answer.String()})
+	chat.history = append(messages, message{Role: "assistant", Content: answer})
+	if chat.markdownTerminal() {
+		return chat.showAnswer(ctx, answer, false)
+	}
+
 	return nil
 }
 

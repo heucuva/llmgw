@@ -1,0 +1,1485 @@
+check Administration
+check Gateway
+check Installation
+check Listener owners
+check Privacy
+check Profile
+check Protected checks
+check Provider account
+check Provider catalogs
+check Provider credentials
+check Repair
+check Routing
+check Storage
+check Workflow backends
+check Workflow directory
+check Workflow repair
+check Workflows
+command llmgw
+command llmgw acp
+command llmgw admin
+command llmgw admin sign
+command llmgw assistant
+command llmgw assistant backup
+command llmgw assistant init
+command llmgw assistant init-state
+command llmgw assistant rekey
+command llmgw assistant relink
+command llmgw assistant remove-slot
+command llmgw assistant restore
+command llmgw backends
+command llmgw browser
+command llmgw browser preview
+command llmgw browser run
+command llmgw cache
+command llmgw cli
+command llmgw control
+command llmgw diagnostics
+command llmgw diagnostics bundle
+command llmgw diagnostics check
+command llmgw diagnostics doctor
+command llmgw diagnostics init
+command llmgw diagnostics onboarding
+command llmgw diagnostics repair
+command llmgw diagnostics usage
+command llmgw doctor
+command llmgw ecosystems
+command llmgw extensions
+command llmgw extensions control
+command llmgw extensions hub
+command llmgw extensions inspect
+command llmgw extensions pack
+command llmgw extensions scaffold
+command llmgw init
+command llmgw keys
+command llmgw keys assign
+command llmgw keys create
+command llmgw keys delete
+command llmgw keys init
+command llmgw keys list
+command llmgw keys rekey
+command llmgw keys remove-slot
+command llmgw keys rotate
+command llmgw keys upgrade
+command llmgw keys version
+command llmgw media
+command llmgw migrate
+command llmgw models
+command llmgw models runtime
+command llmgw node
+command llmgw npu
+command llmgw providers
+command llmgw providers init
+command llmgw providers login
+command llmgw providers remove
+command llmgw providers revoke
+command llmgw providers set
+command llmgw providers statement
+command llmgw recovery
+command llmgw recovery backup
+command llmgw recovery copy
+command llmgw recovery inventory
+command llmgw recovery prune
+command llmgw recovery release
+command llmgw recovery restore
+command llmgw roles
+command llmgw run
+command llmgw runs
+command llmgw runs list
+command llmgw runs resume
+command llmgw runs show
+command llmgw serve
+command llmgw service
+command llmgw setup
+command llmgw skills
+command llmgw skills inspect
+command llmgw speech
+command llmgw speech read
+command llmgw speech voices
+command llmgw status
+command llmgw talk
+command llmgw teams
+command llmgw update
+command llmgw validate
+command llmgw webchat
+command llmgw workflows
+command llmgw workflows create
+command llmgw workflows delete
+command llmgw workflows disable
+command llmgw workflows edit
+command llmgw workflows enable
+command llmgw workflows history
+command llmgw workflows list
+command llmgw workflows restore
+command llmgw workflows run
+command llmgw workflows show
+flag llmgw --admin-browser
+flag llmgw --admin-key-file
+flag llmgw --admin-passphrase
+flag llmgw --assistant-passphrase
+flag llmgw --config
+flag llmgw --provider-passphrase
+flag llmgw acp --api-key-env
+flag llmgw acp --api-key-file
+flag llmgw acp --runtime
+flag llmgw acp --workspace
+flag llmgw assistant relink --apply
+flag llmgw assistant relink --passphrase
+flag llmgw assistant restore --apply
+flag llmgw assistant restore --rollback
+flag llmgw backends --allow-project-backends
+flag llmgw backends --allow-project-workflows
+flag llmgw backends --debug
+flag llmgw backends --dir
+flag llmgw backends --output
+flag llmgw backends --team
+flag llmgw browser preview --height
+flag llmgw browser preview --html-bytes
+flag llmgw browser preview --playwright
+flag llmgw browser preview --text-bytes
+flag llmgw browser preview --timeout
+flag llmgw browser preview --width
+flag llmgw browser run --lifetime
+flag llmgw browser run --origin
+flag llmgw browser run --playwright
+flag llmgw browser run --profile
+flag llmgw browser run --timeout
+flag llmgw browser run --workspace
+flag llmgw cache --api-key-env
+flag llmgw cache --api-key-file
+flag llmgw cache --contents
+flag llmgw cache --documents
+flag llmgw cache --json
+flag llmgw cache --view
+flag llmgw cli --api-key-env
+flag llmgw cli --api-key-file
+flag llmgw cli --ca
+flag llmgw cli --classifier-npu
+flag llmgw cli --identity
+flag llmgw cli --listen
+flag llmgw cli --npu-bin
+flag llmgw cli --passphrase
+flag llmgw cli --responses
+flag llmgw cli --session
+flag llmgw cli --session-reply-bytes
+flag llmgw cli --session-request-bytes
+flag llmgw cli --session-timeout
+flag llmgw cli --show-route
+flag llmgw cli --unlock-file
+flag llmgw control --address
+flag llmgw control --api-key-env
+flag llmgw control --api-key-file
+flag llmgw control --ca
+flag llmgw control --http
+flag llmgw control --id
+flag llmgw control --identity
+flag llmgw control --input
+flag llmgw control --listen
+flag llmgw control --method
+flag llmgw control --output
+flag llmgw control --unlock-file
+flag llmgw diagnostics bundle --profile-bytes
+flag llmgw diagnostics check --profile-bytes
+flag llmgw diagnostics check --strict
+flag llmgw diagnostics doctor --profile-bytes
+flag llmgw diagnostics init --profile-bytes
+flag llmgw diagnostics onboarding --profile-bytes
+flag llmgw diagnostics repair --apply
+flag llmgw diagnostics repair --profile-bytes
+flag llmgw diagnostics usage --detail
+flag llmgw diagnostics usage --profile-bytes
+flag llmgw doctor --allow-project-backends
+flag llmgw doctor --allow-project-workflows
+flag llmgw doctor --api-key-env
+flag llmgw doctor --api-key-file
+flag llmgw doctor --debug
+flag llmgw doctor --deep
+flag llmgw doctor --dir
+flag llmgw doctor --fix
+flag llmgw doctor --json
+flag llmgw doctor --offline
+flag llmgw doctor --output
+flag llmgw doctor --team
+flag llmgw ecosystems --allow-project-backends
+flag llmgw ecosystems --allow-project-workflows
+flag llmgw ecosystems --debug
+flag llmgw ecosystems --dir
+flag llmgw ecosystems --output
+flag llmgw ecosystems --team
+flag llmgw extensions control --console-key-env
+flag llmgw extensions control --console-key-file
+flag llmgw extensions control --query
+flag llmgw extensions control --review
+flag llmgw extensions control --revision
+flag llmgw extensions control --web-port
+flag llmgw extensions hub --changelog
+flag llmgw extensions hub --display-name
+flag llmgw extensions hub --file
+flag llmgw extensions hub --publish-publicly
+flag llmgw extensions hub --sha256
+flag llmgw extensions hub --token-env
+flag llmgw extensions hub --version
+flag llmgw extensions inspect --manifest-bytes
+flag llmgw extensions inspect --memory-bytes
+flag llmgw extensions inspect --module-bytes
+flag llmgw extensions inspect --sha256
+flag llmgw extensions pack --module
+flag llmgw extensions pack --seed-file
+flag llmgw init --allow-project-backends
+flag llmgw init --allow-project-workflows
+flag llmgw init --debug
+flag llmgw init --dir
+flag llmgw init --global
+flag llmgw init --output
+flag llmgw init --project
+flag llmgw init --team
+flag llmgw keys --passphrase
+flag llmgw keys assign --name
+flag llmgw keys assign --user
+flag llmgw keys create --duration
+flag llmgw keys create --user
+flag llmgw keys delete --user
+flag llmgw keys list --user
+flag llmgw keys rotate --user
+flag llmgw media --allow-remote
+flag llmgw media --api-key-env
+flag llmgw media --api-key-file
+flag llmgw media --id
+flag llmgw media --input
+flag llmgw media --listen
+flag llmgw media --name
+flag llmgw media --output
+flag llmgw media --persona
+flag llmgw media --pool
+flag llmgw media --text-file
+flag llmgw media --type
+flag llmgw migrate --against
+flag llmgw migrate --apply
+flag llmgw migrate --kind
+flag llmgw migrate --passphrase-file
+flag llmgw models --apply
+flag llmgw models --cached
+flag llmgw models --capability
+flag llmgw models --discover
+flag llmgw models --inventory
+flag llmgw models --probe
+flag llmgw models --probe-prompt
+flag llmgw models --probe-tokens
+flag llmgw models --refresh
+flag llmgw models runtime --console-key-env
+flag llmgw models runtime --console-key-file
+flag llmgw models runtime --web-port
+flag llmgw node --ca
+flag llmgw node --grant
+flag llmgw node --identity
+flag llmgw node --policy
+flag llmgw node --unlock-file
+flag llmgw npu --bin-dir
+flag llmgw npu --runtime
+flag llmgw npu --serve
+flag llmgw npu --settings
+flag llmgw npu --tokens
+flag llmgw providers set --key-stdin
+flag llmgw recovery backup --artifact
+flag llmgw recovery backup --history
+flag llmgw recovery backup --instance
+flag llmgw recovery backup --passphrase-file
+flag llmgw recovery backup --workspace
+flag llmgw recovery copy --passphrase-file
+flag llmgw recovery inventory --profile-bytes
+flag llmgw recovery prune --apply
+flag llmgw recovery prune --keep
+flag llmgw recovery prune --passphrase-file
+flag llmgw recovery release --apply
+flag llmgw recovery release --passphrase
+flag llmgw recovery restore --apply
+flag llmgw recovery restore --passphrase-file
+flag llmgw roles --allow-project-backends
+flag llmgw roles --allow-project-workflows
+flag llmgw roles --debug
+flag llmgw roles --dir
+flag llmgw roles --output
+flag llmgw roles --team
+flag llmgw run --allow-project-backends
+flag llmgw run --allow-project-workflows
+flag llmgw run --debug
+flag llmgw run --dir
+flag llmgw run --dry-run
+flag llmgw run --output
+flag llmgw run --passphrase
+flag llmgw run --team
+flag llmgw runs --allow-project-backends
+flag llmgw runs --allow-project-workflows
+flag llmgw runs --debug
+flag llmgw runs --dir
+flag llmgw runs --output
+flag llmgw runs --passphrase
+flag llmgw runs --team
+flag llmgw runs resume --approve
+flag llmgw runs resume --deny
+flag llmgw runs resume --dry-run
+flag llmgw serve --allow-project-backends
+flag llmgw serve --allow-project-workflows
+flag llmgw serve --classifier-npu
+flag llmgw serve --console-only
+flag llmgw serve --npu-bin
+flag llmgw serve --passphrase
+flag llmgw serve --quiet
+flag llmgw serve --request-usage
+flag llmgw serve --team
+flag llmgw serve --web
+flag llmgw serve --web-port
+flag llmgw serve --workflow-approval-timeout
+flag llmgw serve --workflow-dir
+flag llmgw setup --admin
+flag llmgw setup --allow-remote
+flag llmgw setup --classification
+flag llmgw setup --classifier-model
+flag llmgw setup --classifier-url
+flag llmgw setup --costs
+flag llmgw setup --endpoint
+flag llmgw setup --escalation
+flag llmgw setup --explicit-defaults
+flag llmgw setup --listen
+flag llmgw setup --model
+flag llmgw setup --model-templates
+flag llmgw setup --non-interactive
+flag llmgw setup --operations
+flag llmgw setup --output
+flag llmgw setup --planner
+flag llmgw setup --planner-cache
+flag llmgw setup --pool
+flag llmgw setup --pull
+flag llmgw setup --read-loop
+flag llmgw setup --reasoning-watchdog
+flag llmgw setup --remove
+flag llmgw setup --remove-pool
+flag llmgw setup --rotate-admin-key
+flag llmgw setup --runtime
+flag llmgw setup --telemetry
+flag llmgw setup --web
+flag llmgw setup --worker-model
+flag llmgw skills inspect --sha256
+flag llmgw skills inspect --skill-bytes
+flag llmgw speech --timeout
+flag llmgw speech read --audio-bytes
+flag llmgw speech read --play
+flag llmgw speech read --poll-interval
+flag llmgw speech read --text-bytes
+flag llmgw speech read --voice
+flag llmgw status --api-key-env
+flag llmgw status --api-key-file
+flag llmgw status --costs
+flag llmgw status --json
+flag llmgw status --watch
+flag llmgw talk --agent
+flag llmgw talk --agent-revision
+flag llmgw talk --allow-history
+flag llmgw talk --allow-remote
+flag llmgw talk --api-key-env
+flag llmgw talk --api-key-file
+flag llmgw talk --input
+flag llmgw talk --listen
+flag llmgw talk --max-record
+flag llmgw talk --mic
+flag llmgw talk --persona
+flag llmgw talk --play
+flag llmgw talk --pool
+flag llmgw talk --revision
+flag llmgw talk --session
+flag llmgw talk --text-file
+flag llmgw talk --turn
+flag llmgw teams --allow-project-backends
+flag llmgw teams --allow-project-workflows
+flag llmgw teams --debug
+flag llmgw teams --dir
+flag llmgw teams --output
+flag llmgw teams --team
+flag llmgw update --channel
+flag llmgw update --key
+flag llmgw update --manifest
+flag llmgw update --publisher
+flag llmgw update --revision
+flag llmgw validate --allow-project-backends
+flag llmgw validate --allow-project-workflows
+flag llmgw validate --debug
+flag llmgw validate --dir
+flag llmgw validate --output
+flag llmgw validate --team
+flag llmgw webchat --api-key-env
+flag llmgw webchat --api-key-file
+flag llmgw webchat --listen
+flag llmgw webchat --timeout
+flag llmgw workflows --allow-project-backends
+flag llmgw workflows --allow-project-workflows
+flag llmgw workflows --console-key-env
+flag llmgw workflows --console-key-file
+flag llmgw workflows --debug
+flag llmgw workflows --dir
+flag llmgw workflows --live
+flag llmgw workflows --output
+flag llmgw workflows --team
+flag llmgw workflows --web-port
+flag llmgw workflows delete --yes
+flag llmgw workflows restore --yes
+flag llmgw workflows run --api-key-env
+flag llmgw workflows run --api-key-file
+flag llmgw workflows run --api-key-name
+flag llmgw workflows run --input
+flag llmgw workflows show --definition
+function catalogs
+function fail
+function gateway
+function pass
+function policyAndStorage
+function print
+function repair
+function routingAndPrivacy
+function runDoctor
+function sameDoctorProfile
+function skip
+function warn
+function workflows
+setting admin
+setting admin.allow_listener_selection
+setting admin.challenge_ttl
+setting admin.cli_browser
+setting admin.cli_port
+setting admin.console_only
+setting admin.console_settings_file
+setting admin.max_pending
+setting admin.mode
+setting admin.oidc
+setting admin.oidc.client_id
+setting admin.oidc.client_secret_env
+setting admin.oidc.issuer
+setting admin.oidc.subjects
+setting admin.passkeys_file
+setting admin.remember_listener
+setting admin.rsa_public_key
+setting admin.session_ttl
+setting admin.vault
+setting admin.vault.default_duration
+setting admin.vault.first_delay
+setting admin.vault.max_delay
+setting admin.vault.retry_window
+setting admin.vault.unlock_file
+setting admin.vault.vault
+setting admin.web
+setting admin.web_port
+setting admin.workflow_approval_timeout
+setting admin.workflow_directory
+setting agent_cards
+setting agent_teams
+setting agent_teams.guidance
+setting agent_templates
+setting agent_templates.instructions
+setting agent_templates.version
+setting agents
+setting agents.bootstrap
+setting agents.delegates
+setting agents.identity
+setting agents.instructions
+setting agents.limit
+setting agents.limit.requests
+setting agents.limit.window
+setting agents.max_output_tokens
+setting agents.memory_bytes
+setting agents.personality
+setting agents.preference_bytes
+setting agents.projects
+setting agents.team
+setting agents.template
+setting agents.tools
+setting agents.tools.allow
+setting agents.tools.limit
+setting agents.tools.limit.requests
+setting agents.tools.limit.window
+setting agents.users
+setting agents.workspace
+setting agents.workspace.max_bytes
+setting agents.workspace.projects
+setting agents.workspace.projects.guidance_sha256
+setting agents.workspace.projects.path
+setting allow_remote
+setting anthropic_aliases
+setting anthropic_listener
+setting api_keys
+setting api_keys.default_duration
+setting api_keys.first_delay
+setting api_keys.max_delay
+setting api_keys.retry_window
+setting api_keys.unlock_file
+setting api_keys.vault
+setting assistant_vault
+setting assistant_vault.default_duration
+setting assistant_vault.first_delay
+setting assistant_vault.max_delay
+setting assistant_vault.retry_window
+setting assistant_vault.unlock_file
+setting assistant_vault.vault
+setting classification
+setting classification.categories
+setting classification.categories.description
+setting classification.categories.disabled
+setting classification.categories.examples
+setting classification.category_prompt
+setting classification.labels
+setting classification.labels.description
+setting classification.labels.disabled
+setting classification.labels.examples
+setting classification.media_placeholder
+setting classification.prompt
+setting classification.retry_pool
+setting classification.tool_placeholder
+setting costs
+setting costs.catalog_dir
+setting costs.currency
+setting costs.enabled
+setting costs.long_context
+setting costs.long_context.above_input_tokens
+setting costs.long_context.per_million
+setting costs.long_context.per_million.cache_write
+setting costs.long_context.per_million.cache_write_12h
+setting costs.long_context.per_million.cache_write_1h
+setting costs.long_context.per_million.cache_write_5m
+setting costs.long_context.per_million.cached_input
+setting costs.long_context.per_million.input
+setting costs.long_context.per_million.output
+setting costs.monthly_budget
+setting costs.per_million
+setting costs.per_million.cache_write
+setting costs.per_million.cache_write_12h
+setting costs.per_million.cache_write_1h
+setting costs.per_million.cache_write_5m
+setting costs.per_million.cached_input
+setting costs.per_million.input
+setting costs.per_million.output
+setting costs.use_catalog
+setting default_provider_account
+setting embedding_spaces
+setting embedding_spaces.dimensions
+setting embedding_spaces.max_batch
+setting embedding_spaces.replicas
+setting endpoints
+setting endpoints.account
+setting endpoints.anthropic
+setting endpoints.anthropic.adaptive_thinking
+setting endpoints.anthropic.betas
+setting endpoints.anthropic.cache_ttl
+setting endpoints.anthropic.default_output_tokens
+setting endpoints.anthropic.disable_forced_tools
+setting endpoints.anthropic.disable_sampling
+setting endpoints.anthropic.disable_structured_output
+setting endpoints.anthropic.request_cache
+setting endpoints.anthropic.service_tier
+setting endpoints.apis
+setting endpoints.base_url
+setting endpoints.capacity
+setting endpoints.chat_tool_reasoning_effort
+setting endpoints.context_tokens
+setting endpoints.cooldown
+setting endpoints.cooldown_requests
+setting endpoints.disable_chat_tools
+setting endpoints.disabled
+setting endpoints.exceptional
+setting endpoints.fixed_reasoning_effort
+setting endpoints.key_env
+setting endpoints.max_input_tokens
+setting endpoints.max_output_tokens
+setting endpoints.model
+setting endpoints.name
+setting endpoints.npu
+setting endpoints.npu.backend
+setting endpoints.npu.bin_dir
+setting endpoints.npu.context_tokens
+setting endpoints.npu.disable_recovery
+setting endpoints.npu.dispatch_prompt
+setting endpoints.npu.dispatch_tokens
+setting endpoints.npu.event_bytes
+setting endpoints.npu.idle_timeout
+setting endpoints.npu.parallel
+setting endpoints.npu.probe_bytes
+setting endpoints.npu.probe_interval
+setting endpoints.npu.probe_timeout
+setting endpoints.npu.recovery_interval
+setting endpoints.npu.replacement_timeout
+setting endpoints.npu.reply_bytes
+setting endpoints.npu.request_bytes
+setting endpoints.npu.score_count
+setting endpoints.npu.score_prompt
+setting endpoints.npu.startup_timeout
+setting endpoints.npu.warmup
+setting endpoints.openrouter_provider
+setting endpoints.priority
+setting endpoints.protocol
+setting endpoints.reasoning_effort
+setting endpoints.reasoning_efforts
+setting endpoints.remote
+setting endpoints.schedule
+setting endpoints.specialties
+setting endpoints.token_counter
+setting endpoints.vision
+setting endpoints.workloads
+setting escalation
+setting escalation.cooldown
+setting escalation.schedule
+setting escalation.strategy
+setting explicit_defaults
+setting extensions
+setting extensions.directory
+setting extensions.feeds
+setting extensions.feeds.directory
+setting extensions.feeds.sha256
+setting extensions.feeds.url
+setting extensions.input_bytes
+setting extensions.max_concurrent
+setting extensions.memory_bytes
+setting extensions.output_bytes
+setting extensions.package_bytes
+setting extensions.publishers
+setting extensions.slots
+setting extensions.slots.args
+setting extensions.slots.capability
+setting extensions.slots.events
+setting extensions.slots.executable
+setting extensions.slots.feed
+setting extensions.slots.model
+setting extensions.slots.publisher
+setting extensions.slots.sha256
+setting extensions.slots.users
+setting extensions.slots.versions
+setting extensions.slots.versions.args
+setting extensions.slots.versions.executable
+setting extensions.slots.versions.sha256
+setting extensions.timeout
+setting listen
+setting listener_access
+setting listener_access.identity
+setting listener_access.identity.bindings
+setting listener_access.identity.bindings.account
+setting listener_access.identity.bindings.agent
+setting listener_access.identity.bindings.peer
+setting listener_access.identity.bindings.project
+setting listener_access.identity.bindings.thread
+setting listener_access.identity.max_pending
+setting listener_access.identity.max_receipts
+setting listener_access.identity.registrations
+setting listener_access.identity.registrations.bridge
+setting listener_access.identity.registrations.key_name
+setting listener_access.identity.registrations.profile
+setting listener_access.identity.registrations.sender
+setting listener_access.identity.registrations.sender.account
+setting listener_access.identity.registrations.sender.channel
+setting listener_access.identity.registrations.sender.device
+setting listener_access.identity.registrations.sender.group
+setting listener_access.identity.registrations.sender.peer
+setting listener_access.identity.registrations.user
+setting listener_access.identity.tools
+setting listener_access.identity.ttl
+setting listener_access.identity.webhooks
+setting listener_access.limits
+setting listener_access.limits.requests
+setting listener_access.limits.window
+setting listener_access.profiles
+setting listener_access.profiles.destinations
+setting listener_access.profiles.destinations.allow
+setting listener_access.profiles.destinations.deny
+setting listener_access.profiles.limit
+setting listener_access.profiles.limit.requests
+setting listener_access.profiles.limit.window
+setting listener_access.profiles.scopes
+setting listener_access.profiles.scopes.allow
+setting listener_access.profiles.scopes.deny
+setting listener_access.profiles.tools
+setting listener_access.profiles.tools.allow
+setting listener_access.profiles.tools.deny
+setting listener_access.share_approval
+setting listener_access.share_approval.max_pending
+setting listener_access.share_approval.ttl
+setting listener_access.user_profiles
+setting listener_access.users
+setting local_runtimes
+setting local_runtimes.budget
+setting local_runtimes.servers
+setting local_runtimes.servers.allow_pull
+setting local_runtimes.servers.directory
+setting local_runtimes.servers.executable
+setting local_runtimes.servers.gguf
+setting local_runtimes.servers.gguf_sha256
+setting local_runtimes.servers.kind
+setting local_runtimes.servers.manifest
+setting local_runtimes.servers.memory
+setting local_runtimes.servers.sha256
+setting managed_tools
+setting managed_tools.input_bytes
+setting managed_tools.max_concurrent
+setting managed_tools.max_program_steps
+setting managed_tools.mcp_resources
+setting managed_tools.memory_bytes
+setting managed_tools.module_bytes
+setting managed_tools.output_bytes
+setting managed_tools.processes
+setting managed_tools.processes.max_handles
+setting managed_tools.processes.ttl
+setting managed_tools.timeout
+setting managed_tools.tools
+setting managed_tools.tools.command
+setting managed_tools.tools.command.args
+setting managed_tools.tools.command.background
+setting managed_tools.tools.command.env
+setting managed_tools.tools.command.mounts
+setting managed_tools.tools.description
+setting managed_tools.tools.kind
+setting managed_tools.tools.module
+setting managed_tools.tools.project
+setting managed_tools.tools.sha256
+setting managed_tools.tools.users
+setting managed_tools.tools.verify
+setting managed_tools.worktrees
+setting managed_tools.worktrees.max_bytes
+setting managed_tools.worktrees.max_trees
+setting managed_tools.worktrees.projects
+setting managed_tools.worktrees.projects.files
+setting managed_tools.worktrees.projects.root
+setting mcp
+setting mcp.connections
+setting mcp.connections.account
+setting mcp.connections.agents
+setting mcp.connections.apps
+setting mcp.connections.args
+setting mcp.connections.bearer_env
+setting mcp.connections.event_source
+setting mcp.connections.executable
+setting mcp.connections.prompts
+setting mcp.connections.relay
+setting mcp.connections.resources
+setting mcp.connections.sha256
+setting mcp.connections.tools
+setting mcp.connections.url
+setting mcp.connections.users
+setting mcp.export_sessions
+setting mcp.export_tools
+setting mcp.max_bytes
+setting mcp.max_grants
+setting mcp.timeout
+setting mcp.ttl
+setting models
+setting models.account
+setting models.anthropic
+setting models.anthropic.adaptive_thinking
+setting models.anthropic.betas
+setting models.anthropic.cache_ttl
+setting models.anthropic.default_output_tokens
+setting models.anthropic.disable_forced_tools
+setting models.anthropic.disable_sampling
+setting models.anthropic.disable_structured_output
+setting models.anthropic.request_cache
+setting models.anthropic.service_tier
+setting models.apis
+setting models.base_url
+setting models.capability
+setting models.capacity
+setting models.chat_tool_reasoning_effort
+setting models.context_tokens
+setting models.cooldown
+setting models.cooldown_requests
+setting models.disable_chat_tools
+setting models.disabled
+setting models.fixed_reasoning_effort
+setting models.key_env
+setting models.max_input_tokens
+setting models.max_output_tokens
+setting models.model
+setting models.name
+setting models.npu
+setting models.npu.backend
+setting models.npu.bin_dir
+setting models.npu.context_tokens
+setting models.npu.disable_recovery
+setting models.npu.dispatch_prompt
+setting models.npu.dispatch_tokens
+setting models.npu.event_bytes
+setting models.npu.idle_timeout
+setting models.npu.parallel
+setting models.npu.probe_bytes
+setting models.npu.probe_interval
+setting models.npu.probe_timeout
+setting models.npu.recovery_interval
+setting models.npu.replacement_timeout
+setting models.npu.reply_bytes
+setting models.npu.request_bytes
+setting models.npu.score_count
+setting models.npu.score_prompt
+setting models.npu.startup_timeout
+setting models.npu.warmup
+setting models.openrouter_provider
+setting models.planning_api
+setting models.pricing_provider
+setting models.priority
+setting models.protocol
+setting models.reasoning_effort
+setting models.reasoning_efforts
+setting models.remote
+setting models.schedule
+setting models.specialties
+setting models.task_capabilities
+setting models.token_counter
+setting models.vision
+setting notifications
+setting notifications.code_ttl
+setting notifications.grant_ttl
+setting notifications.max_clients
+setting notifications.max_messages
+setting notifications.text_bytes
+setting openai_files
+setting openai_files.max_bytes
+setting openai_files.max_files
+setting openai_files.pdf_models
+setting openai_files.pool
+setting openai_files.private
+setting operations
+setting operations.limits
+setting operations.limits.alert_percent
+setting operations.limits.attempts
+setting operations.limits.provider
+setting operations.limits.spend
+setting operations.limits.user
+setting operations.limits.window
+setting operations.reserve_per_attempt
+setting operations.retention_days
+setting operations.vault
+setting operations.vault.default_duration
+setting operations.vault.first_delay
+setting operations.vault.max_delay
+setting operations.vault.retry_window
+setting operations.vault.unlock_file
+setting operations.vault.vault
+setting planner
+setting planner.available_id_label
+setting planner.capacity_recoveries
+setting planner.capacity_recovery_prompt
+setting planner.chat_fallback_on_invalid_input
+setting planner.checkpoint_template
+setting planner.client_prompt
+setting planner.client_tools
+setting planner.compaction
+setting planner.compaction.adaptive
+setting planner.compaction.adaptive.checkpoint_label
+setting planner.compaction.adaptive.checkpoint_runes
+setting planner.compaction.adaptive.keep_recent_tools
+setting planner.compaction.adaptive.signal_pattern
+setting planner.compaction.adaptive.similarity_percent
+setting planner.compaction.adaptive.similarity_window
+setting planner.compaction.adaptive.stages
+setting planner.compaction.adaptive.target_percent
+setting planner.compaction.adaptive.tool_error_pattern
+setting planner.compaction.adaptive.trigger_percent
+setting planner.compaction.excerpt_runes
+setting planner.compaction.input_min_excerpt_runes
+setting planner.compaction.input_recounts
+setting planner.compaction.keep_first_turns
+setting planner.compaction.keep_last_turns
+setting planner.compaction.local_omission_fallback
+setting planner.compaction.methods
+setting planner.compaction.min_savings_bytes
+setting planner.compaction.omission
+setting planner.compaction.on_input_overflow
+setting planner.compaction.overflow_message
+setting planner.compaction.retries
+setting planner.compaction.specialist_escalation
+setting planner.compaction.specialist_escalation.allowed_destination_pools
+setting planner.compaction.specialist_escalation.allowed_source_pools
+setting planner.compaction.specialist_escalation.denied_destination_pools
+setting planner.compaction.specialist_escalation.denied_source_pools
+setting planner.compaction.specialist_escalation.edit_protocol
+setting planner.compaction.specialist_escalation.enabled
+setting planner.compaction.specialist_escalation.local_only
+setting planner.compaction.specialist_escalation.max_edit_rounds
+setting planner.compaction.specialist_escalation.max_edits
+setting planner.compaction.specialist_escalation.max_edits_per_round
+setting planner.compaction.specialist_escalation.pools
+setting planner.compaction.specialist_escalation.summary_label
+setting planner.compaction.specialist_escalation.summary_marker
+setting planner.compaction.strategy
+setting planner.compaction.summary_input_bytes
+setting planner.compaction.summary_max_tokens
+setting planner.compaction.summary_prompt
+setting planner.completed_label
+setting planner.component_bytes
+setting planner.conflict_message
+setting planner.conflicting_id_label
+setting planner.continuation_message
+setting planner.continue_pattern
+setting planner.delegation_retries
+setting planner.delegation_retry_prompt
+setting planner.finish_pattern
+setting planner.followup_workload
+setting planner.max_calls
+setting planner.max_components
+setting planner.max_queued_calls
+setting planner.missing_tool_state
+setting planner.mode
+setting planner.output_recoveries
+setting planner.output_recovery_prompt
+setting planner.outstanding_label
+setting planner.prompt
+setting planner.read_page_bytes
+setting planner.recovery_prompt
+setting planner.recovery_reply
+setting planner.redeliver_interrupted
+setting planner.require_first_action
+setting planner.resume_hint
+setting planner.review_prompt
+setting planner.revision_prompt
+setting planner.role_routes
+setting planner.soft_rounds
+setting planner.stream_error_message
+setting planner.stream_progress
+setting planner.stream_upstream_responses
+setting planner.summary_runes
+setting planner.task_prompt
+setting planner.tool_call_retries
+setting planner.tool_call_retry_prompt
+setting planner.tool_descriptions
+setting planner.worker_prompt
+setting planner.workflow_label
+setting planner.workflows
+setting planner_cache
+setting planner_cache.directory
+setting planner_cache.eviction_retry
+setting planner_cache.idle_ttl
+setting planner_cache.lead_percent
+setting planner_cache.lru_percent
+setting planner_cache.max_matches
+setting planner_cache.persistent
+setting planner_cache.preview_bytes
+setting planner_cache.quota_bytes
+setting planner_cache.snapshots_per_plan
+setting planner_cache.snapshots_per_plan.Count
+setting planner_cache.snapshots_per_plan.Full
+setting pools
+setting pools.capacity
+setting pools.classifications
+setting pools.defaults
+setting pools.defaults.context_tokens
+setting pools.defaults.cooldown
+setting pools.defaults.cooldown_requests
+setting pools.defaults.max_input_tokens
+setting pools.defaults.max_output_tokens
+setting pools.defaults.priority
+setting pools.defaults.reasoning_effort
+setting pools.defaults.schedule
+setting pools.defaults.specialties
+setting pools.disabled
+setting pools.members
+setting pools.members.capacity
+setting pools.members.context_tokens
+setting pools.members.cooldown
+setting pools.members.cooldown_requests
+setting pools.members.disabled
+setting pools.members.max_input_tokens
+setting pools.members.max_output_tokens
+setting pools.members.model
+setting pools.members.priority
+setting pools.members.reasoning_effort
+setting pools.members.schedule
+setting pools.members.specialties
+setting pools.name
+setting pools.priority
+setting pools.reasoning_effort_map
+setting pools.strategy
+setting provider_accounts
+setting provider_accounts.base_url
+setting provider_accounts.disabled
+setting provider_accounts.expires_at
+setting provider_accounts.fallback_group
+setting provider_accounts.key_env
+setting provider_accounts.oauth
+setting provider_accounts.oauth.client_id
+setting provider_accounts.oauth.device_endpoint
+setting provider_accounts.oauth.issuer
+setting provider_accounts.oauth.revoke_endpoint
+setting provider_accounts.oauth.scopes
+setting provider_accounts.oauth.token_endpoint
+setting provider_accounts.organization
+setting provider_accounts.owner
+setting provider_accounts.protocol
+setting provider_accounts.region
+setting provider_accounts.vault
+setting provider_contracts
+setting provider_vault
+setting provider_vault.default_duration
+setting provider_vault.first_delay
+setting provider_vault.max_delay
+setting provider_vault.retry_window
+setting provider_vault.unlock_file
+setting provider_vault.vault
+setting purposes
+setting purposes.apis
+setting purposes.decisions
+setting purposes.pool
+setting purposes.users
+setting read_loop
+setting read_loop.action_history
+setting read_loop.action_stop_reply
+setting read_loop.background_notice
+setting read_loop.cache_ranges
+setting read_loop.cache_reject
+setting read_loop.cache_ttl
+setting read_loop.cache_view
+setting read_loop.command_notice
+setting read_loop.edit_failure
+setting read_loop.edit_notice
+setting read_loop.edit_tools
+setting read_loop.enabled
+setting read_loop.file_guidance
+setting read_loop.guidance
+setting read_loop.max_background_starts
+setting read_loop.max_corrections
+setting read_loop.max_identical
+setting read_loop.max_identical_commands
+setting read_loop.max_identical_edits
+setting read_loop.max_merge_lines
+setting read_loop.max_reads
+setting read_loop.max_sequential
+setting read_loop.page_lines
+setting read_loop.page_message
+setting read_loop.prefer_native
+setting read_loop.read_tools
+setting read_loop.read_ttl
+setting read_loop.repeat_message
+setting read_loop.shell_tools
+setting read_loop.stop_reply
+setting read_loop.total_message
+setting reasoning_watchdog
+setting reasoning_watchdog.history_windows
+setting reasoning_watchdog.max_attempts
+setting reasoning_watchdog.models
+setting reasoning_watchdog.observe_only
+setting reasoning_watchdog.rescue_message
+setting reasoning_watchdog.revision_words
+setting reasoning_watchdog.stop_score
+setting reasoning_watchdog.sustained_windows
+setting reasoning_watchdog.warn_score
+setting reasoning_watchdog.weights
+setting reasoning_watchdog.weights.budget
+setting reasoning_watchdog.weights.cycling
+setting reasoning_watchdog.weights.low_novelty
+setting reasoning_watchdog.weights.repetition
+setting reasoning_watchdog.weights.revision
+setting reasoning_watchdog.window_words
+setting research
+setting research.max_concurrent
+setting research.response_bytes
+setting research.sources
+setting research.sources.url
+setting research.sources.users
+setting research.text_bytes
+setting research.timeout
+setting research.web
+setting research.web.max_redirects
+setting research.web.max_results
+setting research.web.providers
+setting research.web.providers.endpoint
+setting research.web.providers.key_env
+setting research.web.providers.kind
+setting research.web.providers.model
+setting research.web.providers.usd_per_call
+setting research.web.reports
+setting research.web.reports.max_bytes
+setting research.web.reports.max_follow
+setting research.web.reports.max_jobs
+setting research.web.reports.max_sources
+setting research.web.reports.model_tokens
+setting research.web.reports.retention
+setting research.web.reports.timeout
+setting research.web.users
+setting research.web.users.hosts
+setting research.web.users.providers
+setting research.web.users.public
+setting router
+setting router.allow_limits
+setting router.cache_workloads
+setting router.create_prompt
+setting router.default
+setting router.enabled
+setting router.max_active_per_key
+setting router.personal
+setting router.rules
+setting router.rules.then
+setting router.rules.when
+setting router.selectable
+setting router.workflow_prompt
+setting router.workloads
+setting router.workloads.then
+setting router.workloads.when
+setting rules
+setting rules.category
+setting rules.category.then
+setting rules.category.when
+setting rules.classify
+setting rules.classify.then
+setting rules.classify.then.effort_order
+setting rules.classify.then.max_response_bytes
+setting rules.classify.then.max_tokens
+setting rules.classify.then.npu_retries
+setting rules.classify.then.sample_runes
+setting rules.classify.then.sample_separator
+setting rules.classify.then.temperature
+setting rules.classify.then.timeout
+setting rules.classify.then.watch_npu
+setting rules.classify.when
+setting rules.escalation
+setting rules.escalation.then
+setting rules.escalation.then.deduplicate_by
+setting rules.escalation.then.judge
+setting rules.escalation.then.judge.examples
+setting rules.escalation.then.judge.examples.solver
+setting rules.escalation.then.judge.examples.task
+setting rules.escalation.then.judge.ordinary
+setting rules.escalation.then.judge.prompt
+setting rules.escalation.then.judge.specialist
+setting rules.escalation.then.promote
+setting rules.escalation.then.skip
+setting rules.escalation.when
+setting rules.overflow
+setting rules.overflow.then
+setting rules.overflow.when
+setting rules.promoted_label
+setting rules.promoted_label.then
+setting rules.promoted_label.when
+setting rules.queue
+setting rules.queue.then
+setting rules.queue.then.backoff_factor
+setting rules.queue.then.initial_backoff
+setting rules.queue.then.max_backoff
+setting rules.queue.then.max_waiters
+setting rules.queue.then.timeout
+setting rules.queue.then.wait_inactive
+setting rules.queue.when
+setting rules.response_loop
+setting rules.response_loop.then
+setting rules.response_loop.then.max_tools
+setting rules.response_loop.then.min_repeats
+setting rules.response_loop.then.min_runes
+setting rules.response_loop.then.min_words
+setting rules.response_loop.then.period_runes
+setting rules.response_loop.then.retry_window
+setting rules.response_loop.then.similarity
+setting rules.response_loop.then.stride
+setting rules.response_loop.then.tool_bytes
+setting rules.response_loop.when
+setting rules.route
+setting rules.route.then
+setting rules.route.then.prefer
+setting rules.route.then.workflow
+setting rules.route.when
+setting rules.specialty
+setting rules.specialty.then
+setting rules.specialty.when
+setting runtime
+setting runtime.busy_status
+setting runtime.cache_documents
+setting runtime.cache_json
+setting runtime.chat_reserve
+setting runtime.cli_responses
+setting runtime.cli_show_route
+setting runtime.console_bytes
+setting runtime.console_key_bytes
+setting runtime.count_bytes
+setting runtime.error_bytes
+setting runtime.estimate_image_tokens
+setting runtime.estimate_margin_percent
+setting runtime.event_bytes
+setting runtime.fastest_refresh
+setting runtime.fastest_samples
+setting runtime.header_bytes
+setting runtime.header_timeout
+setting runtime.help_width
+setting runtime.history_prefixes
+setting runtime.history_users
+setting runtime.identifier_bytes
+setting runtime.idle_timeout
+setting runtime.item_reserve
+setting runtime.latency_samples
+setting runtime.loop_retries
+setting runtime.metric_bytes
+setting runtime.npu_port
+setting runtime.npu_tokens
+setting runtime.ollama_binary
+setting runtime.ollama_interval
+setting runtime.ollama_port
+setting runtime.ollama_startup
+setting runtime.ollama_timeout
+setting runtime.parameter_bytes
+setting runtime.probe_timeout
+setting runtime.profile_indent
+setting runtime.profile_interval
+setting runtime.progress_interval
+setting runtime.quiet
+setting runtime.quota_cooldown
+setting runtime.quota_message
+setting runtime.quota_status
+setting runtime.read_timeout
+setting runtime.refresh_interval
+setting runtime.refresh_timeout
+setting runtime.reply_bytes
+setting runtime.request_bytes
+setting runtime.request_timeout
+setting runtime.request_usage
+setting runtime.retry_after
+setting runtime.retry_context
+setting runtime.scroll_margin
+setting runtime.status_costs
+setting runtime.status_json
+setting runtime.status_minutes
+setting runtime.status_watch
+setting runtime.workflow_debug
+setting runtime.workflow_output
+setting runtime.workflow_team
+setting sessions
+setting sessions.allow_thread_links
+setting sessions.attachments
+setting sessions.attachments.max_bytes
+setting sessions.attachments.max_file_bytes
+setting sessions.attachments.max_files
+setting sessions.coding
+setting sessions.coding.idle_ttl
+setting sessions.coding.inbound
+setting sessions.coding.inbound.runtime
+setting sessions.coding.inbound.workspace
+setting sessions.coding.max_bytes
+setting sessions.coding.max_concurrent
+setting sessions.coding.max_sessions
+setting sessions.coding.runtimes
+setting sessions.coding.runtimes.adapter
+setting sessions.coding.runtimes.args
+setting sessions.coding.runtimes.bearer_env
+setting sessions.coding.runtimes.executable
+setting sessions.coding.runtimes.home
+setting sessions.coding.runtimes.peers
+setting sessions.coding.runtimes.permissions
+setting sessions.coding.runtimes.sha256
+setting sessions.coding.runtimes.url
+setting sessions.coding.runtimes.user
+setting sessions.coding.runtimes.workspaces
+setting sessions.coding.timeout
+setting sessions.control
+setting sessions.control.admin_http
+setting sessions.control.certificate
+setting sessions.control.discovery
+setting sessions.control.invite_ttl
+setting sessions.control.listen
+setting sessions.control.max_connections
+setting sessions.control.max_devices
+setting sessions.control.node_commands
+setting sessions.control.node_models
+setting sessions.control.node_models.device
+setting sessions.control.node_models.service
+setting sessions.control.node_models.users
+setting sessions.control.openclaw
+setting sessions.control.private_key
+setting sessions.daily
+setting sessions.daily.interactive_widgets
+setting sessions.daily.offline_drafts
+setting sessions.detached_queue
+setting sessions.detached_queue.max_followups
+setting sessions.detached_queue.max_per_owner
+setting sessions.detached_queue.max_waiting
+setting sessions.flows
+setting sessions.flows.definitions
+setting sessions.flows.definitions.inputs
+setting sessions.flows.definitions.steps
+setting sessions.flows.definitions.steps.args
+setting sessions.flows.definitions.steps.depends_on
+setting sessions.flows.definitions.steps.for_each
+setting sessions.flows.definitions.steps.max_items
+setting sessions.flows.definitions.steps.name
+setting sessions.flows.definitions.steps.outputs
+setting sessions.flows.definitions.steps.prompt
+setting sessions.flows.definitions.steps.responder
+setting sessions.flows.definitions.steps.reviewer
+setting sessions.flows.definitions.steps.tool
+setting sessions.flows.definitions.steps.ttl
+setting sessions.flows.definitions.steps.type
+setting sessions.flows.definitions.steps.when
+setting sessions.flows.definitions.steps.when.equals
+setting sessions.flows.definitions.steps.when.ref
+setting sessions.flows.definitions.users
+setting sessions.flows.definitions.version
+setting sessions.flows.max_bytes
+setting sessions.flows.max_runs
+setting sessions.flows.max_steps
+setting sessions.idle_ttl
+setting sessions.incognito
+setting sessions.incognito.max_bytes
+setting sessions.incognito.max_sessions
+setting sessions.incognito.max_turns
+setting sessions.incognito.model
+setting sessions.incognito.ttl
+setting sessions.live_replay_bytes
+setting sessions.max_children
+setting sessions.max_control_connections
+setting sessions.max_detached
+setting sessions.media
+setting sessions.media.max_bytes
+setting sessions.media.max_concurrent
+setting sessions.media.max_duration
+setting sessions.media.max_file_bytes
+setting sessions.media.max_files
+setting sessions.media.max_pages
+setting sessions.media.max_pixels
+setting sessions.media.pools
+setting sessions.media.pools.capacity
+setting sessions.media.pools.endpoints
+setting sessions.media.pools.key_env
+setting sessions.media.pools.model
+setting sessions.media.pools.operation
+setting sessions.media.pools.output_hosts
+setting sessions.media.pools.protocol
+setting sessions.media.pools.unit
+setting sessions.media.pools.usd_per_unit
+setting sessions.media.pools.users
+setting sessions.media.pools.voices
+setting sessions.media.pools.voices.instructions
+setting sessions.media.pools.voices.voice
+setting sessions.media.timeout
+setting sessions.media.tools
+setting sessions.media.tools.path
+setting sessions.media.tools.sha256
+setting sessions.media.ttl
+setting sessions.memory
+setting sessions.memory.capture
+setting sessions.memory.capture.draft_ttl
+setting sessions.memory.capture.keep_turns
+setting sessions.memory.evidence
+setting sessions.memory.evidence.max_bytes
+setting sessions.memory.evidence.max_revisions
+setting sessions.memory.knowledge
+setting sessions.memory.knowledge.groups
+setting sessions.memory.knowledge.groups.editors
+setting sessions.memory.knowledge.groups.readers
+setting sessions.memory.knowledge.max_bytes
+setting sessions.memory.knowledge.max_facts
+setting sessions.memory.knowledge.max_revisions
+setting sessions.memory.maintenance_interval
+setting sessions.memory.max_bytes
+setting sessions.memory.max_notes
+setting sessions.memory.recall
+setting sessions.memory.recall.allow_active
+setting sessions.memory.recall.allow_attach
+setting sessions.memory.recall.embedding_space
+setting sessions.memory.recall.max_bytes
+setting sessions.memory.recall.max_results
+setting sessions.quota_bytes
+setting sessions.reminders
+setting sessions.reminders.max_bytes
+setting sessions.reminders.max_reminders
+setting sessions.reminders.min_interval
+setting sessions.sharing
+setting sessions.sharing.max_grants
+setting sessions.sharing.ttl
+setting sessions.skills
+setting sessions.skills.context_bytes
+setting sessions.skills.max_bytes
+setting sessions.skills.max_skills
+setting sessions.skills.max_versions
+setting sessions.skills.roots
+setting sessions.skills.roots.agents
+setting sessions.skills.roots.directory
+setting sessions.skills.roots.pins
+setting sessions.skills.roots.pins.dependencies
+setting sessions.skills.roots.pins.override
+setting sessions.skills.roots.pins.platforms
+setting sessions.skills.roots.pins.resources
+setting sessions.skills.roots.pins.sha256
+setting sessions.skills.roots.project
+setting sessions.skills.roots.source
+setting sessions.skills.roots.users
+setting sessions.tool_history_bytes
+setting sessions.webchat
+setting sessions.webchat.code_ttl
+setting sessions.webchat.grant_ttl
+setting sessions.webchat.listen
+setting sessions.webchat.max_codes
+setting sessions.webchat.max_grants
+setting sessions.work
+setting sessions.work.backoff
+setting sessions.work.lanes
+setting sessions.work.lanes.agents
+setting sessions.work.lanes.capacity
+setting sessions.work.lanes.input_tokens
+setting sessions.work.lanes.micros_per_token
+setting sessions.work.lanes.model
+setting sessions.work.lanes.output_tokens
+setting sessions.work.lanes.parallel
+setting sessions.work.max_children
+setting sessions.work.max_depth
+setting sessions.work.max_duration
+setting sessions.work.max_events
+setting sessions.work.max_items
+setting sessions.work.max_micros
+setting sessions.work.max_per_owner
+setting sessions.work.max_retries
+setting sessions.work.max_tokens
+setting sessions.work.sources
+setting sessions.work.sources.bridge
+setting sessions.work.sources.key_name
+setting sessions.work.sources.kind
+setting sessions.work.sources.users
+setting sessions.work.webhooks
+setting sessions.work.webhooks.key_env
+setting sessions.work.webhooks.url
+setting sessions.work.webhooks.users
+setting telemetry
+setting telemetry.otlp
+setting telemetry.prometheus
+setting telemetry.trace_percent
+setting user_provider_accounts
+setting workflows
+setting workflows.client_contract
+setting workflows.client_delegation
+setting workflows.client_prompt
+setting workflows.deleted
+setting workflows.description
+setting workflows.disabled
+setting workflows.event_limit
+setting workflows.inputs
+setting workflows.inputs.default
+setting workflows.inputs.label
+setting workflows.inputs.options
+setting workflows.inputs.options.label
+setting workflows.inputs.options.pool
+setting workflows.inputs.options.route
+setting workflows.inputs.options.value
+setting workflows.inputs.type
+setting workflows.max_concurrent
+setting workflows.max_queued
+setting workflows.max_tasks
+setting workflows.priorities
+setting workflows.read_loop
+setting workflows.read_loop.max_corrections
+setting workflows.read_loop.max_identical
+setting workflows.read_loop.max_reads
+setting workflows.read_loop.max_sequential
+setting workflows.read_loop.page_lines
+setting workflows.read_loop.read_ttl
+setting workflows.require_first_action
+setting workflows.revision_prompt
+setting workflows.role_routes
+setting workflows.roles
+setting workflows.steps
+setting workflows.steps.category_pools
+setting workflows.steps.depends_on
+setting workflows.steps.name
+setting workflows.steps.pool
+setting workflows.steps.pool_from
+setting workflows.steps.prompt
+setting workflows.steps.role
+setting workflows.steps.type
+setting workflows.steps.workload
+setting workflows.task_prompt
+setting workflows.task_timeout
+setting workflows.todo_tool
+setting workflows.worker_prompt

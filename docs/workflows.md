@@ -371,8 +371,16 @@ to change it. `validate` permits unresolved arguments. `run --dry-run` requires 
 arguments but does not execute commands, call models or write history. Future step
 outputs and loop items remain placeholders.
 
-`doctor` checks discovered definitions and reports local backend availability without
-contacting providers. `backends`, `roles`, `teams` and `ecosystems` inspect the resolved
+The [gateway-wide doctor](operations.md#diagnostics-and-usage) checks discovered
+definitions and reports local backend availability without contacting providers
+unless you specify `--deep`. If the project directory is missing, it warns,
+skips project discovery and continues checking global workflows and backends.
+Use `llmgw doctor --dir .` to check the current project, correct
+`runtime.workflow_directory`, or use `llmgw doctor --fix` to review creation
+of the configured directory. Workflow execution still requires an existing
+project directory.
+
+`backends`, `roles`, `teams` and `ecosystems` inspect the resolved
 configuration. Use `--output json` for complete machine-readable receipts, `--output quiet`
 for exit status only, or `--output console` (default). `--debug` prints project and
 selection information to stderr. Treat console and JSON output as sensitive.

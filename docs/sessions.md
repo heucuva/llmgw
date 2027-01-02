@@ -1399,6 +1399,28 @@ for still-current references with session read, memory read and recall
 permissions; facts also require `knowledge:read`. No source text or reasons
 appear automatically in session reads, transfers or shares.
 
+### Doctor gateway recall
+
+On a temporary gateway started by [doctor](operations.md#browser-doctor),
+the built-in llmgw product reference is separate from your private library.
+Private recall uses the authenticated owner's eligible notes, keyword ranking,
+the selected agent's limits, pause status and current revisions. It requires
+`sessions.memory.recall.allow_attach` and `allow_active`, `memory:read`,
+`memory:recall` and `memory:attach` alongside the normal chat permissions.
+It does not enable group lookup, draft access or automatic capture.
+
+- For a direct native loopback request to `/v1/chat/completions` or
+  `/v1/responses`, send `X-LLMGW-Use-Notes: once` **on that request only**.
+  Do not set this as a client-wide default. Do not combine it with a session
+  header or workflow. Ordinary chat does not search the private vault.
+- Doctor's in-process WebChat can request the same keyword selection on
+  a saved turn with **Use my notes**. The standalone WebChat listener still
+  cannot request recall. Native saved turns use the existing `recall` and
+  `allow_note_routing` fields above.
+
+Only the transient request contains the selected reference text. A model
+can quote it in a reply, including replies retained in conversation history.
+
 ### Evidence libraries and group questions
 
 Use `/v1/knowledge/private` for the verified owner or

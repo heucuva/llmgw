@@ -1,0 +1,36 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llmgw
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: llmgw}
+  template:
+    metadata:
+      labels: {app: llmgw}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 300
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: gateway
+          image: llmgw:local
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: profile, mountPath: /data}
+            - {name: temp, mountPath: /tmp}
+      volumes:
+        - name: profile
+          persistentVolumeClaim: {claimName: llmgw-profile}
+        - name: temp
+          emptyDir: {sizeLimit: 128Mi}

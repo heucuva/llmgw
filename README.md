@@ -17,6 +17,9 @@ that justifies the cost. You decide where requests can go and when the
 gateway can [fall back to another model](docs/routing.md).
 
 - **Mix and match providers.** Combine local and hosted models in the same pool.
+- **Operate a gateway.** [Manage a service and signed updates](docs/operations.md#profile-services),
+  [restore an isolated instance](docs/operations.md#instance-recovery) or
+  [set usage limits](docs/configuration.md#operational-accounting-and-telemetry).
 - **Use existing clients.** Access Claude and Gemini from OpenAI clients, or
   connect Anthropic clients to local models through the optional
   [Messages listener](docs/clients.md#anthropic-messages-clients).

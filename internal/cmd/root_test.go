@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/heucuva/llmgw/internal/accounting"
 	"github.com/heucuva/llmgw/internal/adminauth"
 	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/codec"
@@ -29,6 +30,7 @@ import (
 	"github.com/heucuva/llmgw/internal/documents"
 	"github.com/heucuva/llmgw/internal/gateway"
 	"github.com/heucuva/llmgw/internal/npu"
+	"github.com/heucuva/llmgw/internal/telemetry"
 	"github.com/heucuva/llmgw/internal/units"
 	"github.com/heucuva/llmgw/internal/workflow"
 )
@@ -278,6 +280,81 @@ func runRecovery(t *testing.T, success bool, args ...string) coreReport {
 	return report
 }
 
+func TestServiceRecipe(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	for _, args := range [][]string{
+		{"--config", path, "setup", "--non-interactive", "--listen", "127.0.0.1:18280"},
+		{"service", "check", path},
+	} {
+		root := newRoot()
+		root.SetArgs(args)
+		root.SetIn(strings.NewReader(""))
+		root.SetOut(io.Discard)
+		if err := root.ExecuteContext(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatal("unexpected setup dependencies", entries, err)
+	}
+}
+
+func TestInertMigrationCLI(t *testing.T) {
+	dir := t.TempDir()
+	source, target := filepath.Join(dir, "source.json"), filepath.Join(dir, "stage.enc")
+	pass := filepath.Join(dir, "archive.pass")
+	secret := []byte("private offline fixture phrase")
+	if err := os.WriteFile(pass, secret, 0600); err != nil {
+		t.Fatal(err)
+	}
+	profile := filepath.Join(dir, "profile.yaml")
+	cfg := gateway.DefaultConfig()
+	if err := cfg.Save(profile); err != nil {
+		t.Fatal(err)
+	}
+	run := func(success bool, args ...string) string {
+		t.Helper()
+		root := newRoot()
+		var output strings.Builder
+		root.SetOut(&output)
+		root.SetArgs(append([]string{"migrate", "openclaw", source, target, "--against", profile, "--passphrase-file", pass}, args...))
+		err := root.ExecuteContext(t.Context())
+		if (err == nil) != success || strings.Contains(output.String(), "private") {
+			t.Fatal("unexpected migration result", err)
+		}
+		if !success {
+			return ""
+		}
+		var report struct {
+			Revision               string
+			Conflicts, Unsupported int
+		}
+		if json.Unmarshal([]byte(output.String()), &report) != nil || report.Revision == "" || report.Conflicts != 1 || report.Unsupported < 1 {
+			t.Fatal("missing migration findings")
+		}
+		return report.Revision
+	}
+	data := []byte(`{"agents":{"list":[{"id":"` + cfg.Models[0].Name + `"}]},"apiKey":"private-secret","messages":[{"role":"user","content":"private-text"}]}`)
+	if err := os.WriteFile(source, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	revision := run(true)
+	if err := os.WriteFile(source, append(data, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run(false, "--apply", revision)
+	run(true, "--apply", run(true))
+	sealed, err := os.ReadFile(target)
+	if err != nil || bytes.Contains(sealed, []byte("private")) {
+		t.Fatal("missing or unprotected migration stage")
+	}
+	plain, err := apikey.OpenRecovery(sealed, secret)
+	if err != nil || !bytes.Contains(plain, []byte("private-text")) || bytes.Contains(plain, []byte("private-secret")) {
+		t.Fatal("incorrect migration stage", err)
+	}
+}
+
 func TestRecoveryCoreRoundTrip(t *testing.T) {
 	source := t.TempDir()
 	dir := t.TempDir()
@@ -353,6 +430,81 @@ func TestRecoveryCoreRoundTrip(t *testing.T) {
 	runRecovery(t, false, backup...) // A live session store holds the lock.
 	handler.Close()
 	report := runRecovery(t, true, backup...)
+	t.Run("locked instance", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "result.txt"), []byte("private-result"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		object, destination := archive+".instance", target+"-instance"
+		instance := config
+		instance.Telemetry = &telemetry.Policy{Prometheus: "127.0.0.1:9109"}
+		instance.Operations = &accounting.Policy{Vault: *vault("operations"), Days: 32, Reserve: 7}
+		if err := instance.Operations.Init("USD"); err != nil {
+			t.Fatal(err)
+		}
+		ledger, err := instance.Operations.Open("USD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ledger.Reserve(time.Now(), "run", "private-user", "worker", "model"); err != nil {
+			t.Fatal(err)
+		}
+		instanceFile := filepath.Join(source, "instance.json")
+		if err := instance.Save(instanceFile); err != nil {
+			t.Fatal(err)
+		}
+		runRecovery(t, true, "backup", instanceFile, object, "--instance", "--artifact", root, "--passphrase-file", secret)
+		restore := []string{"restore", object, destination, "--passphrase-file", secret}
+		preview := runRecovery(t, true, restore...)
+		if !preview.Locked || preview.Resources != 1 {
+			t.Fatal("missing locked snapshot")
+		}
+		runRecovery(t, true, append(restore, "--apply", preview.Revision)...)
+		path := filepath.Join(destination, "config.json")
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatal("published before independent unlock")
+		}
+		review := runRecovery(t, true, "release", destination)
+		for name, vault := range map[string]*apikey.Config{"listener": config.APIKeys, "provider": config.ProviderVault, "assistant": config.AssistantVault} {
+			unlock, err := os.ReadFile(vault.UnlockFile)
+			if err != nil || os.WriteFile(filepath.Join(destination, name+".unlock"), unlock, 0600) != nil {
+				t.Fatal("resupply failed")
+			}
+		}
+		runRecovery(t, false, "release", destination, "--apply", "stale")
+		runRecovery(t, false, "release", destination, "--apply", review.Revision)
+		unlock, err := os.ReadFile(instance.Operations.Vault.UnlockFile)
+		if err != nil || os.WriteFile(filepath.Join(destination, "operations.unlock"), unlock, 0600) != nil {
+			t.Fatal("missing independent operations unlock")
+		}
+		runRecovery(t, true, "release", destination, "--apply", review.Revision)
+		recovered, err := gateway.Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if recovered.Telemetry != nil || recovered.Operations == nil || !slices.Equal(recovered.ListenerAccess.Users["private-user"], []string{"sessions:read"}) {
+			t.Fatal("expected isolated local access")
+		}
+		restoredLedger, err := recovered.Operations.Open("USD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if totals, err := restoredLedger.Report(time.Now(), false); err != nil || totals.Day.Calls != 1 || totals.Day.Held != 7 {
+			t.Fatal("missing operational holds", err)
+		}
+		keys, err := recovered.APIKeys.Open(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, err := recovered.AssistantVault.OpenAssistant(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session(recovered, keys, store, http.MethodGet).Close()
+		if data, err := os.ReadFile(filepath.Join(destination, "recovered", "artifact", "result.txt")); err != nil || string(data) != "private-result" {
+			t.Fatal("artifact not recovered")
+		}
+	})
 	if len(report.Components) != 6 || !slices.Contains(report.Components, "listener_owners") || len(report.External) != 3 {
 		t.Fatalf("unexpected coverage: %+v", report)
 	}
@@ -994,6 +1146,262 @@ func TestBrowserPreviewPlaywright(t *testing.T) {
 	}
 }
 
+func TestDoctorGateway(t *testing.T) {
+	var probes, discoveries atomic.Int32
+	var protected atomic.Bool
+	var fingerprint string
+	local := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		probes.Add(1)
+		switch req.URL.Path {
+		case "/v1/models":
+			if protected.Load() {
+				http.Error(w, "private listener response", http.StatusUnauthorized)
+				return
+			}
+
+			w.Header().Set(gateway.ConfigHeader, fingerprint)
+
+		case "/livez", "/readyz":
+			if req.Header.Get("Authorization") != "Bearer test-monitor" {
+				t.Error("missing scoped key")
+			}
+
+			if req.URL.Path == "/readyz" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+
+		default:
+			t.Errorf("unexpected probe: %s", req.URL.Path)
+		}
+	}))
+	defer local.Close()
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet || req.URL.Path != "/v1/models" || req.Header.Get("Authorization") != "" {
+			t.Error("expected only catalog discovery without a listener token")
+		}
+
+		if discoveries.Add(1) > 1 {
+			http.Error(w, "private provider response", http.StatusBadGateway)
+			return
+		}
+
+		io.WriteString(w, `{"data":[{"id":"fixture-model"}]}`)
+	}))
+	defer provider.Close()
+
+	path := filepath.Join(t.TempDir(), "profile.yaml")
+	cfg := gateway.DefaultConfig()
+	cfg.Listen = local.Listener.Addr().String()
+	for i := range cfg.Models {
+		cfg.Models[i].BaseURL = provider.URL + "/v1"
+		cfg.Models[i].Model = "fixture-model"
+	}
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := gateway.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fingerprint = loaded.Fingerprint()
+	local.Start()
+	invoke := func(fail bool, args ...string) string {
+		t.Helper()
+		root := newRoot()
+		var out strings.Builder
+		root.SetOut(&out)
+		root.SetArgs(append([]string{"--config", path, "doctor"}, args...))
+		err := root.ExecuteContext(t.Context())
+		if (err != nil) != fail {
+			t.Fatalf("doctor %v: %v\n%s", args, err, out.String())
+		}
+		return out.String()
+	}
+
+	if output := invoke(false); !strings.Contains(output, "Local API responding") || !strings.Contains(output, "Routing") ||
+		!strings.Contains(output, "warnings") || probes.Load() != 1 || discoveries.Load() != 0 {
+		t.Fatal("expected readable, local-only report", output)
+	}
+	if output := invoke(false, "--offline", "--output", "quiet"); output != "" || probes.Load() != 1 {
+		t.Fatal("offline probe or unexpected output")
+	}
+	t.Setenv("LLMGW_TEST_MONITOR", "test-monitor")
+	output := invoke(true, "--json", "--deep", "--api-key-env", "LLMGW_TEST_MONITOR")
+	var report doctorReport
+	if json.Unmarshal([]byte(output), &report) != nil || report.Failed != 1 || !strings.Contains(output, "/readyz") ||
+		!strings.Contains(output, "Registered model advertised") || strings.Contains(output, "test-monitor") ||
+		probes.Load() != 3 || discoveries.Load() != 1 {
+		t.Fatal("expected scoped readiness failure and one shared catalog check", output)
+	}
+
+	protected.Store(true)
+	if output := invoke(false); !strings.Contains(output, "health:read") || strings.Contains(output, "private listener") {
+		t.Fatal("expected a health key suggestion, not a prompt or response body", output)
+	}
+
+	output = invoke(true, "--deep", "--json")
+	if !json.Valid([]byte(output)) || !strings.Contains(output, "Catalog request failed") ||
+		strings.Contains(output, "private") || discoveries.Load() != 2 {
+		t.Fatal("expected one failed request without exposing either response", output)
+	}
+}
+
+func TestDoctorBrokenProfile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "profile.yaml")
+	for _, state := range []string{"missing", "invalid"} {
+		if state == "invalid" {
+			if err := os.WriteFile(path, []byte("listen: [private-value"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		root := newRoot()
+		var out strings.Builder
+		root.SetOut(&out)
+		root.SetArgs([]string{"--config", path, "doctor", "--json", "--offline"})
+		err := root.ExecuteContext(t.Context())
+		var report doctorReport
+		if err == nil || json.Unmarshal([]byte(out.String()), &report) != nil || report.Failed != 1 ||
+			!strings.Contains(out.String(), state) || !strings.Contains(out.String(), "setup") || strings.Contains(out.String(), "private-value") {
+			t.Fatalf("%s profile: %v %s", state, err, out.String())
+		}
+	}
+}
+
+func TestDoctorReviewedFixes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "profile.yaml")
+	cfg := gateway.DefaultConfig()
+	cfg.Runtime.WorkflowDirectory = filepath.Join(dir, "workflows")
+	cfg.Telemetry = &telemetry.Policy{OTLP: "https://private-collector.invalid"}
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invoke := func(input string, args ...string) string {
+		t.Helper()
+		root := newRoot()
+		var out, prompts strings.Builder
+		root.SetIn(strings.NewReader(input))
+		root.SetOut(&out)
+		root.SetErr(&prompts)
+		root.SetArgs(append([]string{"--config", path, "doctor", "--offline", "--json"}, args...))
+		if err := root.ExecuteContext(t.Context()); err != nil || !json.Valid([]byte(out.String())) || strings.Contains(out.String(), "private-collector") {
+			t.Fatalf("doctor: %v %s", err, out.String())
+		}
+		return prompts.String()
+	}
+
+	if strings.Contains(invoke("yes\nyes\n"), "[y/N]") {
+		t.Fatal("ordinary doctor offered a repair")
+	}
+
+	invoke("", "--fix")
+	if _, err := os.Stat(cfg.Runtime.WorkflowDirectory); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("doctor created a directory without confirmation")
+	}
+
+	if prompts := invoke("y\nn\n", "--fix", "--suggestions"); strings.Count(prompts, "[y/N]") != 2 {
+		t.Fatal("missing separate confirmations", prompts)
+	}
+
+	if info, err := os.Stat(cfg.Runtime.WorkflowDirectory); err != nil || !info.IsDir() {
+		t.Fatal("confirmed repair did not create the configured directory")
+	}
+
+	if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, before) {
+		t.Fatal("declined privacy repair changed profile")
+	}
+
+	if prompts := invoke("yes\n", "--fix"); strings.Contains(prompts, "[y/N]") {
+		t.Fatal("ordinary --fix offered optional changes", prompts)
+	}
+
+	if err := os.Remove(cfg.Runtime.WorkflowDirectory); err != nil {
+		t.Fatal(err)
+	}
+
+	invoke("n\nyes\n", "--fix", "--suggestions")
+	if _, err := os.Stat(cfg.Runtime.WorkflowDirectory); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("privacy confirmation also created a directory")
+	}
+
+	updated, err := gateway.Load(path)
+	if err != nil || updated.Telemetry != nil {
+		t.Fatal("privacy repair did not apply", err)
+	}
+	backups, err := filepath.Glob(path + ".*.bak")
+	if err != nil || len(backups) != 1 {
+		t.Fatal("expected one backup")
+	}
+	if raw, err := os.ReadFile(backups[0]); err != nil || !bytes.Equal(before, raw) {
+		t.Fatal("backup does not match original")
+	}
+}
+
+func TestWorkflowDoctorMissingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	missing := filepath.Join(dir, "workflows")
+	config := gateway.DefaultConfig()
+	config.Runtime.WorkflowDirectory = missing
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	invoke := func(args ...string) (string, string, error) {
+		root := newRoot()
+		var output, diagnostics strings.Builder
+		root.SetOut(&output)
+		root.SetErr(&diagnostics)
+		root.SetArgs(append([]string{"--config", path}, args...))
+		err := root.ExecuteContext(t.Context())
+		return output.String(), diagnostics.String(), err
+	}
+
+	output, warning, err := invoke("doctor", "--offline", "--output", "json")
+	var report struct {
+		Workflows []string
+		Backends  []workflow.Status
+	}
+	if err != nil || json.Unmarshal([]byte(output), &report) != nil ||
+		!slices.Contains(report.Workflows, workflow.Review) || len(report.Backends) == 0 {
+		t.Fatalf("expected offline checks to continue: %s %v", output, err)
+	}
+
+	if !strings.Contains(warning, "warning:") || !strings.Contains(warning, missing) || !strings.Contains(warning, "--dir") {
+		t.Fatalf("missing actionable directory warning: %q", warning)
+	}
+
+	if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("doctor created the missing directory")
+	}
+
+	if _, _, err := invoke("run", workflow.Review, "--dry-run"); err == nil {
+		t.Fatal("workflow execution accepted a missing project")
+	}
+
+	if _, warning, err := invoke("doctor", "--offline", "--dir", dir); err != nil || warning != "" {
+		t.Fatalf("valid project override: %q %v", warning, err)
+	}
+
+	if _, _, err := invoke("doctor", "--offline", "--dir", path); err == nil {
+		t.Fatal("accepted a regular file as a project directory")
+	}
+
+	if _, _, err := invoke("init", "--global"); err != nil {
+		t.Fatal(err)
+	}
+
+	output, warning, err = invoke("doctor", "--offline", "--json", "--dir", filepath.Join(dir, "missing"))
+	if err != nil || warning == "" || !strings.Contains(output, `"ask"`) {
+		t.Fatalf("global workflow not checked: %s %q %v", output, warning, err)
+	}
+}
+
 func TestWorkflowCommands(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "profile.json")
@@ -1627,7 +2035,7 @@ func TestServeWebChat(t *testing.T) {
 
 	code := strings.TrimPrefix(fields[1], "One-time code: ")
 	for asset, status := range map[string]int{
-		"": 200, "webchat.js": 200, "webchat.css": 200, "vendor.js": 200, "manrope.woff2": 200, "theme.js": 200,
+		"": 200, "webchat.js": 200, "webchat.css": 200, "conversation.js": 200, "vendor.js": 200, "manrope.woff2": 200, "theme.js": 200,
 		"app.js": 404, "index.html": 404, "api/profile": 404, "v1/login": 200,
 	} {
 		method := http.MethodGet

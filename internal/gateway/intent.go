@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/heucuva/llmgw/internal/apikey"
+	"github.com/heucuva/llmgw/internal/routing"
 )
 
 const workflowLabel = "workflow:"
@@ -65,12 +66,12 @@ func (gateway *router) workflowChoices(entry apikey.Entry, facts workflowFacts) 
 	return choices, nil
 }
 
-func (choices *workflowChoices) decision(base decisionPrompt) decisionPrompt {
-	labels := slices.Concat(base.choices, slices.Sorted(maps.Keys(choices.labels)))
-	base.decisionSchema = decisionFormat("classification", "workload", labels)
-	base.messages = slices.Clone(base.messages)
-	content := base.messages[0]["content"] + "\n" + strings.ReplaceAll(choices.prompt, "{workflows}", string(planJSON(choices.labels)))
-	base.messages[0] = map[string]string{"role": "system", "content": content}
+func (choices *workflowChoices) decision(base routing.Prompt) routing.Prompt {
+	labels := slices.Concat(base.Choices, slices.Sorted(maps.Keys(choices.labels)))
+	base.Schema = routing.DecisionFormat("classification", "workload", labels)
+	base.Messages = slices.Clone(base.Messages)
+	content := base.Messages[0]["content"] + "\n" + strings.ReplaceAll(choices.prompt, "{workflows}", string(planJSON(choices.labels)))
+	base.Messages[0] = map[string]string{"role": "system", "content": content}
 	return base
 }
 

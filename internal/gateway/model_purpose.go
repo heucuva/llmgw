@@ -45,7 +45,7 @@ func (config Config) validateInferenceExtensions() error {
 		}
 
 		for i, user := range p.Users {
-			if !slices.Contains(config.ListenerAccess.Users[user], scopeChat) || slices.Contains(p.Users[:i], user) {
+			if !slices.Contains(config.ListenerAccess.grantedScopes(user), scopeChat) || slices.Contains(p.Users[:i], user) {
 				return errors.New("purpose users must be distinct listener chat users")
 			}
 		}

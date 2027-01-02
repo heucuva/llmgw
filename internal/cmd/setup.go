@@ -11,9 +11,11 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/heucuva/llmgw/internal/accounting"
 	"github.com/heucuva/llmgw/internal/adminauth"
 	"github.com/heucuva/llmgw/internal/codec"
 	"github.com/heucuva/llmgw/internal/gateway"
+	"github.com/heucuva/llmgw/internal/telemetry"
 	"github.com/heucuva/llmgw/internal/workflow/setup"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -23,6 +25,7 @@ func (application *app) setup() *cobra.Command {
 	var output, plannerCache, adminSettings string
 	var rotateAdmin bool
 	var planner, readLoop, watchdog, runtimeSettings, costs string
+	var operations, collectors string
 	var listen, classifierURL, classifierModel, workerModel, escalation, classification string
 	var modelTemplates string
 	var definitions, models, pools, remove, removePools []string
@@ -61,6 +64,20 @@ func (application *app) setup() *cobra.Command {
 					}
 				}
 
+				if flags.Changed("operations") {
+					var policy *accounting.Policy
+					if err := codec.Decode([]byte(operations), &policy); err != nil {
+						return fmt.Errorf("--operations: %w", err)
+					}
+					config.Operations = policy
+				}
+				if flags.Changed("telemetry") {
+					var policy *telemetry.Policy
+					if err := codec.Decode([]byte(collectors), &policy); err != nil {
+						return fmt.Errorf("--telemetry: %w", err)
+					}
+					config.Telemetry = policy
+				}
 				if flags.Changed("costs") {
 					var policy gateway.CostPolicy
 					if err := codec.Decode([]byte(costs), &policy); err != nil {
@@ -288,6 +305,8 @@ func (application *app) setup() *cobra.Command {
 	flags.StringArrayVar(&pools, "pool", nil, "add or replace a pool and its members (JSON, repeatable)")
 	flags.StringVar(&runtimeSettings, "runtime", "", "update listener, client, telemetry, web and Ollama settings (JSON)")
 	flags.StringVar(&costs, "costs", "", "replace cost tracking, monthly budget and per-million model prices (JSON)")
+	flags.StringVar(&operations, "operations", "", "replace encrypted operational ledger and limits (JSON or null)")
+	flags.StringVar(&collectors, "telemetry", "", "replace optional Prometheus and OTLP policy (JSON or null)")
 	flags.StringVar(&planner, "planner", "", "update planner soft_rounds, controls, budgets and prompt (JSON)")
 	flags.StringVar(&readLoop, "read-loop", "", "update read, search, edit and command limits, resets and guidance (JSON)")
 	flags.StringVar(&watchdog, "reasoning-watchdog", "", "update reasoning detection and same-pool recovery (JSON)")

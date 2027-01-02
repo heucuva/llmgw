@@ -97,31 +97,8 @@ func (config Config) hasMember(name, api string) bool {
 	return false
 }
 
-type WorkflowEntry struct {
-	Name        string              `json:"name"`
-	Builtin     bool                `json:"builtin"`
-	Overridden  bool                `json:"overridden"`
-	Status      string              `json:"status"`
-	Definition  WorkflowDefinition  `json:"definition"`
-	Effective   WorkflowDefinition  `json:"effective"`
-	Permissions WorkflowPermissions `json:"permissions"`
-}
-
-type WorkflowPermissions struct {
-	View   bool `json:"view"`
-	Run    bool `json:"run"`
-	Toggle bool `json:"toggle"`
-	Manage bool `json:"manage"`
-}
-
 func AdminWorkflowPermissions(string) WorkflowPermissions {
 	return WorkflowPermissions{View: true, Run: true, Toggle: true, Manage: true}
-}
-
-type WorkflowChange struct {
-	Name       string              `json:"name"`
-	Action     string              `json:"action"`
-	Definition *WorkflowDefinition `json:"definition,omitempty"`
 }
 
 type WorkflowLibrary struct {

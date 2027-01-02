@@ -14,6 +14,11 @@ import (
 	"time"
 
 	"code.dny.dev/ssrf"
+	"github.com/heucuva/llmgw/internal/research"
+)
+
+type (
+	researchPage = research.Page
 )
 
 const researchPort = 443
@@ -22,7 +27,7 @@ var (
 	researchGuard      = ssrf.New(ssrf.WithPorts(researchPort))
 	errResearchMissing = errors.New("unknown research source")
 	errResearchBusy    = errors.New("research capacity reached")
-	errResearchPage    = errors.New("research page unavailable")
+	errResearchPage    = research.ErrPage
 )
 
 type researchFetcher struct {
@@ -30,19 +35,6 @@ type researchFetcher struct {
 	slots     chan struct{}
 	lookup    func(context.Context, string, string) ([]netip.Addr, error)
 	transport *http.Transport
-}
-
-type researchPage struct {
-	Title       string `json:"title,omitempty"`
-	Published   string `json:"published,omitempty"`
-	links       []string
-	Name        string    `json:"name"`
-	URL         string    `json:"url"`
-	RetrievedAt time.Time `json:"retrieved_at"`
-	ContentType string    `json:"content_type"`
-	SHA256      string    `json:"sha256"`
-	Text        string    `json:"text"`
-	Truncated   bool      `json:"truncated"`
 }
 
 func newResearchFetcher(policy ResearchPolicy, headerBytes int64) *researchFetcher {
@@ -110,7 +102,7 @@ func (fetcher *researchFetcher) readPage(ctx context.Context, address string) (*
 }
 
 func (fetcher *researchFetcher) retrieve(ctx context.Context, address string, grant *ResearchGrant, redirects int) (*researchPage, error) {
-	if grant != nil && !grant.allows(address) {
+	if grant != nil && !grant.Allows(address) {
 		return nil, errResearchPage
 	}
 
@@ -145,7 +137,7 @@ func (fetcher *researchFetcher) retrieve(ctx context.Context, address string, gr
 		page.URL = address
 	}
 
-	if err := page.extract(response.Header.Get("Content-Type"), data, int(fetcher.policy.TextBytes)); err != nil {
+	if err := page.Extract(response.Header.Get("Content-Type"), data, int(fetcher.policy.TextBytes)); err != nil {
 		return nil, err
 	}
 
@@ -158,7 +150,7 @@ func (fetcher *researchFetcher) retrieve(ctx context.Context, address string, gr
 
 func (fetcher *researchFetcher) publicRequest(ctx context.Context, req *http.Request) (*http.Response, error) {
 	transport := fetcher.transport.Clone()
-	if !(ResearchGrant{Public: true}).allows(req.URL.String()) {
+	if !(ResearchGrant{Public: true}).Allows(req.URL.String()) {
 		return nil, errResearchPage
 	}
 

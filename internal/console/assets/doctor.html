@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>llmgw | Doctor</title>
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/webchat.css">
+  <link rel="stylesheet" href="/doctor.css">
+  <script type="module" src="/doctor.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="mark" aria-hidden="true"><b></b><b></b><b></b></span>llmgw<span>WebChat</span></div>
+    <div id="theme" role="radiogroup" aria-label="Theme">
+      <label title="System"><input type="radio" name="theme" value="system" aria-label="System" checked><i data-lucide="monitor" aria-hidden="true"></i></label>
+      <label title="Light"><input type="radio" name="theme" value="light" aria-label="Light"><i data-lucide="sun" aria-hidden="true"></i></label>
+      <label title="Dark"><input type="radio" name="theme" value="dark" aria-label="Dark"><i data-lucide="moon" aria-hidden="true"></i></label>
+    </div>
+    <button id="end" disabled>End session</button>
+  </header>
+  <main id="workspace">
+    <section id="chat" aria-label="Doctor conversation">
+      <div class="toolbar">
+        <button id="toggle" aria-expanded="false" aria-controls="drawer" disabled><i data-lucide="layers"></i>Findings <span id="issues"></span></button>
+        <div><h1 id="title">Gateway doctor</h1><p id="detail">Private session</p></div>
+      </div>
+      <noscript>Enable JavaScript to use the interactive doctor.</noscript>
+      <div id="messages" role="log" tabindex="0" aria-label="Messages"></div>
+      <footer>
+        <p id="notice" role="status">Connecting to doctor...</p>
+        <div id="failure" role="alert" hidden><span id="error"></span><button id="refresh">Refresh report</button></div>
+        <form id="composer" autocomplete="off">
+          <textarea id="prompt" rows="2" aria-label="Message" maxlength="8192" placeholder="Type /help for doctor commands" disabled required></textarea>
+          <label id="recall" hidden><input type="checkbox" id="use-notes" autocomplete="off">
+            Use my notes <small>For this message only. Matching notes may go to a remote model.</small>
+          </label>
+          <div class="actions">
+            <span id="draft-state">Local commands</span>
+            <button id="commands" type="button" disabled>Commands</button>
+            <button id="chat-action" type="button" hidden>/chat</button>
+            <button id="send" class="primary" aria-label="Send" title="Send" disabled><i data-lucide="arrow-up"></i></button>
+          </div>
+        </form>
+      </footer>
+    </section>
+  </main>
+  <dialog id="drawer" aria-labelledby="report-title">
+    <div class="toolbar"><h2 id="report-title">Findings</h2><button id="close" autofocus>Close</button></div>
+    <div id="counts"></div>
+    <div class="filters" role="group" aria-label="Filter findings">
+      <button data-filter="all" aria-pressed="true">All</button>
+      <button data-filter="issues" aria-pressed="false">Issues</button>
+      <button data-filter="sugg" aria-pressed="false">Suggestions</button>
+    </div>
+    <ul id="findings"></ul>
+    <p id="profile"></p>
+  </dialog>
+</body>
+</html>

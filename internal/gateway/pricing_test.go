@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	"github.com/heucuva/llmgw/internal/accounting"
 )
 
 func TestProviderPricing(t *testing.T) {
@@ -67,7 +69,7 @@ func TestProviderPricing(t *testing.T) {
 			return
 		}
 
-		if bin.Cost != float64(input)*price/priceUnit || ledger.models[name].UnpricedTokens != 0 {
+		if bin.Cost != float64(input)*price/accounting.PriceUnit || ledger.models[name].UnpricedTokens != 0 {
 			t.Fatalf("wrong price for %s: %+v", name, ledger.models[name])
 		}
 	}

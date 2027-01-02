@@ -348,9 +348,20 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 			return
 		}
 
-		limits := handler.recallPolicy(req, entry.Username)
 		permissions := handler.router.permissions
-		if req.Context().Value(webChatKey{}) != nil || limits == nil || !limits.AllowAttach ||
+		var limits *MemoryRecallPolicy
+		if req.Context().Value(webChatKey{}) == nil {
+			limits = handler.recallPolicy(req, entry.Username)
+		} else if req.Context().Value(doctorWebChatKey{}) == true && input.Recall != nil &&
+			*input.Recall == (memorySelection{Mode: "keyword"}) && !input.Detach {
+			// The in-process doctor bridge can request one keyword search,
+			// not arbitrary attachments, vectors or knowledge libraries.
+			if policy := handler.memorySettings().Memory; policy != nil {
+				limits = policy.Recall
+			}
+		}
+
+		if limits == nil || !limits.AllowAttach ||
 			!permissions.allows(entry.Username, scopeMemoryRead) || !permissions.allows(entry.Username, scopeMemoryAttach) {
 			writeError(out, http.StatusForbidden, "direct local note attachment permission required")
 			return

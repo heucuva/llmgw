@@ -204,8 +204,7 @@ func (chat *conversation) dailyCommand(ctx context.Context, text string) error {
 		}
 		for _, turn := range chat.session.Turns {
 			if turn.ID == in.Turn {
-				_, err := fmt.Fprintln(chat.out, cleanText(turn.Assistant))
-				return err
+				return chat.showAnswer(ctx, turn.Assistant, false)
 			}
 		}
 	}

@@ -43,7 +43,7 @@ type codexThread struct {
 
 func (h *Handler) codingCatalog(ctx context.Context, entry apikey.Entry, action string, in CodingRequest) (any, error) {
 	p := h.config.Sessions.Coding
-	r, ok := p.target(entry.Username, in.CodingTarget)
+	r, ok := p.Target(entry.Username, in.CodingTarget)
 	if !ok || r.Adapter == codingA2A {
 		return nil, errWorkDenied
 	}

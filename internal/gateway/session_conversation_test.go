@@ -630,7 +630,7 @@ func TestSessionSimultaneousShareRevocation(t *testing.T) {
 
 	shared := "/v1/session-shares/" + grant.ID
 	req(f.bob, "GET", shared, "", "", 200)
-	lease := testLease(t, f.memoryFixture, f.bob, mcpSelection{Snapshots: []string{grant.ID}})
+	lease := testLease(t, f.libraryFixture, f.bob, mcpSelection{Snapshots: []string{grant.ID}})
 	params := `{"uri":"llmgw://snapshots/` + grant.ID + `"}`
 	if !strings.Contains(scopedRequest(t, f.memoryFixture, f.bob, lease, "resources/read", params), "public") {
 		t.Fatal("shared snapshot missing")

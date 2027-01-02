@@ -131,9 +131,37 @@ func TestWebChatHTTP(t *testing.T) {
 	if json.Unmarshal([]byte(webMCP("grant", selection, 200)), &lease) != nil || lease.Grant == "" {
 		t.Fatal("missing app lease")
 	}
+	call := mcpInput{Grant: lease.Grant, Name: "demo__echo", Arguments: json.RawMessage(`{"text":"reviewed"}`)}
+	webMCP("app-review", call, 403)
 	if !strings.Contains(webMCP("app", mcpInput{Grant: lease.Grant}, 200), "hello") {
 		t.Fatal("missing reviewed app")
 	}
+
+	webMCP("call", call, 403)
+	var review mcpInput
+	if json.Unmarshal([]byte(webMCP("app-review", call, 200)), &review) != nil ||
+		review.Review == "" || review.Name != call.Name || string(review.Arguments) != string(call.Arguments) {
+		t.Fatal("incomplete app call review")
+	}
+
+	call.Review = review.Review
+	webMCP("call", call, 403)
+	call.Approved = true
+	other := login(issue(alice))
+	request(browser, other, browser.URL, "POST", "/v1/mcp/call", string(planJSON(call)), "", 404)
+	request(browser, other, browser.URL, "POST", "/v1/logout", "", "", 204)
+	changed := call
+	changed.Arguments = json.RawMessage(`{"text":"other"}`)
+	webMCP("call", changed, 403)
+	if json.Unmarshal([]byte(webMCP("app-review", call, 200)), &review) != nil {
+		t.Fatal("second review failed")
+	}
+	webMCP("call", call, 403)
+	call.Review = review.Review
+	if !strings.Contains(webMCP("call", call, 200), "http-result") {
+		t.Fatal("approved call failed")
+	}
+	webMCP("call", call, 403)
 	webMCP("read", mcpInput{Grant: lease.Grant, Name: app}, 403)
 	request(primary, "Bearer "+alice, "", "POST", "/v1/mcp/call", string(planJSON(mcpInput{Grant: lease.Grant})), "", 404)
 	request(browser, code, browser.URL, "POST", "/v1/login", "", "", 401)

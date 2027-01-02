@@ -143,10 +143,19 @@ type mcpLease struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	expires   time.Time
+	maxBytes  int
 	web       context.Context
 	session   *mcp.ClientSession
 	mu        sync.Mutex
 	events    []string
+	appReady  bool
+	pending   appCallReview
+}
+
+type appCallReview struct {
+	token   string
+	digest  string
+	expires time.Time
 }
 
 type mcpSelection struct {
@@ -168,6 +177,7 @@ type mcpInput struct {
 	Grant     string          `json:"grant,omitempty"`
 	Name      string          `json:"name,omitempty"`
 	Arguments json.RawMessage `json:"arguments,omitempty"`
+	Approved  bool            `json:"approved,omitempty"`
 }
 
 func (hub *mcpHub) close() {
@@ -251,6 +261,25 @@ func (handler *Handler) mcpAllowed(entry apikey.Entry, s mcpSelection, web bool)
 	if web {
 		return can(scopeMCPApp) && peer.Apps[s.App] != "" && slices.Equal(s.Resources, []string{s.App}) && !s.Relay && s.Job == "" && len(s.Prompts) == 0
 	}
+	if s.Job != "" {
+		source := handler.config.Sessions.Work.Sources[peer.EventSource]
+		if source.Bridge != entry.Username || source.KeyName != entry.Name {
+			return false
+		}
+		err := handler.withSessions(entry, func(index sessionIndex, _ string, now time.Time, _ SessionPolicy) (bool, error) {
+			item := index.Work[s.Job]
+			if item == nil || item.Job == nil || item.Job.Trigger.Source != peer.EventSource ||
+				!handler.config.allowsWork(item) || item.State != workActive || !now.Before(item.Deadline) || !index.workSession(item) {
+				return false, errWorkDenied
+			}
+
+			return false, nil
+		})
+		if err != nil {
+			return false
+		}
+	}
+
 	return s.App == ""
 }
 
@@ -299,7 +328,10 @@ func (handler *Handler) connectMCP(ctx context.Context, entry apikey.Entry, g *m
 	peer := p.Connections[g.selection.Connection]
 	var transport mcp.Transport
 	if peer.URL != "" {
-		rt := peerHTTP{url: peer.URL, base: &http.Transport{DisableKeepAlives: true, MaxResponseHeaderBytes: int64(p.MaxBytes)}, limit: int64(p.MaxBytes)}
+		rt := peerHTTP{url: peer.URL, base: &http.Transport{
+			DisableKeepAlives: true, MaxResponseHeaderBytes: int64(p.MaxBytes),
+			ResponseHeaderTimeout: time.Duration(p.Timeout), TLSHandshakeTimeout: time.Duration(p.Timeout),
+		}, limit: int64(p.MaxBytes)}
 		if peer.Account != "" {
 			policy := cfg.providerPolicy()
 			a := policy.accounts[peer.Account]
@@ -361,7 +393,7 @@ func (handler *Handler) connectMCP(ctx context.Context, entry apikey.Entry, g *m
 			}
 		},
 		ResourceUpdatedHandler: func(_ context.Context, req *mcp.ResourceUpdatedNotificationRequest) {
-			if slices.Contains(g.selection.Resources, req.Params.URI) {
+			if req.Params != nil && slices.Contains(g.selection.Resources, req.Params.URI) {
 				notify("notifications/resources/updated")
 			}
 		},
@@ -393,7 +425,7 @@ func (handler *Handler) grantMCP(ctx context.Context, entry apikey.Entry, s mcpS
 			until = expiry
 		}
 	}
-	g := &mcpLease{id: rand.Text(), key: entry.ID, selection: s, expires: until, web: web.ctx}
+	g := &mcpLease{id: rand.Text(), key: entry.ID, selection: s, expires: until, maxBytes: int(p.MaxBytes), web: web.ctx}
 	g.ctx, g.cancel = context.WithDeadline(context.Background(), until)
 	hub.mu.Lock()
 	if hub.closed || len(hub.grants) >= p.MaxGrants {
@@ -441,16 +473,27 @@ func (handler *Handler) grantMCP(ctx context.Context, entry apikey.Entry, s mcpS
 	return g, nil
 }
 
-func (g *mcpLease) discover(ctx context.Context) (any, error) {
+// Bound selected metadata across pages, not just the final serialized reply.
+type mcpDiscoveryBudget int
+
+func (remaining *mcpDiscoveryBudget) include(item any) bool {
+	data, err := json.Marshal(item)
+	*remaining -= mcpDiscoveryBudget(len(data))
+	return err == nil && *remaining >= 0
+}
+
+func (g *mcpLease) peerTools(ctx context.Context, remaining *mcpDiscoveryBudget) (map[string]*mcp.Tool, error) {
 	tools := make(map[string]*mcp.Tool)
-	resources := make(map[string]*mcp.Resource)
-	prompts := make(map[string]*mcp.Prompt)
 	s := g.selection
 	if len(s.Tools) > 0 {
 		for t, err := range g.session.Tools(ctx, nil) {
 			if err != nil {
 				return nil, err
 			}
+			if t == nil {
+				return nil, errWorkInput
+			}
+
 			if !slices.Contains(s.Tools, t.Name) {
 				continue
 			}
@@ -458,14 +501,36 @@ func (g *mcpLease) discover(ctx context.Context) (any, error) {
 			if tools[name] != nil {
 				return nil, errWorkInput
 			}
+
 			t.Name = name
+			if !remaining.include(t) {
+				return nil, errManagedSize
+			}
+
 			tools[name] = t
 		}
 	}
+
+	return tools, nil
+}
+
+func (g *mcpLease) discover(ctx context.Context) (any, error) {
+	remaining := mcpDiscoveryBudget(g.maxBytes)
+	tools, err := g.peerTools(ctx, &remaining)
+	if err != nil {
+		return nil, err
+	}
+
+	resources := make(map[string]*mcp.Resource)
+	prompts := make(map[string]*mcp.Prompt)
+	s := g.selection
 	if len(s.Resources) > 0 {
 		for r, err := range g.session.Resources(ctx, nil) {
 			if err != nil {
 				return nil, err
+			}
+			if r == nil {
+				return nil, errWorkInput
 			}
 			if !slices.Contains(s.Resources, r.URI) {
 				continue
@@ -473,6 +538,11 @@ func (g *mcpLease) discover(ctx context.Context) (any, error) {
 			if resources[r.URI] != nil {
 				return nil, errWorkInput
 			}
+
+			if !remaining.include(r) {
+				return nil, errManagedSize
+			}
+
 			resources[r.URI] = r
 		}
 	}
@@ -481,12 +551,20 @@ func (g *mcpLease) discover(ctx context.Context) (any, error) {
 			if err != nil {
 				return nil, err
 			}
+			if p == nil {
+				return nil, errWorkInput
+			}
 			if !slices.Contains(s.Prompts, p.Name) {
 				continue
 			}
 			if prompts[p.Name] != nil {
 				return nil, errWorkInput
 			}
+
+			if !remaining.include(p) {
+				return nil, errManagedSize
+			}
+
 			prompts[p.Name] = p
 		}
 	}
@@ -625,13 +703,13 @@ func (handler *Handler) mcpRequest(out http.ResponseWriter, req *http.Request) {
 			out.WriteHeader(http.StatusNoContent)
 			return
 		}
-		if g.session == nil || browser && action != "app" && action != "call" {
+		if g.session == nil {
 			writeError(out, 403, "MCP operation denied")
 			return
 		}
 		defer context.AfterFunc(g.ctx, cancel)()
-		if action == "app" && browser {
-			result, err = g.app(ctx, cfg.MCP.Connections[g.selection.Connection])
+		if browser {
+			result, err = g.appOperation(ctx, cfg.MCP.Connections[g.selection.Connection], action, in)
 		} else {
 			result, err = g.operate(ctx, action, in)
 		}

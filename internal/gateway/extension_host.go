@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,15 +44,82 @@ type ExtensionFeed struct {
 }
 
 type ExtensionRule struct {
-	Publisher  string   `json:"publisher"`
-	Feed       string   `json:"feed"`
-	Capability string   `json:"capability"`
-	Users      []string `json:"users"`
-	Events     []string `json:"events,omitempty"`
-	Executable string   `json:"executable,omitempty"`
-	SHA256     string   `json:"sha256,omitempty"`
+	Publisher  string                     `json:"publisher"`
+	Feed       string                     `json:"feed"`
+	Capability string                     `json:"capability"`
+	Users      []string                   `json:"users"`
+	Events     []string                   `json:"events,omitempty"`
+	Executable string                     `json:"executable,omitempty"`
+	SHA256     string                     `json:"sha256,omitempty"`
+	Args       []string                   `json:"args,omitempty"`
+	Versions   map[string]ExtensionBinary `json:"versions,omitempty"`
+	Model      string                     `json:"model,omitempty"`
+}
+
+type ExtensionBinary struct {
+	Executable string   `json:"executable"`
+	SHA256     string   `json:"sha256"`
 	Args       []string `json:"args,omitempty"`
-	Model      string   `json:"model,omitempty"`
+}
+
+func (binary ExtensionBinary) valid() bool {
+	if validatePinnedFile(binary.Executable, binary.SHA256) != nil || filepath.Clean(binary.Executable) != binary.Executable {
+		return false
+	}
+
+	for _, arg := range binary.Args {
+		if strings.IndexByte(arg, 0) >= 0 {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (rule ExtensionRule) validateBinaries() error {
+	fixed := rule.Executable != "" || rule.SHA256 != "" || rule.Args != nil
+	if !extension.Native(rule.Capability) {
+		if fixed || rule.Versions != nil {
+			return errors.New("WASI extension cannot select a native executable")
+		}
+
+		return nil
+	}
+
+	if rule.Versions == nil {
+		if !(ExtensionBinary{rule.Executable, rule.SHA256, rule.Args}).valid() {
+			return errors.New("native extension requires a separately installed pinned executable")
+		}
+
+		return nil
+	}
+
+	if fixed || len(rule.Versions) == 0 {
+		return errors.New("choose either a single executable pin or a nonempty versions mapping")
+	}
+
+	for key, binary := range rule.Versions {
+		revision, err := strconv.ParseUint(key, 10, 64)
+		if err != nil || revision == 0 || strconv.FormatUint(revision, 10) != key || !binary.valid() {
+			return errors.New("expected a positive extension revision and a pinned local binary")
+		}
+	}
+
+	return nil
+}
+
+// Resolve exclusively from operator settings, never from paths in a package.
+func (rule ExtensionRule) binary(m extension.Manifest) (ExtensionBinary, error) {
+	binary := ExtensionBinary{rule.Executable, rule.SHA256, rule.Args}
+	if rule.Versions != nil {
+		binary = rule.Versions[strconv.FormatUint(m.Revision, 10)]
+	}
+
+	if binary.Executable == "" || !strings.EqualFold(binary.SHA256, m.Digest) {
+		return ExtensionBinary{}, errors.New("extension revision does not match an installed binary pin")
+	}
+
+	return binary, nil
 }
 
 func (c Config) validateExtensions() error {
@@ -95,15 +163,18 @@ func (c Config) validateExtensions() error {
 				return errors.New("invalid extension user")
 			}
 		}
-		if extension.Native(r.Capability) {
-			if validatePinnedFile(r.Executable, r.SHA256) != nil {
-				return errors.New("native extension requires a separately installed pinned executable")
-			}
-		} else if r.Executable != "" || r.SHA256 != "" || r.Args != nil {
-			return errors.New("WASI extension cannot select a native executable")
+		if err := r.validateBinaries(); err != nil {
+			return err
 		}
+
 		if (r.Capability == extension.Hook) != (len(r.Events) > 0) {
 			return errors.New("only explicit hooks require named events")
+		}
+
+		for i, event := range r.Events {
+			if strings.TrimSpace(event) == "" || slices.Contains(r.Events[:i], event) {
+				return errors.New("extension hook events must be nonempty and distinct")
+			}
 		}
 		if r.Capability == extension.Provider || r.Capability == extension.Runtime {
 			model := c.Model(r.Model)
@@ -167,6 +238,24 @@ func (s *extensionSlot) installation() string {
 	return filepath.Join(s.policy.Directory, "slot-"+workDigest(s.name)+".json")
 }
 
+func (s *extensionSlot) verify(pkg *extension.Package) error {
+	m := pkg.Manifest
+	if m.Name != s.name || m.Publisher != s.rule.Publisher || m.Capability != s.rule.Capability {
+		return errors.New("extension does not match the registered slot")
+	}
+
+	if err := pkg.Verify(s.policy.Publishers[m.Publisher]); err != nil {
+		return err
+	}
+
+	if extension.Native(m.Capability) {
+		_, err := s.rule.binary(m)
+		return err
+	}
+
+	return nil
+}
+
 func (s *extensionSlot) restore() error {
 	if s.policy.Directory == "" {
 		return nil
@@ -184,10 +273,8 @@ func (s *extensionSlot) restore() error {
 		if pkg == nil {
 			continue
 		}
-		m := pkg.Manifest
-		if m.Name != s.name || m.Publisher != s.rule.Publisher || m.Capability != s.rule.Capability || pkg.Verify(s.policy.Publishers[m.Publisher]) != nil ||
-			extension.Native(m.Capability) && m.Digest != s.rule.SHA256 {
-			return errors.New("installed extension no longer matches trust policy")
+		if err := s.verify(pkg); err != nil {
+			return err
 		}
 	}
 	s.current, s.previous = saved.Current, saved.Previous
@@ -275,10 +362,20 @@ func (s *extensionSlot) packages(ctx context.Context) ([]extension.Package, erro
 		if m.Name != s.name {
 			continue
 		}
-		if m.Publisher != s.rule.Publisher || m.Capability != s.rule.Capability || seen[m.Revision] ||
-			pkg.Verify(s.policy.Publishers[m.Publisher]) != nil ||
-			extension.Native(m.Capability) && m.Digest != s.rule.SHA256 {
-			return nil, errors.New("duplicate, incompatible or untrusted package")
+
+		// A feed may advertise releases outside this operator's rollout.
+		if s.rule.Versions != nil {
+			if _, pinned := s.rule.Versions[strconv.FormatUint(m.Revision, 10)]; !pinned {
+				continue
+			}
+		}
+
+		if seen[m.Revision] {
+			return nil, errors.New("duplicate package revision")
+		}
+
+		if err := s.verify(&pkg); err != nil {
+			return nil, err
 		}
 		seen[m.Revision] = true
 		matches = append(matches, pkg)
@@ -289,7 +386,12 @@ func (s *extensionSlot) packages(ctx context.Context) ([]extension.Package, erro
 func (s *extensionSlot) prepare(ctx context.Context, pkg extension.Package) (*managedRuntime, error) {
 	m := pkg.Manifest
 	if extension.Native(m.Capability) {
-		return nil, verifyRuntimeFile(ctx, s.rule.Executable, m.Digest, false)
+		binary, err := s.rule.binary(m)
+		if err != nil {
+			return nil, err
+		}
+
+		return nil, verifyRuntimeFile(ctx, binary.Executable, m.Digest, false)
 	}
 
 	dir, err := os.MkdirTemp("", "llmgw-wasi-*")
@@ -309,13 +411,19 @@ func (s *extensionSlot) prepare(ctx context.Context, pkg extension.Package) (*ma
 	})
 }
 
-func (s *extensionSlot) child(ctx context.Context, op string, data json.RawMessage) (json.RawMessage, error) {
-	if err := verifyRuntimeFile(ctx, s.rule.Executable, s.rule.SHA256, false); err != nil {
+func (s *extensionSlot) child(ctx context.Context, manifest extension.Manifest, op string, data json.RawMessage) (json.RawMessage, error) {
+	binary, err := s.rule.binary(manifest)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := verifyRuntimeFile(ctx, binary.Executable, manifest.Digest, false); err != nil {
 		return nil, errToolFailed
 	}
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd, err := isolatedCommand(ctx, s.rule.Executable, s.rule.Args)
+	cmd, err := isolatedCommand(ctx, binary.Executable, binary.Args)
 	if err != nil {
 		return nil, errToolFailed
 	}
@@ -341,7 +449,7 @@ func (s *extensionSlot) child(ctx context.Context, op string, data json.RawMessa
 	return result.Output, nil
 }
 
-func (s *extensionSlot) probe(ctx context.Context, engine *managedRuntime) error {
+func (s *extensionSlot) probe(ctx context.Context, manifest extension.Manifest, engine *managedRuntime) error {
 	if len(s.rule.Users) == 0 {
 		return errWorkDenied
 	}
@@ -353,7 +461,7 @@ func (s *extensionSlot) probe(ctx context.Context, engine *managedRuntime) error
 		}
 		return nil
 	}
-	output, err := s.child(ctx, "health", json.RawMessage("null"))
+	output, err := s.child(ctx, manifest, "health", json.RawMessage("null"))
 	if err != nil || string(output) != "true" {
 		return errToolFailed
 	}
@@ -419,7 +527,7 @@ func (handler *Handler) ControlExtension(ctx context.Context, name, action strin
 		if !s.enabled {
 			return nil, errToolMissing
 		}
-		err := s.probe(ctx, s.engine)
+		err := s.probe(ctx, s.current.Manifest, s.engine)
 		s.failed.Store(err != nil)
 		return state(), err
 	case "disable":
@@ -437,7 +545,15 @@ func (handler *Handler) ControlExtension(ctx context.Context, name, action strin
 		if s.current != nil && candidate.Manifest.Revision <= s.current.Manifest.Revision {
 			return nil, errSessionChanged
 		}
-		review := workDigest([]any{candidate.Manifest, s.rule, state()})
+		limits := map[string]any{
+			"memory_bytes": s.policy.MemoryBytes, "input_bytes": s.policy.InputBytes,
+			"output_bytes": s.policy.OutputBytes, "timeout": s.policy.Timeout, "max_concurrent": s.policy.MaxConcurrent,
+		}
+		preview := map[string]any{
+			"manifest": candidate.Manifest, "permissions": s.rule, "limits": limits, "current": state(),
+			"publisher_key": s.policy.Publishers[s.rule.Publisher], "source": s.policy.Feeds[s.rule.Feed],
+		}
+		review := workDigest(preview)
 		if action == "preview" {
 			engine, err := s.prepare(ctx, *candidate)
 			if err != nil {
@@ -448,7 +564,8 @@ func (handler *Handler) ControlExtension(ctx context.Context, name, action strin
 					return nil, err
 				}
 			}
-			return map[string]any{"manifest": candidate.Manifest, "permissions": s.rule, "review": review}, nil
+			preview["review"] = review
+			return preview, nil
 		}
 		if review != in.Review || (action == "install") != (s.current == nil) {
 			return nil, errSessionChanged
@@ -465,7 +582,7 @@ func (handler *Handler) ControlExtension(ctx context.Context, name, action strin
 	}
 	active := s.enabled || action == "enable"
 	if active {
-		if err := s.probe(ctx, engine); err != nil {
+		if err := s.probe(ctx, candidate.Manifest, engine); err != nil {
 			if engine != nil {
 				engine.close()
 			}
@@ -512,7 +629,7 @@ func (s *extensionSlot) invoke(ctx context.Context, user, op string, input json.
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(s.policy.Timeout))
 	defer cancel()
 	if s.engine == nil {
-		result, err := s.child(ctx, op, input)
+		result, err := s.child(ctx, s.current.Manifest, op, input)
 		s.failed.Store(err != nil)
 		return result, err
 	}

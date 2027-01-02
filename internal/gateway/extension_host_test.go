@@ -20,8 +20,26 @@ import (
 	"github.com/heucuva/llmgw/internal/units"
 )
 
+func TestExtensionBinaryPolicy(t *testing.T) {
+	pin := ExtensionBinary{Executable: filepath.Join(t.TempDir(), "service.exe"), SHA256: strings.Repeat("a", 64)}
+	versions := map[string]ExtensionBinary{"1": pin}
+	for _, rule := range []ExtensionRule{
+		{Capability: extension.Service, Versions: versions, Args: []string{"mixed"}},
+		{Capability: extension.Service, Versions: map[string]ExtensionBinary{}},
+		{Capability: extension.Service, Versions: map[string]ExtensionBinary{"0": pin}},
+		{Capability: extension.Service, Versions: map[string]ExtensionBinary{"01": pin}},
+		{Capability: extension.Service, Versions: map[string]ExtensionBinary{"1": {Executable: pin.Executable}}},
+		{Capability: extension.Filter, Versions: versions},
+	} {
+		if rule.validateBinaries() == nil {
+			t.Fatalf("accepted invalid binary settings: %+v", rule)
+		}
+	}
+}
+
 func TestExtensionLifecycle(t *testing.T) {
 	path, digest := buildExtensionFixture(t)
+	next, nextDigest := buildExtensionEdition(t, "second")
 	f := newMemoryFixture(t)
 	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
@@ -32,6 +50,12 @@ func TestExtensionLifecycle(t *testing.T) {
 	rule := ExtensionRule{Publisher: "publisher", Feed: "local", Capability: extension.Service, Users: users, Executable: path, SHA256: digest, Args: []string{"service"}}
 	provider := rule
 	provider.Capability, provider.Model = extension.Provider, DefaultName
+	rule = ExtensionRule{Publisher: "publisher", Feed: "local", Capability: extension.Service, Users: users,
+		Versions: map[string]ExtensionBinary{
+			"1": {Executable: path, SHA256: digest, Args: []string{"service"}},
+			"2": {Executable: next, SHA256: nextDigest, Args: []string{"upgraded"}},
+			"3": {Executable: next, SHA256: nextDigest, Args: []string{"unhealthy"}},
+		}}
 	model := f.config.Model(DefaultName)
 	model.BaseURL, model.APIs = "http://127.0.0.1:1", []string{ChatAPI}
 	filter := ExtensionRule{Publisher: "publisher", Feed: "local", Capability: extension.Filter, Users: users}
@@ -54,6 +78,8 @@ func TestExtensionLifecycle(t *testing.T) {
 		hash := digest
 		if data != nil {
 			hash = extension.Digest(data)
+		} else if name == "echo" && rev > 1 {
+			hash = nextDigest
 		}
 		m := extension.Manifest{API: extension.Version, Name: name, Description: "fixture", Publisher: "publisher", Revision: rev, Capability: p.Slots[name].Capability, Digest: hash}
 		pkg, err := extension.Sign(m, data, priv)
@@ -113,16 +139,44 @@ func TestExtensionLifecycle(t *testing.T) {
 	if !strings.Contains(answer, "fixture answer") {
 		t.Fatal("extension model not routed")
 	}
+
+	_, needs, err := inspectTask(ChatAPI, map[string]json.RawMessage{
+		"messages": planJSON([]planTurn{textTurn("user", "streamed")}), "stream": planJSON(true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	needs.username = "alice"
+	worker := Endpoint{extension: h.config.extensions["model"]}
+	if worker.supports(needs) || !(Endpoint{}).supports(needs) {
+		t.Fatal("streaming must skip non-streaming extension models before routing")
+	}
+
 	write("filter", 2, []byte("invalid-wasm"), false)
-	control("filter", "upgrade", 2, workDigest([]any{extension.Manifest{API: extension.Version, Name: "filter", Description: "fixture", Publisher: "publisher", Revision: 2, Capability: extension.Filter, Digest: extension.Digest([]byte("invalid-wasm"))}, filter, control("filter", "status", 0, "", true)}), false)
+	control("filter", "preview", 2, "", false)
 	invoke(f.alice, "filter", "prior", 200)
+	checkVersion := func(want string) {
+		t.Helper()
+		body, _ := f.request(f.alice, "POST", "/v1/extensions/echo", `{"input":"version"}`, "", 200)
+		if strings.TrimSpace(body) != `{"output":"`+want+`"}` {
+			t.Fatalf("wrong executable or arguments: %s", body)
+		}
+	}
+
+	checkVersion("first:service")
 	write("echo", 2, nil, false)
 	preview := control("echo", "preview", 2, "", true)
 	control("echo", "upgrade", 2, preview["review"].(string), true)
+	checkVersion("second:upgraded")
+	write("echo", 3, nil, false)
+	preview = control("echo", "preview", 3, "", true)
+	control("echo", "upgrade", 3, preview["review"].(string), false)
+	checkVersion("second:upgraded")
 	state := control("echo", "rollback", 0, "", true)
 	if state["installed"].(extension.Manifest).Revision != 1 {
 		t.Fatal("wrong rollback version")
 	}
+	checkVersion("first:service")
 	done := make(chan error, 1)
 	go func() {
 		_, err := h.config.extensions["echo"].invoke(t.Context(), "alice", extension.Service, json.RawMessage(`"slow"`))
@@ -145,6 +199,11 @@ func TestExtensionLifecycle(t *testing.T) {
 	if state := control("echo", "status", 0, "", true); state["enabled"] != false || state["installed"].(extension.Manifest).Revision != 1 {
 		t.Fatal("expected disabled, verified rollback after restart")
 	}
+	control("echo", "enable", 0, "", true)
+	checkVersion("first:service")
+	write("echo", 4, nil, false)
+	control("echo", "preview", 4, "", false)
+	control("echo", "preview", 2, "", true)
 }
 
 func TestClawHubFixtures(t *testing.T) {

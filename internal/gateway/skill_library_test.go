@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/heucuva/llmgw/extension"
 )
@@ -137,5 +138,126 @@ func TestSkillLearning(t *testing.T) {
 	history := op(f.alice, "history", in, 200)
 	if !strings.Contains(history, "edited-instructions") || strings.Contains(history, "replacement") || !strings.Contains(history, "generate:") {
 		t.Fatal("undo lost provenance or prior revision")
+	}
+}
+
+func TestSkillLessonSelection(t *testing.T) {
+	f := skillFixture(t)
+	f.config.Sessions.Skills.MaxBytes = 128
+	f.config.Sessions.Skills.ContextBytes = 128
+	f.start()
+	base, tag := createConversation(t, f, `{}`)
+	for _, text := range []string{"first-example", "unselected", "last-example", strings.Repeat("x", 128)} {
+		_, headers := f.request(f.alice, "POST", base+"/turns", string(planJSON(map[string]string{
+			"id": text[:5], "user": text,
+		})), tag, 200)
+		tag = headers.Get("ETag")
+	}
+	f.drain()
+
+	in := skillRequest{Name: "lesson", Session: filepath.Base(base), AllowRouting: true}
+	for _, tc := range []struct {
+		turns []string
+		want  int
+	}{
+		{[]string{}, 400},
+		{[]string{"first", "first"}, 400},
+		{[]string{"first", "missing"}, 404},
+		{[]string{"first", "xxxxx"}, 413},
+	} {
+		in.Turns = tc.turns
+		f.request(f.alice, "POST", "/v1/skills/generate", string(planJSON(in)), "", tc.want)
+	}
+
+	in.Turns, in.Turn = []string{"last-", "first"}, "first"
+	f.request(f.alice, "POST", "/v1/skills/generate", string(planJSON(in)), "", 400)
+	in.Turn = ""
+	draft, _ := f.request(f.alice, "POST", "/v1/skills/draft", string(planJSON(in)), "", 200)
+	if !strings.Contains(draft, `"text":"answer\n\nanswer"`) || f.drain() != "" {
+		t.Fatal("local draft did not use just the selected answers or unexpectedly contacted a model")
+	}
+
+	result, _ := f.request(f.alice, "POST", "/v1/skills/generate", string(planJSON(in)), "", 200)
+	payload := f.drain()
+	first, last := strings.Index(payload, "first-example"), strings.Index(payload, "last-example")
+	if last < 0 || first <= last || strings.Contains(payload, "unselected") || !strings.Contains(result, ":last-,first:") {
+		t.Fatal("lesson or saved provenance did not preserve the exact ordered selection")
+	}
+}
+
+func TestSkillGenerationAdmission(t *testing.T) {
+	f := skillFixture(t)
+	f.config.Sessions.Skills.MaxSkills = 1
+	f.start()
+	base, tag := createConversation(t, f, `{}`)
+	f.request(f.alice, "POST", base+"/turns", `{"id":"one","user":"sample"}`, tag, 200)
+	f.drain()
+
+	op := func(key, action string, in skillRequest, want int) string {
+		t.Helper()
+		data, _ := f.request(key, "POST", "/v1/skills/"+action, string(planJSON(in)), "", want)
+		return data
+	}
+	create := func(key string) skillReference {
+		t.Helper()
+		var result struct {
+			ID    string
+			Draft skillVersion
+		}
+		data := op(key, "draft", skillRequest{Name: "lesson", Text: "existing"}, 200)
+		if err := json.Unmarshal([]byte(data), &result); err != nil {
+			t.Fatal(err)
+		}
+		return skillReference{ID: result.ID, Revision: result.Draft.Revision}
+	}
+
+	alice, bob := create(f.alice), create(f.bob)
+	private := skillRequest{skillReference: bob}
+	before := op(f.bob, "history", private, 200)
+	in := skillRequest{Name: "lesson", Session: filepath.Base(base), Turn: "one", AllowRouting: true}
+	op(f.alice, "generate", in, 413)
+	in.Name = strings.Repeat("a", skillNameLimit+1)
+	op(f.alice, "generate", in, 400)
+	in.Name, in.skillReference = "lesson", bob
+	op(f.alice, "generate", in, 404)
+	in.skillReference = skillReference{ID: alice.ID, Revision: "stale"}
+	op(f.alice, "generate", in, 412)
+	if f.drain() != "" {
+		t.Fatal("inadmissible draft incurred inference")
+	}
+
+	// Simulate a concurrent edit while the provider has the request.
+	f.mu.Lock()
+	f.onChat = func() {
+		err := f.config.Sessions.access(f.options.Assistant, func(index sessionIndex, _ time.Time) (bool, error) {
+			index.Skills[alice.ID].Draft.Revision = "edited"
+			return true, nil
+		})
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	f.mu.Unlock()
+	in.skillReference = alice
+	op(f.alice, "generate", in, 412)
+	if !strings.Contains(f.drain(), "sample") {
+		t.Fatal("expected an admitted request before the edit")
+	}
+
+	f.mu.Lock()
+	f.onChat = nil
+	f.mu.Unlock()
+	in.Revision, in.Name = "edited", ""
+	var result struct{ Draft skillVersion }
+	text := op(f.alice, "generate", in, 200)
+	if json.Unmarshal([]byte(text), &result) != nil || !strings.HasPrefix(result.Draft.Source, "generate:") {
+		t.Fatal("regeneration did not replace manual provenance")
+	}
+
+	in = skillRequest{skillReference: skillReference{ID: alice.ID, Revision: result.Draft.Revision}}
+	op(f.alice, "publish", in, 200)
+	op(f.alice, "undo", in, 200)
+	if op(f.bob, "history", private, 200) != before {
+		t.Fatal("undo changed a different user's lesson")
 	}
 }

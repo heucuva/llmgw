@@ -203,6 +203,17 @@ by `upgrade` with the new revision and review. `reload`, `disable` and
 version in place. Restart requires `enable` again. Profile policy changes
 require restart. No TypeScript plugin host is installed.
 
+For a native binary upgrade, install both executables separately and
+configure [revision-specific pins](configuration.md#native-extension-host)
+before restarting. With `versions`, only mapped revisions are candidates.
+Review the exact manifest, effective users, launch settings, limits,
+publisher key, feed and current installation in `preview`. If those change,
+preview again. An active upgrade probes the candidate's pinned executable
+with its own fixed arguments before switching. `rollback` selects the
+previous revision's executable and arguments. Retain both pins and binaries:
+the host rechecks signed installation records on restart and verifies the
+file before each launch. Disabled slots do not run a probe until enabled.
+
 Native clients list enabled slots with `GET /v1/extensions` and POST
 `{"input":"text"}` to `/v1/extensions/NAME`. Explicit hooks add `event`;
 services take JSON. Context transforms return text for the client to

@@ -22,6 +22,7 @@ type memoryFixture struct {
 	mu         sync.Mutex
 	payloads   []string
 	onEmbed    func()
+	onChat     func()
 }
 
 func (fixture *memoryFixture) drain() string {
@@ -39,7 +40,7 @@ func newMemoryFixture(t *testing.T) *memoryFixture {
 		body, _ := io.ReadAll(req.Body)
 		f.mu.Lock()
 		f.payloads = append(f.payloads, string(body))
-		onEmbed := f.onEmbed
+		onEmbed, onChat := f.onEmbed, f.onChat
 		f.mu.Unlock()
 		switch req.URL.Path {
 		case "/" + EmbeddingsAPI:
@@ -66,6 +67,10 @@ func newMemoryFixture(t *testing.T) *memoryFixture {
 		case "/classify/" + ChatAPI:
 			io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
 		case "/" + ChatAPI:
+			if onChat != nil {
+				onChat()
+			}
+
 			io.WriteString(out, `{"choices":[{"finish_reason":"stop","message":{"content":"answer"}}]}`)
 		default:
 			t.Errorf("unexpected provider path %s", req.URL.Path)

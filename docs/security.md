@@ -388,7 +388,7 @@ listener_access:
 | `mcp:read` | With `tools:read`, use the unchanged read-only `/mcp` catalog. Also required for separate [scoped MCP](clients.md#scoped-mcp) operations. |
 | `mcp:connect` | Request time-limited key-bound grants for allowlisted external peers and capabilities. Tool leases can authorize repeated calls. |
 | `mcp:serve` | Select owned sessions or active snapshots with session read permission, managed WASI tools with ordinary permissions and approvals, or a permitted relay. |
-| `mcp:apps` | With WebChat, MCP read and connect permissions, open independently pinned sandboxed HTML. The browser host prompts for each tool call. |
+| `mcp:apps` | With WebChat, MCP read and connect permissions, open independently pinned sandboxed HTML. The host prompts for each call. The gateway requires a one-use review bound to the browser grant, App lease, tool and arguments. |
 | `skills:read`, `skills:use` | Discover and preview visible skills; use reviewed revisions with explicit one-turn or persistent agent trigger consent. |
 | `skills:write`, `skills:share` | Manage private reviewed versions; separately grant named read-only access. Generation also needs Chat, session read and routing consent. |
 | `extensions:invoke` | Invoke enabled native slots as a listed user. Does not grant installation, upgrade, publishing or approval authority. |

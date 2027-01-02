@@ -48,10 +48,16 @@ byId('apps').onclick = () => run(async () => {
             if (appLease !== lease.grant) return;
             unmount = mountApp(appList, {
               title: app, html: page.html, tools: selection.tools, close: closeApp,
-              approve: details => confirm(`Allow this exact call on ${peer.name}?\n${details}`),
-              call: async (tool, args) => {
+              approve: async (_, tool, args) => {
                 const name = `${peer.name}__${tool}`;
-                const result = await request('mcp/call', 'POST', {grant:lease.grant, name, arguments:args});
+                const {data} = await request('mcp/app-review', 'POST', {grant:lease.grant, name, arguments:args});
+                if (appLease !== lease.grant) return false;
+                const details = JSON.stringify({name:data.name, arguments:data.arguments});
+                return confirm(`Allow this call once?\n${details}`) && data.review;
+              },
+              call: async (tool, args, review) => {
+                const name = `${peer.name}__${tool}`;
+                const result = await request('mcp/call', 'POST', {grant:lease.grant, name, arguments:args, review, approved:true});
                 return result.data;
               },
             });

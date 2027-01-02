@@ -147,6 +147,7 @@ type requirements struct {
 	planRetry         bool
 	toolCallRetry     bool
 	vision            bool
+	streaming         bool
 	chatTools         bool
 	planning          bool
 	compacting        bool
@@ -168,7 +169,7 @@ func (worker Endpoint) mappedEffort(requested string) string {
 }
 
 func (worker Endpoint) supports(needs requirements) bool {
-	if worker.extension != nil && !worker.extension.available(needs.username) {
+	if worker.extension != nil && (needs.streaming || !worker.extension.available(needs.username)) {
 		return false
 	}
 

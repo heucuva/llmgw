@@ -1660,11 +1660,36 @@ explicit UTF-8 input on stdin and return UTF-8 stdout; `wasi-hook` requires
 an `events` allowlist and receives JSON `{event,input}` only on explicit
 dispatch. No host shell, mounts, network or automatic interception.
 For `service`, `provider` and `runtime`, configure `executable`, `sha256`
-and fixed `args` on the slot. Never package the native binary. Provider
-and runtime slots also require `model` naming a distinct non-streaming,
+and fixed `args` on the slot for a single binary. To switch binaries on
+upgrade, use `versions` **instead** of those three slot-level fields:
+
+```yaml
+echo:
+  publisher: team
+  feed: reviewed
+  capability: service
+  users: [alice]
+  versions:
+    "1":
+      executable: 'D:\services\echo-v1.exe'
+      sha256: "REVIEWED_V1_SHA256"
+      args: [service]
+    "2":
+      executable: 'D:\services\echo-v2.exe'
+      sha256: "REVIEWED_V2_SHA256"
+      args: [service, --compact]
+```
+
+Place `echo` under `extensions.slots`. Keys are positive decimal manifest
+revisions without leading zeros. Each pin must match the signed digest.
+Install the binaries independently; packages cannot supply launch paths
+or arguments. Keep the current and rollback pins and files available.
+
+Provider and runtime slots also require `model` naming a distinct non-streaming,
 Chat-only registration with `base_url: http://127.0.0.1:1` as an inert
 marker, no credentials, custom protocol or token counter. The gateway
-dispatches to the child instead of that address. The model still uses
+dispatches to the child instead of that address. Streaming Chat requests
+skip these slots during routing. The model still uses
 ordinary generation routing and accounting. See [operations](operations.md#extension-lifecycle).
 
 ## Cost estimates

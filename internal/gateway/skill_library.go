@@ -302,13 +302,127 @@ func (index sessionIndex) skillContext(p SkillPolicy, owner, user, binding strin
 
 type skillRequest struct {
 	skillReference
-	Name         string `json:"name,omitempty"`
-	Text         string `json:"text,omitempty"`
-	Session      string `json:"session,omitempty"`
-	Turn         string `json:"turn,omitempty"`
-	Recipient    string `json:"recipient,omitempty"`
-	Trigger      string `json:"trigger,omitempty"`
-	AllowRouting bool   `json:"allow_routing,omitempty"`
+	Name         string   `json:"name,omitempty"`
+	Text         string   `json:"text,omitempty"`
+	Session      string   `json:"session,omitempty"`
+	Turn         string   `json:"turn,omitempty"`
+	Turns        []string `json:"turns,omitempty"`
+	Recipient    string   `json:"recipient,omitempty"`
+	Trigger      string   `json:"trigger,omitempty"`
+	AllowRouting bool     `json:"allow_routing,omitempty"`
+}
+
+func (index sessionIndex) skillDestination(owner, user string, in skillRequest, limit int) error {
+	if in.ID != "" {
+		s := index.Skills[in.ID]
+		if s == nil || s.Owner != owner || s.User != user {
+			return errSessionMissing
+		}
+
+		if in.Name != "" && in.Name != s.Name {
+			return errWorkInput
+		}
+
+		if s.Draft != nil {
+			if in.Revision != s.Draft.Revision {
+				return errSessionChanged
+			}
+		} else if in.Revision != s.Versions[len(s.Versions)-1].Revision {
+			return errSessionChanged
+		}
+
+		return nil
+	}
+
+	if !skillName.MatchString(in.Name) || utf8.RuneCountInString(in.Name) > skillNameLimit || in.Revision != "" {
+		return errWorkInput
+	}
+
+	for _, item := range index.Skills {
+		if item.Owner == owner {
+			limit--
+			if limit <= 0 {
+				return errWorkspaceBudget
+			}
+		}
+	}
+
+	return nil
+}
+
+type skillLesson struct {
+	prompt string
+	text   string
+	source string
+}
+
+func (in skillRequest) lesson(chat conversation, limit int64) (skillLesson, error) {
+	ids := in.Turns
+	if in.Turn != "" {
+		if ids != nil {
+			return skillLesson{}, errWorkInput
+		}
+
+		ids = []string{in.Turn}
+	}
+
+	if len(ids) == 0 || in.Session == "" {
+		return skillLesson{}, errWorkInput
+	}
+
+	positions := make(map[string]int)
+	for i, id := range ids {
+		if _, seen := positions[id]; seen || id == "" {
+			return skillLesson{}, errWorkInput
+		}
+
+		positions[id] = i
+	}
+
+	// Project only committed text and preserve the caller's order, not transcript order.
+	pairs := make([][2]string, len(ids))
+	answers := make([]string, len(ids))
+	for _, turn := range chat.Turns {
+		i, selected := positions[turn.ID]
+		if !selected {
+			continue
+		}
+
+		if memorySecret(turn.User) || memorySecret(turn.Assistant) {
+			return skillLesson{}, errWorkInput
+		}
+
+		pairs[i] = [2]string{turn.User, turn.Assistant}
+		answers[i] = turn.Assistant
+		delete(positions, turn.ID)
+	}
+
+	if len(positions) != 0 {
+		return skillLesson{}, errSessionMissing
+	}
+
+	prompt := planJSON(pairs)
+	if int64(len(prompt)) > limit {
+		return skillLesson{}, errWorkspaceBudget
+	}
+
+	digest := workDigest([]any{chat.ID, chat.Agent, chat.AgentRevision, chat.Project, ids, pairs})
+	return skillLesson{
+		prompt: string(prompt),
+		text:   strings.Join(answers, "\n\n"),
+		source: chat.ID + ":" + strings.Join(ids, ",") + ":" + digest,
+	}, nil
+}
+
+func skillError(out http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errWorkInput):
+		writeError(out, 400, "invalid skill request")
+	case errors.Is(err, errWorkDenied):
+		writeError(out, 403, "skill access denied")
+	default:
+		sessionError(out, err)
+	}
 }
 
 func (handler *Handler) serveSkills(out http.ResponseWriter, req *http.Request) {
@@ -327,44 +441,65 @@ func (handler *Handler) serveSkills(out http.ResponseWriter, req *http.Request) 
 	}
 	can := func(scope string) bool { return handler.router.permissions.allows(entry.Username, scope) }
 	policy := *handler.config.Sessions.Skills
+	session := func(index sessionIndex, owner string) (conversation, error) {
+		if in.Session == "" {
+			return conversation{}, nil
+		}
+
+		s := index.Sessions[in.Session]
+		if !can(scopeSessionRead) || s == nil || s.Owner != owner || s.Username != entry.Username {
+			return conversation{}, errSessionMissing
+		}
+
+		return s.Conversation, handler.router.checkAgent(s.Conversation, entry.Username)
+	}
+
 	var result any
-	var source, generated string
+	var reviewed string
 	if action == "generate" {
 		if !can(scopeChat) || !can(scopeSkillWrite) || !can(scopeSessionRead) {
 			writeError(out, 403, "skill generation not permitted")
 			return
 		}
-		if !in.AllowRouting || in.Text != "" || !skillName.MatchString(in.Name) {
+		if !in.AllowRouting || in.Text != "" {
 			writeError(out, 400, "explicit skill generation consent required")
 			return
 		}
+
 		var prompt string
 		model := ModelID
 		err := handler.withSessions(entry, func(index sessionIndex, owner string, _ time.Time, _ SessionPolicy) (bool, error) {
-			turn, err := index.skillSource(owner, entry.Username, in)
+			if err := index.skillDestination(owner, entry.Username, in, policy.MaxSkills); err != nil {
+				return false, err
+			}
+
+			chat, err := session(index, owner)
 			if err != nil {
 				return false, err
 			}
-			chat := index.Sessions[in.Session].Conversation
-			if err := handler.router.checkAgent(chat, entry.Username); err != nil {
+
+			lesson, err := in.lesson(chat, int64(policy.MaxBytes))
+			if err != nil {
 				return false, err
 			}
+
 			if chat.Agent != "" {
 				model = agentPrefix + chat.Agent
 			}
-			prompt = string(planJSON([]string{turn.User, turn.Assistant}))
-			source = workDigest(turn)
+
+			prompt, reviewed = lesson.prompt, lesson.source
 			return false, nil
 		})
 		if err != nil {
-			sessionError(out, err)
+			skillError(out, err)
 			return
 		}
+
 		data, status := handler.router.sessionGeneration(req.Context(), ChatAPI, model, map[string]json.RawMessage{
 			"messages": planJSON([]planTurn{textTurn("system", "Draft reusable skill instructions from the quoted conversation. No commands, secrets, or private details."), textTurn("user", prompt)}),
 		})
 		defer clear(data)
-		generated, status = sessionChatAnswer(data, status)
+		generated, status := sessionChatAnswer(data, status)
 		if status != 200 {
 			writeError(out, status, "draft generation failed")
 			return
@@ -373,17 +508,11 @@ func (handler *Handler) serveSkills(out http.ResponseWriter, req *http.Request) 
 	}
 	var recipient string
 	visit := func(index sessionIndex, owner string, now time.Time, _ SessionPolicy) (bool, error) {
-		var chat conversation
-		if in.Session != "" {
-			session := index.Sessions[in.Session]
-			if !can(scopeSessionRead) || session == nil || session.Owner != owner || session.Username != entry.Username {
-				return false, errSessionMissing
-			}
-			chat = session.Conversation
-			if err := handler.router.checkAgent(chat, entry.Username); err != nil {
-				return false, err
-			}
+		chat, err := session(index, owner)
+		if err != nil {
+			return false, err
 		}
+
 		s := index.Skills[in.ID]
 		owned := s != nil && s.Owner == owner && s.User == entry.Username
 		switch action {
@@ -439,49 +568,43 @@ func (handler *Handler) serveSkills(out http.ResponseWriter, req *http.Request) 
 		if !can(scopeSkillWrite) {
 			return false, errWorkDenied
 		}
-		if in.ID != "" && !owned {
-			return false, errSessionMissing
-		}
 		if action == "draft" || action == "generate" {
+			if err := index.skillDestination(owner, entry.Username, in, policy.MaxSkills); err != nil {
+				return false, err
+			}
+
+			source := "manual"
 			if in.Session != "" {
-				turn, err := index.skillSource(owner, entry.Username, in)
-				if err != nil || source != "" && source != workDigest(turn) {
+				lesson, err := in.lesson(chat, int64(policy.MaxBytes))
+				if reviewed != "" && reviewed != lesson.source {
 					return false, errSessionChanged
 				}
-				if in.Text == "" {
-					in.Text = turn.Assistant
+
+				if err != nil {
+					return false, err
 				}
-				source = action + ":" + in.Session + ":" + in.Turn + ":" + workDigest(turn)
-			} else {
-				source = "manual"
+
+				if in.Text == "" {
+					in.Text = lesson.text
+				}
+
+				source = action + ":" + lesson.source
+			} else if in.Turn != "" || in.Turns != nil {
+				return false, errWorkInput
+			} else if s != nil && s.Draft != nil {
+				source = s.Draft.Source
 			}
-			if strings.TrimSpace(in.Text) == "" || int64(len(in.Text)) > int64(policy.MaxBytes) || memorySecret(in.Text) || strings.ContainsRune(in.Text, 0) {
+
+			if strings.TrimSpace(in.Text) == "" || int64(len(in.Text)) > int64(policy.MaxBytes) || memorySecret(in.Text) {
 				return false, errWorkInput
 			}
+
 			if s == nil {
-				if !skillName.MatchString(in.Name) || utf8.RuneCountInString(in.Name) > skillNameLimit || in.Revision != "" {
-					return false, errWorkInput
-				}
-				n := 0
-				for _, item := range index.Skills {
-					if item.Owner == owner {
-						n++
-					}
-				}
-				if n >= policy.MaxSkills {
-					return false, errWorkspaceBudget
-				}
 				in.ID = rand.Text()
 				s = &learnedSkill{Owner: owner, User: entry.Username, Name: in.Name}
 				index.Skills[in.ID] = s
-			} else if s.Draft != nil {
-				if in.Revision != s.Draft.Revision {
-					return false, errSessionChanged
-				}
-				source = s.Draft.Source
-			} else if s.Versions[len(s.Versions)-1].Revision != in.Revision {
-				return false, errSessionChanged
 			}
+
 			s.Draft = &skillVersion{rand.Text(), in.Text, source, now}
 			result = map[string]any{"id": in.ID, "draft": s.Draft}
 			return true, nil
@@ -551,27 +674,11 @@ func (handler *Handler) serveSkills(out http.ResponseWriter, req *http.Request) 
 	} else {
 		err = handler.withSessions(entry, visit)
 	}
-	switch {
-	case errors.Is(err, errWorkInput):
-		writeError(out, 400, "invalid skill request")
-	case errors.Is(err, errWorkDenied):
-		writeError(out, 403, "skill access denied")
-	case err != nil:
-		sessionError(out, err)
-	default:
-		out.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(out).Encode(result)
+	if err != nil {
+		skillError(out, err)
+		return
 	}
-}
 
-func (index sessionIndex) skillSource(owner, user string, in skillRequest) (sessionTurn, error) {
-	s := index.Sessions[in.Session]
-	if s != nil && s.Owner == owner && s.Username == user {
-		for _, t := range s.Conversation.Turns {
-			if t.ID == in.Turn {
-				return t, nil
-			}
-		}
-	}
-	return sessionTurn{}, errSessionMissing
+	out.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(out).Encode(result)
 }

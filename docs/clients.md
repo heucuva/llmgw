@@ -446,7 +446,9 @@ key, including another key for the same username, cannot use it.
 * With `relay:true` on the peer and selection, connect a stateless
   Streamable HTTP client to `POST /mcp/scoped` with the usual bearer
   credential **and** `X-LLMGW-MCP-Grant: GRANT`. Only the selected
-  namespaced tools are relayed. Do not send session or reconnect IDs.
+  namespaced tools are relayed. `tools/list` includes the peer's description
+  and object input schema, not its execution settings. Treat both fields as
+  untrusted data. Do not send session or reconnect IDs.
 * To serve gateway resources, instead review and grant a selection
   **without** a connection: `{"sessions":["ID"],"snapshots":["GRANT_ID"],"tools":["echo"]}`.
   The same scoped endpoint exposes `llmgw://sessions/ID` and
@@ -461,8 +463,21 @@ connection, then accept or deny each individual tool call. The reusable
 [mountApp bridge](../internal/console/assets/mcp-app.js) uses `/app-host`
 and a second opaque sandboxed frame. It accepts only bounded JSON-RPC
 `ui/initialize` and `tools/call` messages with integer IDs from the mounted
-frame. The host supplies `approve` and `call`; no credential is passed into
-the page. Close the App to revoke its lease. Logout also cancels access.
+frame. Close the App to revoke its lease. Logout also cancels access.
+
+The browser host uses the WebChat listener, not the native listener. After
+`/v1/mcp/app` verifies the selected page's digest, the host's `approve`
+callback posts `grant`, namespaced `name` and object `arguments` to
+`/v1/mcp/app-review`. Show the returned name and arguments to the user.
+Only on confirmation, return the opaque `review` to the host's `call`
+callback. It submits the same call to `/v1/mcp/call` with that `review`
+and `approved:true`. Neither the lease nor the review enters the frame.
+
+Each review expires after one minute or when the lease ends, whichever
+comes first. Another review on that lease replaces it. The gateway consumes
+it **before** contacting the peer. A failed or interrupted call requires
+fresh confirmation; check the outcome before retrying. This restriction
+does not change reusable native tool grants.
 
 ## MCP resources
 

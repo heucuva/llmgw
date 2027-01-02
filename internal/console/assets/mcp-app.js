@@ -7,7 +7,7 @@ export function mountApp(container, { title, html, tools, approve, call, close }
   frame.height = '480';
   let ready = false;
   let pending = false;
-  function receive(event) {
+  async function receive(event) {
     if (event.origin !== 'null' || event.source !== frame.contentWindow || !frame.isConnected) return;
     const message = event.data;
     if (!message || message.jsonrpc !== '2.0' || !Number.isSafeInteger(message.id)) return;
@@ -23,9 +23,18 @@ export function mountApp(container, { title, html, tools, approve, call, close }
     const args = message.params.arguments ?? {};
     if (!args || Array.isArray(args) || typeof args !== 'object') return deny();
     const details = JSON.stringify({name, args});
-    if (details.length > 1000 || !approve(details)) return deny();
+    if (details.length > 1000) return deny();
     pending = true;
-    call(name, args).then(result => send({result}), deny).finally(() => { pending = false; });
+    try {
+      const approval = await approve(details, name, args);
+      if (!approval || !frame.isConnected) return deny();
+      const result = await call(name, args, approval);
+      send({result});
+    } catch {
+      deny();
+    } finally {
+      pending = false;
+    }
   }
   frame.onload = () => {
     frame.onload = close;

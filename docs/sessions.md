@@ -99,12 +99,26 @@ enabled. All operations below POST JSON to `/v1/skills/ACTION`:
    permission binding or skill revision requires renewed consent. `off`
    takes `session` and `id`. `list` also returns the owner's rules.
 4. `draft` with `name` and `text` creates a private candidate. Alternatively
-   supply `session` and committed `turn` ID to start from its answer, or
-   `generate` with `name`, `session`, `turn` and `allow_routing:true` to
-   request a metered model draft from that selected exchange. Generated
+   supply `session` and either a committed `turn` ID or a nonempty `turns`
+   array of distinct IDs. A local draft starts from the selected answers in
+   the order supplied. For a metered model draft, use `generate` with that
+   selection and `allow_routing:true`, for example:
+
+   ```json
+   {"name":"brief","session":"SESSION_ID","turns":["outline","revision"],"allow_routing":true}
+   ```
+
+   Only the selected user/assistant pairs from that owned session are
+   quoted, not intervening turns or private tool history. The encoded
+   selection and the resulting draft must each fit `max_bytes`. The
+   gateway checks ownership, name, current revision and available skill
+   slots before inference. It rechecks the selection and destination before
+   saving. Concurrent edits can prevent saving a metered result. Generated
    text is never automatically published.
 5. `history` with `id` shows the owner's draft, provenance, versions and
    readers. To edit use `draft` with `id`, current `revision` and new `text`.
+   To regenerate, replace `name` in the example with `id` and the current
+   draft revision (or published revision if there is no draft).
    Use the **draft** revision for `publish` or `discard`; use the **published**
    revision for `share` or `revoke` with a named `recipient`. Sharing grants
    read-only access to the current version, not the draft or source turns.

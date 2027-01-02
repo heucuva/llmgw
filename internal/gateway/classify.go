@@ -604,6 +604,7 @@ func (rules decisionRules) inspectTask(api string, body map[string]json.RawMessa
 
 	input := body["messages"]
 	if api == ChatAPI {
+		needs.streaming = string(body["stream"]) == "true"
 		needs.chatTools = hasToolEntries(body["tools"]) || hasToolEntries(body["functions"])
 	}
 

@@ -2,12 +2,14 @@ package gateway
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,8 +19,57 @@ import (
 
 var mcpToolName = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
+const appReviewTTL = time.Minute
+
+func (g *mcpLease) appOperation(ctx context.Context, peer MCPConnection, action string, in mcpInput) (any, error) {
+	if action == "app" {
+		return g.app(ctx, peer)
+	}
+
+	name, ok := strings.CutPrefix(in.Name, g.selection.Connection+"__")
+	if !ok || !slices.Contains(g.selection.Tools, name) || len(in.Arguments) == 0 || in.Arguments[0] != '{' {
+		return nil, errWorkDenied
+	}
+
+	digest := workDigest([]any{in.Name, in.Arguments})
+	g.mu.Lock()
+	if !g.appReady || g.ctx.Err() != nil {
+		g.mu.Unlock()
+		return nil, errWorkDenied
+	}
+
+	now := time.Now()
+	if action == "app-review" {
+		until := now.Add(appReviewTTL)
+		if g.expires.Before(until) {
+			until = g.expires
+		}
+
+		token := rand.Text()
+		g.pending = appCallReview{token: token, digest: digest, expires: until}
+		g.mu.Unlock()
+		return map[string]any{"name": in.Name, "arguments": in.Arguments, "review": token, "expires_at": until}, nil
+	}
+
+	pending := g.pending
+	if action != "call" || !in.Approved || pending.token == "" || pending.token != in.Review ||
+		pending.digest != digest || !now.Before(pending.expires) {
+		g.mu.Unlock()
+		return nil, errWorkDenied
+	}
+
+	// Consume before dispatch: even an interrupted tool result cannot be retried on this approval.
+	g.pending = appCallReview{}
+	g.mu.Unlock()
+	return g.operate(ctx, action, in)
+}
+
 func (g *mcpLease) app(ctx context.Context, peer MCPConnection) (any, error) {
 	uri := g.selection.App
+	if uri == "" || peer.Apps[uri] == "" {
+		return nil, errWorkDenied
+	}
+
 	data, err := g.session.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
 	if err != nil || len(data.Contents) != 1 || data.Contents[0] == nil {
 		return nil, errWorkDenied
@@ -28,7 +79,51 @@ func (g *mcpLease) app(ctx context.Context, peer MCPConnection) (any, error) {
 	if part.URI != uri || strings.Split(part.MIMEType, ";")[0] != "text/html" || peer.Apps[uri] != hex.EncodeToString(hash[:]) {
 		return nil, errWorkDenied
 	}
+
+	g.mu.Lock()
+	g.appReady = true
+	g.pending = appCallReview{}
+	g.mu.Unlock()
 	return map[string]string{"html": part.Text}, nil
+}
+
+// Adapt the response, not the server's registered handlers. Peer schemas are
+// untrusted data and must not configure SDK dispatch or HTTP parameter headers.
+func (g *mcpLease) relayDiscovery(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		result, err := next(ctx, method, req)
+		if err != nil || method != "tools/list" {
+			return result, err
+		}
+
+		page, ok := result.(*mcp.ListToolsResult)
+		if !ok {
+			return nil, errWorkInput
+		}
+
+		remaining := mcpDiscoveryBudget(g.maxBytes)
+		tools, err := g.peerTools(ctx, &remaining)
+		if err != nil {
+			return nil, errWorkDenied
+		}
+
+		visible := make([]*mcp.Tool, 0, len(page.Tools))
+		for _, local := range page.Tools {
+			if peer := tools[local.Name]; peer != nil {
+				var schema struct {
+					Type string `json:"type"`
+				}
+				if json.Unmarshal(planJSON(peer.InputSchema), &schema) != nil || schema.Type != "object" {
+					return nil, errWorkInput
+				}
+
+				visible = append(visible, &mcp.Tool{Name: local.Name, Description: peer.Description, InputSchema: peer.InputSchema})
+			}
+		}
+
+		page.Tools = visible
+		return page, nil
+	}
 }
 
 func (handler *Handler) mcpTranscript(entry apikey.Entry, id string, shared bool) (string, error) {
@@ -86,6 +181,10 @@ func (handler *Handler) scopedMCP(out http.ResponseWriter, req *http.Request) {
 		},
 	})
 	s := g.selection
+	if s.Relay {
+		server.AddReceivingMiddleware(g.relayDiscovery)
+	}
+
 	for _, shared := range []bool{false, true} {
 		kind, items := "sessions", s.Sessions
 		if shared {

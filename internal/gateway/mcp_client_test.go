@@ -20,9 +20,14 @@ import (
 
 func buildExtensionFixture(t *testing.T) (string, string) {
 	t.Helper()
+	return buildExtensionEdition(t, "first")
+}
+
+func buildExtensionEdition(t *testing.T, edition string) (string, string) {
+	t.Helper()
 	t.Setenv("LLMGW_TEST_PRIVATE", "not inherited")
 	path := filepath.Join(t.TempDir(), "fixture.exe")
-	if data, err := exec.CommandContext(t.Context(), "go", "build", "-o", path, `./testdata/extension_fixture.go`).CombinedOutput(); err != nil {
+	if data, err := exec.CommandContext(t.Context(), "go", "build", "-ldflags", "-X main.edition="+edition, "-o", path, `./testdata/extension_fixture.go`).CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, data)
 	}
 	data, err := os.ReadFile(path)
@@ -41,7 +46,7 @@ func testMCPPolicy(f *memoryFixture) *MCPPolicy {
 	return p
 }
 
-func testLease(t *testing.T, f *memoryFixture, key string, s mcpSelection) string {
+func testLease(t *testing.T, f *libraryFixture, key string, s mcpSelection) string {
 	t.Helper()
 	data, _ := f.request(key, "POST", "/v1/mcp/review", string(planJSON(s)), "", 200)
 	var preview struct{ Review string }
@@ -82,11 +87,20 @@ func scopedRequest(t *testing.T, f *memoryFixture, key, id, method, params strin
 
 func testPeer(t *testing.T) *httptest.Server {
 	t.Helper()
-	server := mcp.NewServer(&mcp.Implementation{Name: "fixture", Version: "1"}, nil)
-	server.AddTool(&mcp.Tool{Name: "echo", InputSchema: map[string]any{"type": "object"}}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "fixture", Version: "1"}, &mcp.ServerOptions{
+		SubscribeHandler:   func(context.Context, *mcp.SubscribeRequest) error { return nil },
+		UnsubscribeHandler: func(context.Context, *mcp.UnsubscribeRequest) error { return nil },
+	})
+	schema := map[string]any{"type": "object", "properties": map[string]any{"text": map[string]string{"type": "string"}}}
+	server.AddTool(&mcp.Tool{Name: "echo", Description: "Fixture echo", InputSchema: schema}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		if strings.Contains(string(req.Params.Arguments), "wait") {
 			<-ctx.Done()
 			return nil, ctx.Err()
+		}
+		if strings.Contains(string(req.Params.Arguments), "update") {
+			if err := server.ResourceUpdated(ctx, &mcp.ResourceUpdatedNotificationParams{URI: "ui://fixture/page"}); err != nil {
+				return nil, err
+			}
 		}
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "http-result"}}}, nil
 	})
@@ -129,8 +143,8 @@ func TestMCPLeases(t *testing.T) {
 	s := mcpSelection{Connection: "remote", Tools: names, Resources: uris, Prompts: []string{"hint"}, Relay: true}
 	request(f.bob, "review", mcpInput{mcpSelection: s}, 403)
 	request(f.alice, "grant", mcpInput{mcpSelection: s}, 412)
-	id := testLease(t, f, f.alice, s)
-	local := testLease(t, f, f.alice, mcpSelection{Connection: "local", Tools: names})
+	id := testLease(t, f.libraryFixture, f.alice, s)
+	local := testLease(t, f.libraryFixture, f.alice, mcpSelection{Connection: "local", Tools: names})
 	in := mcpInput{Grant: id, Name: "remote__echo", Arguments: json.RawMessage(`{}`)}
 	request(phone, "call", in, 404)
 	request(f.alice, "health", in, 200)
@@ -146,6 +160,25 @@ func TestMCPLeases(t *testing.T) {
 			t.Fatalf("missing %s", expected)
 		}
 	}
+	listed := scopedRequest(t, f, f.alice, id, "tools/list", `{}`)
+	if !strings.Contains(listed, "Fixture echo") || !strings.Contains(listed, `"text":{"type":"string"}`) {
+		t.Fatalf("relay lost the peer contract: %s", listed)
+	}
+
+	resource := mcpInput{Grant: id, Name: uris[0]}
+	request(f.alice, "subscribe", resource, 200)
+	request(f.alice, "call", mcpInput{Grant: id, Name: in.Name, Arguments: json.RawMessage(`{"text":"update"}`)}, 200)
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		if strings.Contains(request(f.alice, "events", resource, 200), "notifications/resources/updated") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("subscribed MCP notification not received")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	request(f.alice, "unsubscribe", resource, 200)
+
 	if !strings.Contains(scopedRequest(t, f, f.alice, id, "tools/call", `{"name":"remote__echo","arguments":{}}`), "http-result") {
 		t.Fatal("relay failed")
 	}
@@ -190,9 +223,49 @@ func TestMCPLeases(t *testing.T) {
 	p.Timeout, p.TTL = units.Duration(100*time.Millisecond), units.Duration(150*time.Millisecond)
 	f.start()
 	base, _ := createConversation(t, f, `{}`)
-	short := testLease(t, f, f.alice, mcpSelection{Sessions: []string{filepath.Base(base)}})
+	short := testLease(t, f.libraryFixture, f.alice, mcpSelection{Sessions: []string{filepath.Base(base)}})
 	time.Sleep(200 * time.Millisecond)
 	request(f.alice, "revoke", mcpInput{Grant: short}, 404)
+}
+
+func TestMCPJobBridge(t *testing.T) {
+	f := newWorkFixture(t)
+	peer := testPeer(t)
+	source := f.config.Sessions.Work.Sources["inbound"]
+	source.Kind = "mcp"
+	f.config.Sessions.Work.Sources["inbound"] = source
+	f.config.ListenerAccess.Users["bridge"] = append(f.config.ListenerAccess.Users["bridge"], scopeMCPRead, scopeMCPConnect)
+	other := f.issue("bridge", "different-key", false)
+	const uri = "ui://fixture/page"
+	f.config.MCP = &MCPPolicy{
+		TTL: units.Duration(time.Minute), Timeout: units.Duration(5 * time.Second), MaxGrants: 2, MaxBytes: 65536,
+		Connections: map[string]MCPConnection{"demo": {
+			URL: peer.URL, BearerEnv: "LLMGW_TEST_PEER", Users: []string{"bridge"}, EventSource: "inbound",
+			Tools: []string{"echo"}, Resources: []string{uri},
+		}},
+	}
+	f.start()
+	job := f.spec("lead", "approved goal")
+	job.Trigger = &workTrigger{Source: "inbound", Overlap: "coalesce", Quiet: true}
+	selection := mcpSelection{Connection: "demo", Job: f.create(job), Resources: []string{uri}, Tools: []string{"echo"}}
+	f.request(other, "POST", "/v1/mcp/review", string(planJSON(selection)), "", 403)
+	id := testLease(t, f.libraryFixture, f.bridge, selection)
+	f.request(f.bridge, "POST", "/v1/mcp/subscribe", string(planJSON(mcpInput{Grant: id, Name: uri})), "", 200)
+	in := mcpInput{Grant: id, Name: "demo__echo", Arguments: json.RawMessage(`{"text":"update"}`)}
+	f.request(f.bridge, "POST", "/v1/mcp/call", string(planJSON(in)), "", 200)
+	got := f.waitStarted()
+	if !strings.Contains(got, "notifications/resources/updated") || !strings.Contains(got, "approved goal") || strings.Contains(got, uri) {
+		t.Fatal("MCP bridge did not deliver just the approved event metadata")
+	}
+
+	body, _ := f.request(f.alice, "GET", "/v1/work/items/"+selection.Job+"/history", "", "", 200)
+	var runs struct{ Data []workCard }
+	if json.Unmarshal([]byte(body), &runs) != nil || len(runs.Data) != 1 {
+		t.Fatal("expected a single run for the notification")
+	}
+	f.get(runs.Data[0].ID, workDone)
+	f.control(selection.Job, "pause")
+	f.request(f.bridge, "POST", "/v1/mcp/review", string(planJSON(selection)), "", 403)
 }
 
 func TestMCPScopedSelection(t *testing.T) {
@@ -213,7 +286,7 @@ func TestMCPScopedSelection(t *testing.T) {
 	s := mcpSelection{Sessions: []string{filepath.Base(a)}}
 	f.request(f.bob, "POST", "/v1/mcp/review", string(planJSON(s)), "", 403)
 	s.Tools = []string{"echo"}
-	id := testLease(t, f, f.alice, s)
+	id := testLease(t, f.libraryFixture, f.alice, s)
 	list := scopedRequest(t, f, f.alice, id, "resources/list", `{}`)
 	if !strings.Contains(list, filepath.Base(a)) || strings.Contains(list, filepath.Base(b)) {
 		t.Fatal("unexpected export list")

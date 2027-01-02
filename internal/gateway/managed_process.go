@@ -13,6 +13,7 @@ import (
 type managedProcess struct {
 	key     string
 	stop    context.CancelFunc
+	done    chan struct{}
 	State   string         `json:"state"`
 	Expires time.Time      `json:"expires_at"`
 	Output  *managedResult `json:"output,omitempty"`
@@ -28,17 +29,18 @@ func (tools *managedRuntime) processStatus(out http.ResponseWriter, entry apikey
 	}
 
 	if stop {
-		job.stop()
 		delete(tools.processes, id)
-	}
+		tools.mu.Unlock()
 
-	status := *job
-	tools.mu.Unlock()
-	if stop {
+		// The command needs tools.mu to release its slot before we acknowledge cancellation.
+		job.stop()
+		<-job.done
 		out.WriteHeader(http.StatusNoContent)
 		return
 	}
 
+	status := *job
+	tools.mu.Unlock()
 	out.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(out).Encode(status)
 }
@@ -59,7 +61,7 @@ func (handler *Handler) startManagedProcess(entry apikey.Entry, call managedCall
 	}
 
 	ctx, stop := context.WithDeadline(context.Background(), expires)
-	job := &managedProcess{key: entry.ID, State: "running", stop: stop, Expires: expires}
+	job := &managedProcess{key: entry.ID, State: "running", stop: stop, done: make(chan struct{}), Expires: expires}
 	tools.processes[id] = job
 	tools.jobs.Go(func() {
 		defer stop()
@@ -69,9 +71,8 @@ func (handler *Handler) startManagedProcess(entry apikey.Entry, call managedCall
 			tools.mu.Unlock()
 		}()
 
-		complete := make(chan struct{})
 		go func() {
-			defer close(complete)
+			defer close(job.done)
 			text, truncated, err := tools.command(ctx, call.Tool, entry.Username, call.Args["text"], files)
 			tools.mu.Lock()
 			defer tools.mu.Unlock()
@@ -90,7 +91,7 @@ func (handler *Handler) startManagedProcess(entry apikey.Entry, call managedCall
 		for {
 			select {
 			case <-ctx.Done():
-				<-complete
+				<-job.done
 				return
 			case now := <-tick.C:
 				keys, err := handler.router.options.Keys.List()

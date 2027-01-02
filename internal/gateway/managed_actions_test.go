@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -11,8 +12,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/units"
 )
 
@@ -167,6 +170,29 @@ func TestManagedSnapshotsAndPrograms(t *testing.T) {
 	}
 }
 
+func TestManagedBackgroundDeleteWaitsForExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		job := &managedProcess{key: "owner", stop: cancel, done: make(chan struct{}), Expires: time.Now().Add(time.Minute)}
+		tools := &managedRuntime{processes: map[string]*managedProcess{"job": job}}
+		out := new(httptest.ResponseRecorder)
+		go tools.processStatus(out, apikey.Entry{ID: job.key}, "job", true)
+		synctest.Wait()
+
+		// The guest has received cancellation but still owns its execution slot.
+		if ctx.Err() != context.Canceled || out.Code != 0 {
+			t.Errorf("before guest exit: cancellation=%v, HTTP status=%d", ctx.Err(), out.Code)
+		}
+
+		close(job.done)
+		synctest.Wait()
+		if out.Code != http.StatusNoContent {
+			t.Errorf("after guest exit: HTTP status=%d", out.Code)
+		}
+	})
+}
+
 func TestManagedBackgroundLifecycle(t *testing.T) {
 	f := newActionFixture(t)
 	stop := f.start()
@@ -184,6 +210,10 @@ func TestManagedBackgroundLifecycle(t *testing.T) {
 		var status managedProcess
 		if json.Unmarshal([]byte(body), &status) != nil || time.Now().After(until) {
 			t.Fatal("missing completed job", body)
+		}
+
+		if status.State == "failed" {
+			t.Fatal("replacement job failed after cancellation", body)
 		}
 
 		if status.State == "completed" {

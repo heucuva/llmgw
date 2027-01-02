@@ -717,8 +717,9 @@ rollback. There is no multi-file transaction.
 On a background-enabled command, add `"background":true` outside `args`.
 HTTP 202 returns `process` and a `Location` of `/v1/tools/processes/ID`.
 Use the same listener key for `GET` status (`running`, `completed` with
-`output`, or `failed`), or `DELETE` to cancel and forget. Handles survive
-client disconnect only. Expiry, key loss or shutdown clears them without
+`output`, or `failed`), or `DELETE` to cancel and forget. `DELETE` returns
+HTTP 204 only after the command has stopped and released its execution slot.
+Handles survive client disconnect only. Expiry, key loss or shutdown clears them without
 replay. Revocation is checked periodically; cancellation is not rollback.
 
 **Code Mode** accepts a bounded sequence, not source code. For example:

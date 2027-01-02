@@ -7,6 +7,15 @@ import (
 )
 
 type messagesInput struct {
+	Cache    *requestCache `json:"cache_control"`
+	Metadata *struct {
+		UserID string `json:"user_id"`
+	} `json:"metadata"`
+	Thinking *struct {
+		Type    string `json:"type"`
+		Budget  int    `json:"budget_tokens"`
+		Display string `json:"display"`
+	} `json:"thinking"`
 	Model       string          `json:"model"`
 	Max         int             `json:"max_tokens"`
 	Stream      bool            `json:"stream"`
@@ -19,6 +28,7 @@ type messagesInput struct {
 		Content json.RawMessage `json:"content"`
 	} `json:"messages"`
 	Tools []struct {
+		Cache       *requestCache   `json:"cache_control"`
 		Name        string          `json:"name"`
 		Description string          `json:"description"`
 		Schema      json.RawMessage `json:"input_schema"`
@@ -30,6 +40,7 @@ type messagesInput struct {
 		Disable bool   `json:"disable_parallel_tool_use"`
 	} `json:"tool_choice"`
 	Output *struct {
+		Effort string `json:"effort"`
 		Format *struct {
 			Type   string          `json:"type"`
 			Schema json.RawMessage `json:"schema"`
@@ -149,6 +160,12 @@ func (input messagesInput) turns() ([]planTurn, error) {
 						return nil, err
 					}
 
+					for _, nested := range result {
+						if nested.Cache != nil {
+							return nil, errMessagesInput
+						}
+					}
+
 					content, err = listenerContent(result, "tool")
 					if err != nil {
 						return nil, err
@@ -204,7 +221,7 @@ func (input messagesInput) chat(count bool) ([]byte, error) {
 		body["stop"] = input.Stop
 	}
 
-	if input.Output != nil {
+	if input.Output != nil && (input.Output.Effort == "" || input.Output.Format != nil) {
 		format := input.Output.Format
 		if format == nil || format.Type != "json_schema" || len(format.Schema) == 0 || format.Schema[0] != '{' {
 			return nil, errMessagesInput

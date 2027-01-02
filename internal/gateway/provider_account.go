@@ -101,7 +101,7 @@ func (policy *providerAccounts) state(name string, now time.Time) string {
 		}
 
 		status, found := (*ready)[name]
-		if !found {
+		if !found || !status.keyPresent {
 			return "missing_key"
 		}
 
@@ -223,9 +223,10 @@ func (target Target) providerHeaders(header http.Header, key string) {
 func (config Config) validateProviderAccounts(port string) error {
 	groups := make(map[string]ProviderAccount)
 	for name, account := range config.ProviderAccounts {
+		hosted := Target{Protocol: account.Protocol, BaseURL: account.BaseURL}
 		if !routeName.MatchString(name) || account.Vault && (config.ProviderVault == nil || account.KeyEnv != "") ||
 			!account.Vault && !providerKeyName.MatchString(account.KeyEnv) ||
-			account.Protocol != "" && !nativeGeneration(account.Protocol) {
+			account.Protocol != "" && !nativeGeneration(account.Protocol) && !hosted.ValidHostedChatURL() {
 			return errors.New("provider_accounts requires a valid name, protocol and either key_env or vault: true with provider_vault")
 		}
 

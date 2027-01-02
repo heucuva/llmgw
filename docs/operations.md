@@ -133,7 +133,27 @@ held in memory. A gateway restart, disabling tracking or changing currency
 clears the totals. A same-currency reload keeps previous estimates and applies
 new prices only to future calls, even if the telemetry window changes. The
 chart covers only the recent `runtime.status_minutes` window. No provider
-history is imported.
+history is imported automatically.
+
+### Imported account statements
+
+Pipe a reviewed JSON object (up to 16 KiB) to `llmgw providers statement
+team` with local admin authorization and an initialized provider vault.
+The `account` must match the named registration. This example uses USD
+millionths, not floating-point dollars:
+
+```json
+{"account":"team","start":"2025-01-01T00:00:00Z","end":"2025-02-01T00:00:00Z",
+ "as_of":"2025-01-31T00:00:00Z","currency":"USD","billed_micros":12340000,
+ "unit":"tokens","limit":100000,"remaining":5000}
+```
+
+Include billing, quota (`requests`, `tokens` or `credits`) or both.
+Only a newer `as_of` can replace the encrypted snapshot. Administrator
+status exposes `provider_accounts.NAME.imported_statement`; the console
+shows it under Administration. These figures are separate from local cost
+estimates and `quota_until` cooldowns. They never authorize a request,
+change routing or trigger a vendor account lookup.
 
 ## Local Ollama
 
@@ -154,6 +174,69 @@ The Windows x64 installer verifies pinned archives, installs under
 It does not edit `PATH`. The executable search order is `runtime.ollama_binary`,
 the portable Windows installation, then `PATH`. If you change
 `runtime.ollama_port`, update the local model URLs as well.
+
+## Dedicated local model servers
+
+These are independent of the default Ollama integration. Register one
+enabled, credential-free, Chat-only model per dedicated IPv4 loopback port
+outside the existing Ollama and listener ports. `llama-server` uses a plain
+`http://127.0.0.1:PORT/v1` base URL and the configured model ID as its
+alias. Ollama uses `protocol: ollama-chat`, `disable_chat_tools: true`,
+`http://127.0.0.1:PORT` and a model ID with an explicit tag. Reference
+the registration names in the usual pools and in the top-level policy:
+
+```yaml
+local_runtimes:
+  budget: 17179869184
+  servers:
+    local-gguf:
+      kind: llama-server
+      executable: 'D:\models\bin\llama-server.exe'
+      sha256: REPLACE_WITH_EXECUTABLE_SHA256
+      memory: 8589934592
+      gguf: 'D:\models\reviewed.gguf'
+      gguf_sha256: REPLACE_WITH_MODEL_SHA256
+    local-ollama:
+      kind: ollama
+      executable: 'D:\models\bin\ollama.exe'
+      sha256: REPLACE_WITH_EXECUTABLE_SHA256
+      memory: 8589934592
+      directory: 'D:\models\dedicated-store'
+      manifest: REPLACE_WITH_MANIFEST_SHA256
+      allow_pull: true
+```
+
+Use 64 lowercase hexadecimal digits without a `sha256:` prefix. Protect
+the profile, installed binaries, dependencies and model files against
+untrusted writes. Supply clean absolute paths without links. Use a new
+empty directory dedicated to Ollama; `.llmgw-runtime.lock` marks a
+dedicated store for reuse. Never point it at a personal installation.
+These are trusted native processes, not sandboxes. Other local programs
+can reach their numeric loopback ports; use a trusted host. The gateway
+checks the server PID on each connection (Windows TCP owner table,
+Linux `/proc`, macOS `/usr/sbin/lsof`) and fails closed if unavailable.
+
+Restart the gateway to change this policy. No automatic start or adoption.
+Choose **Administration > Dedicated local models** or use the active
+console port and temporary admin key, for example:
+
+```text
+llmgw models runtime local-ollama status --web-port 8081 --console-key-env LLMGW_CONSOLE
+```
+
+`POST /api/runtimes/NAME/ACTION` on the authenticated local admin console
+accepts an empty body. `status` checks the operator's memory estimate
+against shared byte headroom and the actual GGUF size. `start` reserves
+that estimate until exit, verifies file pins and waits for health.
+This is a budget, not automatic RAM/VRAM detection or an OS memory limit.
+For Ollama use `pull` only after enabling downloads (explicit network
+access), then `load`. The gateway verifies the pinned manifest at load
+and before inference. `unload` removes eligibility without stopping the
+server. A failed pull may leave data on disk; it does not approve a new
+digest. `stop` terminates the owned process tree, including any active
+generation. Operations use `runtime.request_timeout`; after an uncertain
+operation check status before retrying. Gateway shutdown stops owned
+processes; no service installation or external daemon changes.
 
 ## Local web console
 

@@ -573,6 +573,57 @@ provider. The gateway checks every vector and restores input order by index.
 values. Responses include prompt and total token usage. `user` is ignored.
 Streaming and generation options are not supported.
 
+### Purpose aliases and decisions
+
+Use `GET /v1/models` or `GET /v1/models/purpose:rank` to find an
+[authorized purpose](configuration.md#direct-purpose-and-file-policies).
+Use its full alias as `model` on the advertised Chat or Responses APIs.
+The gateway runs direct inference in that pool, without planner selection,
+automatic summarization or exceptional overflow. Capacity, account selection,
+context limits, cancellation and metering still apply.
+
+`POST /v1/decisions` uses the short purpose name. For example:
+
+```json
+{"purpose":"rank","kind":"rerank","query":"Which item is a fruit?","items":["carrot","pear"]}
+```
+
+The result has just `value`, e.g. `{"value":[1,0]}`. `rerank` returns
+every zero-based index exactly once, most relevant first. `choice` returns
+one index. Both require 2-64 nonblank items. Omit `items` for `boolean`
+and `score` (number between 0 and 1 inclusive). This is a real, potentially
+billable, non-streaming Chat request with a JSON schema and a 512-token
+output ceiling. A refusal, incomplete response or malformed decision is
+not an answer. No tools, workflow selection, session or classifier changes.
+
+### Direct file inputs
+
+When enabled, use a user content array. For Chat:
+
+```json
+{"model":"llmgw","messages":[{"role":"user","content":[
+  {"type":"text","text":"Summarize this."},
+  {"type":"file","file":{"filename":"note.txt","file_data":"data:text/plain;base64,SGVsbG8="}}
+]}]}
+```
+
+For Responses use `input` with `{"role":"user","content":[...]}` and
+`{"type":"input_file","filename":"note.txt","file_data":"data:text/plain;base64,SGVsbG8="}`.
+Text must be UTF-8 without NULs and is quoted as untrusted text. PDFs use
+`data:application/pdf;base64,` and a PDF header; the gateway does not parse
+or certify their contents. Only registered PDF workers can receive them.
+No remote file URLs, provider file IDs, stored Responses, session headers,
+background generation or workflow selection. File count, total decoded
+bytes, original request and expanded request size all have limits.
+
+For an existing [private text attachment](sessions.md#private-text-attachments)
+replace `file_data` and `filename` with `"file_id":"llmgw:ID:REVISION"`.
+Use the exact values from the attachment listing and send
+`X-LLMGW-Allow-File-Routing: true` on **that request**, via a direct native
+loopback connection. This sends the text, not the identifier, to the file
+pool, which can include remote workers. The caller must be the current
+owner. A missing, stale or foreign reference is unavailable.
+
 ## Anthropic Messages clients
 
 Enable `anthropic_listener: true` at the top level of the profile and restart
@@ -594,12 +645,17 @@ or `anthropic-version: 2026-10-21` for the supported subset.
 | `POST /v1/messages` | JSON and SSE; provide a model, full user/assistant history and positive `max_tokens`. Top-level system text, supported media, function tools and JSON schemas are translated to Chat. |
 | `POST /v1/messages/count_tokens` | Omit `max_tokens` and streaming. Returns the selected Claude or Gemini worker's native input count. Ordinary Chat and workflow routes return an error rather than a synthetic exact count. |
 | Tools | `tool_use`, paired `tool_result` and parallel calls. Text streams immediately; indexed tool fragments are validated before emission. Clients execute tools. |
-| Version-specific features | No beta headers, hosted tools, per-request cache controls or caller-supplied private thinking. Configure compatible worker features on the registration. Unsupported fields return an error. |
+| Native controls | One `anthropic-beta` list, ephemeral cache markers, `thinking` and `output_config.effort` require a compatible direct [Claude registration](configuration.md#native-claude-workers). Unknown or unregistered features fail closed. |
+| Private state | No hosted tools or caller-supplied private thinking. The gateway keeps signed continuations private. `metadata.user_id` is not forwarded and never authenticates a caller. |
 
 The optional Go test `TestMessagesListenerSDK` exercises the official
 JavaScript SDK with loopback fixtures. Set `LLMGW_ANTHROPIC_SDK_DIR` to a
 directory containing an installation of `@anthropic-ai/sdk` (tested with
-1.25.0). It does not use a live provider or launch Claude Code.
+1.25.0). `TestMessagesClaudeCode` separately requires an absolute
+`LLMGW_CLAUDE_CODE_FIXTURE` path to an authorized executable. Tested with
+Claude Code 2.1.358 in a disposable environment, without tools, personal
+settings, session persistence or live inference. The OpenAI fixtures use
+`LLMGW_OPENAI_SDK_DIR` (tested with OpenAI JS 7.83.0).
 
 ## Agent progress
 

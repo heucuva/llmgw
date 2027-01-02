@@ -256,6 +256,24 @@
         <section class="details"><h2><i data-lucide="server"></i>Server details</h2><dl id="server-details"></dl></section>
         <section class="details"><h2><i data-lucide="database"></i>Planner storage</h2><dl id="storage-details"></dl></section>
       </div>
+      <form class="server-controls" id="local-runtime" hidden>
+        <div><h2>Dedicated local models</h2><p id="runtime-status" role="status"></p></div>
+        <div class="actions">
+          <select id="runtime-name" aria-label="Registered runtime"></select>
+          <select id="runtime-action" aria-label="Runtime action">
+            <option value="status">Check status</option>
+            <option value="start">Start server</option>
+            <option value="stop">Stop server</option>
+            <option value="pull">Download Ollama model</option>
+            <option value="load">Load Ollama model</option>
+            <option value="unload">Unload Ollama model</option>
+          </select>
+          <button id="runtime-apply">Run</button>
+        </div>
+      </form>
+      <section class="details" id="provider-statements" hidden>
+        <h2>Imported provider statements</h2><dl id="statement-details"></dl>
+      </section>
       <div class="server-controls" id="passkey-management" hidden>
         <div><h2>Administrator passkeys</h2><p id="passkey-status" role="status"></p></div>
         <div class="actions">

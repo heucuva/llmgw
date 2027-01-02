@@ -109,7 +109,7 @@ func (gateway *router) preflight(ctx context.Context, selected *reservation, nee
 	for {
 		taskProgress(ctx).report(progressStage{Stage: "checking_input", Pool: selected.worker.Pool})
 		request := generationRequest{api: selected.facts.API, body: maps.Clone(body)}
-		if history == nil {
+		if history == nil && !needs.pinnedInput {
 			workflow := selected.workflow
 			if needs.followReadFlow {
 				workflow = classifyRouting
@@ -118,13 +118,14 @@ func (gateway *router) preflight(ctx context.Context, selected *reservation, nee
 			request.reads = gateway.directReads(request.api, needs.identity, workflow, request.body)
 		}
 
+		selected.worker.messagesControls = needs.controls
 		status, err := request.prepare(ctx, selected.worker, needs.effort, history)
-		if status == http.StatusRequestEntityTooLarge && ctx.Err() == nil {
+		if !needs.pinnedInput && status == http.StatusRequestEntityTooLarge && ctx.Err() == nil {
 			policy := gateway.planning.Compaction.withDefaults()
 			canSummarize := !summaryTried && policy.allowsSource(selected.worker)
 			status, err = gateway.compactOverage(ctx, *selected, *needs, &request, body, history, policy, canSummarize, activity, err)
 			summaryTried = summaryTried || canSummarize
-		} else if err == nil && compaction.Policy(gateway.planning.Compaction).SupportsEarlyCompaction() {
+		} else if !needs.pinnedInput && err == nil && compaction.Policy(gateway.planning.Compaction).SupportsEarlyCompaction() {
 			request.compactEarly(ctx, selected.worker, compaction.Policy(gateway.planning.Compaction.withDefaults()), activity)
 			if ctx.Err() != nil {
 				status, err = http.StatusRequestTimeout, ctx.Err()

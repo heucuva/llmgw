@@ -206,11 +206,13 @@ separately. Existing in-flight calls and old backups are not invalidated.
 
 ### OAuth device sign-in
 
-For an OpenAI-compatible service that documents the [OAuth device grant](https://www.rfc-editor.org/rfc/rfc8628),
+For a bearer service that documents the [OAuth device grant](https://www.rfc-editor.org/rfc/rfc8628),
 configure an issuer-approved **public client** and explicit scopes. The
 following replaces the example account above; keep the provider vault, match
 the model's `base_url` and `account`, and enable `allow_remote` for remote
-use. These are example addresses, not provider presets.
+use. These are example addresses, not provider presets. Device sign-in
+does not turn an API-key protocol (Azure, Foundry, native Anthropic or
+Gemini Developer API) into a bearer protocol.
 
 ```yaml
 provider_accounts:
@@ -327,6 +329,8 @@ listener_access:
 | Scope | Permitted operation |
 | --- | --- |
 | `chat` | Chat, Responses, optional Messages and Messages token counts. Without `workflows:run`, use direct inference only. |
+| `models:decide` | With `chat` and an authorized purpose, generate a typed decision via direct Chat. |
+| `files:route` | With `chat`, submit bounded text or PDFs to the configured file pool. Private references also require `attachments:read`, owner verification and per-request routing consent. |
 | `embeddings` | Embed inputs in an accessible space. |
 | `models:read` | Model list and detail. Embedding aliases also require `embeddings`. |
 | `agent-cards:read` | Read explicitly [published agent descriptions](clients.md#native-agent-cards) on direct loopback, subject to each agent's allowlist. No A2A operations. |

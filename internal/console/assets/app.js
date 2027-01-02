@@ -617,6 +617,29 @@ async function controlServer(action) {
 for (const action of ['start', 'restart', 'stop']) {
   byID(`${action}-server`).onclick = () => controlServer(action).catch(report);
 }
+
+byID('local-runtime').onsubmit = async event => {
+  event.preventDefault();
+  const name = byID('runtime-name').value;
+  const action = byID('runtime-action').value;
+  const label = byID('runtime-action').selectedOptions[0].text;
+  if (action !== 'status' && !confirm(`${label} for ${name}?`)) return;
+  byID('runtime-apply').disabled = true;
+  text('runtime-status', `${name}: ${label}...`);
+  try {
+    const response = await api(`runtimes/${encodeURIComponent(name)}/${action}`, {method: 'POST'});
+    const result = await response.json();
+    const state = !result.running ? 'Stopped' : !result.healthy ? 'Unhealthy' :
+      !result.verified ? 'Pinned model unavailable' : result.loaded ? 'Loaded' : 'Unloaded';
+    const fit = result.fits ? 'Fits budget' : 'Does not fit budget';
+    text('runtime-status', `${name}: ${state}. ${fit}. ${result.headroom_bytes.toLocaleString()} bytes free.`);
+  } catch (error) {
+    text('runtime-status', `${name}: ${error.message}`);
+  } finally {
+    byID('runtime-apply').disabled = false;
+  }
+};
+
 function toggle(id, enabled, label) {
   const button = byID(id);
   button.setAttribute('aria-pressed', String(enabled));

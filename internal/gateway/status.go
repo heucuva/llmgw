@@ -42,6 +42,7 @@ type Status struct {
 	CapacityStats
 	FileReadStats
 	ProviderAccounts map[string]providerStatus `json:"provider_accounts,omitempty"`
+	LocalRuntimes    map[string]string         `json:"local_runtimes,omitempty"`
 	Change           ProfileChange             `json:"profile_change,omitzero"`
 	Costs            *CostReport               `json:"costs,omitempty"`
 	UptimeSeconds    int64                     `json:"uptime_seconds"`
@@ -81,10 +82,12 @@ type Minute struct {
 }
 
 type providerStatus struct {
-	State           string    `json:"state"`
-	QuotaUntil      time.Time `json:"quota_until,omitzero"`
-	AccessExpiresAt time.Time `json:"access_expires_at,omitzero"`
-	Renewable       bool      `json:"renewable,omitempty"`
+	keyPresent      bool
+	Statement       *ProviderStatement `json:"imported_statement,omitempty"`
+	State           string             `json:"state"`
+	QuotaUntil      time.Time          `json:"quota_until,omitzero"`
+	AccessExpiresAt time.Time          `json:"access_expires_at,omitzero"`
+	Renewable       bool               `json:"renewable,omitempty"`
 }
 
 type PoolStatus struct {
@@ -529,6 +532,13 @@ func (handler *Handler) status(admin bool) Status {
 	}
 
 	result := workers.stats.snapshot(pools...)
+	if admin && handler.runtimes != nil {
+		result.LocalRuntimes = make(map[string]string, len(handler.runtimes.servers))
+		for name, server := range handler.runtimes.servers {
+			result.LocalRuntimes[name] = server.Kind
+		}
+	}
+
 	if !admin && result.Costs != nil {
 		result.Costs.Accounts = nil
 		result.Costs.Models = slices.DeleteFunc(result.Costs.Models, func(cost ModelCost) bool {

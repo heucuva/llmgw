@@ -124,11 +124,12 @@ func (config *Config) BindProviderStore(store *apikey.ProviderStore) error {
 }
 
 type providerCredential struct {
-	Name    string    `json:"name"`
-	Binding string    `json:"binding"`
-	Key     []byte    `json:"key"`
-	Refresh []byte    `json:"refresh,omitempty"`
-	Expiry  time.Time `json:"expiry,omitzero"`
+	Statement *ProviderStatement `json:"statement,omitempty"`
+	Name      string             `json:"name"`
+	Binding   string             `json:"binding"`
+	Key       []byte             `json:"key"`
+	Refresh   []byte             `json:"refresh,omitempty"`
+	Expiry    time.Time          `json:"expiry,omitzero"`
 }
 
 func (account ProviderAccount) binding() string {
@@ -175,7 +176,18 @@ func (policy *providerAccounts) refresh() {
 		for _, record := range *records {
 			account := policy.accounts[record.Name]
 			if account.Vault && record.Binding == account.binding() && len(record.Key) > 0 {
-				ready[record.Name] = providerStatus{AccessExpiresAt: record.Expiry, Renewable: len(record.Refresh) != 0}
+				ready[record.Name] = providerStatus{keyPresent: true, AccessExpiresAt: record.Expiry, Renewable: len(record.Refresh) != 0}
+			}
+		}
+
+		for _, record := range *records {
+			if s := record.Statement; s != nil && record.Name == statementPrefix+s.Account {
+				account, exists := policy.accounts[s.Account]
+				if exists && record.Binding == account.statementBinding() {
+					status := ready[s.Account]
+					status.Statement = s
+					ready[s.Account] = status
+				}
 			}
 		}
 

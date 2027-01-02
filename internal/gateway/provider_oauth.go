@@ -48,8 +48,10 @@ func oauthURL(raw, port string) *url.URL {
 
 func (account ProviderAccount) validateOAuth(port string) error {
 	settings := account.OAuth
-	if !account.Vault || account.Protocol != "" || oauthURL(account.BaseURL, port) == nil {
-		return errors.New("requires a vault-backed OpenAI-compatible HTTPS or loopback account")
+	target := Target{Protocol: account.Protocol, BaseURL: account.BaseURL}
+	bearer := account.Protocol == "" || target.ValidHostedChatURL() && account.Protocol != AzureOpenAIChat && account.Protocol != FoundryChat
+	if !account.Vault || !bearer || oauthURL(account.BaseURL, port) == nil {
+		return errors.New("requires a vault-backed bearer HTTPS or loopback account")
 	}
 
 	issuer := oauthURL(settings.Issuer, port)

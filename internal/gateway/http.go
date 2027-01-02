@@ -60,6 +60,12 @@ func (target Endpoint) post(ctx context.Context, api string, payload any) (*http
 		return target.managed.Chat(ctx, data)
 	}
 
+	if target.contract != "" {
+		if err := target.checkContract(data); err != nil {
+			return nil, err
+		}
+	}
+
 	key, err := target.providerKey(ctx)
 	if err != nil {
 		return nil, err
@@ -126,12 +132,23 @@ func (target Endpoint) post(ctx context.Context, api string, payload any) (*http
 
 	request.Header.Set("Content-Type", "application/json")
 	target.providerHeaders(request.Header, key)
+	if target.Protocol == AnthropicMessages && target.messagesControls != nil && len(target.messagesControls.betas) > 0 {
+		request.Header.Set("Anthropic-Beta", strings.Join(target.messagesControls.betas, ","))
+	}
 
 	if err := target.beginRequest(); err != nil {
 		return nil, err
 	}
 
-	response, err := client.Do(request)
+	transport := client
+	if target.owned != nil {
+		transport, err = target.owned.inferenceClient(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	response, err := transport.Do(request)
 	if err != nil {
 		return nil, fmt.Errorf("upstream request failed: %w", err)
 	}
@@ -223,6 +240,10 @@ func authenticated(keys *apikey.Store, next http.Handler) http.Handler {
 }
 
 type router struct {
+	purposes    map[string]ModelPurpose
+	files       *FileInputPolicy
+	fileSession *SessionPolicy
+	fileListen  string
 	agentLimits map[string]listenerPermissions
 	agents      map[string]AgentProfile
 	permissions listenerPermissions
@@ -243,6 +264,7 @@ type router struct {
 }
 
 type Handler struct {
+	runtimes *runtimeFleet
 	http.Handler
 	sessionLock   io.Closer
 	reminders     *assistantWorker
@@ -271,6 +293,7 @@ type Handler struct {
 }
 
 func (handler *Handler) Close() error {
+	handler.runtimes.close()
 	handler.stopSessionTurns()
 	handler.ephemeral.stop()
 	handler.identity.clearPending()
@@ -348,6 +371,7 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 		}
 	}
 
+	config.runtimes = config.newRuntimeFleet()
 	workers, err := configuredPool(config, options.NPUs)
 	if err != nil {
 		return nil, err
@@ -355,6 +379,11 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 
 	api := &router{workers: workers, options: options, session: rand.Text()[:sessionLength], agents: config.resolvedAgents()}
 	api.agentLimits = config.agentLimits()
+	api.purposes, api.files = config.Purposes, config.OpenAIFiles
+	if api.files != nil && api.files.Private {
+		api.fileSession = config.Sessions
+		api.fileListen = config.Listen
+	}
 	api.permissions, err = config.listenerPermissions()
 	if err != nil {
 		return nil, err
@@ -369,6 +398,7 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 	api.history.capacity = api.workers.runtime.HistoryPrefixes
 	mux := http.NewServeMux()
 	handler := &Handler{Handler: mux, router: api, config: config.WithPools()}
+	handler.runtimes = config.runtimes
 	serveModels := func(out http.ResponseWriter, req *http.Request) {
 		entry := api.logLookup(req, "models")
 		if req.Context().Value(messagesRequestKey{}) != nil {
@@ -415,6 +445,14 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 			models = append(models, model)
 		}
 
+		for _, name := range slices.Sorted(maps.Keys(api.purposes)) {
+			purpose := api.purposes[name]
+			if slices.Contains(purpose.Users, entry.Username) && api.permissions.allows(entry.Username, scopeChat) {
+				models = append(models, map[string]any{"id": purposePrefix + name, "object": "model", "created": 0, "owned_by": ModelID,
+					"apis": purpose.APIs, "decisions": purpose.Decisions && api.permissions.allows(entry.Username, scopeDecide)})
+			}
+		}
+
 		for _, alias := range slices.Sorted(maps.Keys(spaces)) {
 			space := spaces[alias]
 			if api.permissions.allows(entry.Username, scopeEmbeddings) && space.visible(entry.Username) {
@@ -445,6 +483,9 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 	register("POST /v1/"+ChatAPI, scopeChat, handler.generate)
 	register("POST /v1/"+ResponsesAPI, scopeChat, handler.generate)
 	register("POST /v1/"+EmbeddingsAPI, scopeEmbeddings, handler.generate)
+	if len(config.Purposes) != 0 {
+		register("POST /v1/decisions", scopeDecide, api.permissions.require(scopeChat, handler.serveDecision))
+	}
 	api.workers.stats.start = time.Now()
 	register("GET /v1/status", scopeStatus, handler.serveStatus)
 	if options.Keys != nil {
@@ -806,6 +847,24 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 	}
 
 	name, namedAgent := strings.CutPrefix(model, agentPrefix)
+	purposeName, namedPurpose := strings.CutPrefix(model, purposePrefix)
+	purpose := gateway.purposes[purposeName]
+	if namedPurpose && (!slices.Contains(purpose.Users, entry.Username) || !slices.Contains(purpose.APIs, api) || !directInferenceHeaders(req.Header)) {
+		writeError(out, http.StatusNotFound, "unknown purpose or unavailable API")
+		return
+	}
+
+	files, fileStatus, fileErr := gateway.prepareFiles(req, entry, api, body)
+	if fileErr != nil {
+		writeError(out, fileStatus, fileErr.Error())
+		return
+	}
+
+	if files && namedPurpose && purpose.Pool != gateway.files.Pool {
+		writeError(out, http.StatusBadRequest, "purpose is not the approved file pool")
+		return
+	}
+
 	if namedAgent {
 		agent := gateway.agents[name]
 		if !agent.allows(entry.Username) {
@@ -842,6 +901,23 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 	}
 
 	task, needs, err := gateway.workers.rules.inspectTask(api, body)
+	if namedPurpose {
+		needs.targetPool = purpose.Pool
+	}
+
+	if files {
+		needs.targetPool, needs.files = gateway.files.Pool, gateway.files
+		if errors.Is(err, errMissingUser) && needs.messages.document {
+			task.user, err = defaultMediaPlaceholder, nil
+		}
+	}
+
+	needs.pinnedInput = files || namedPurpose
+	if writer, ok := activity.ResponseWriter.(*messagesWriter); ok {
+		needs.controls = writer.controls
+		needs.pinnedInput = writer.controls != nil
+	}
+
 	if err != nil && !(errors.Is(err, errMissingUser) && gateway.workers.planner != nil && pendingHandoff(api, body)) {
 		writeError(out, http.StatusBadRequest, err.Error())
 		return
@@ -863,7 +939,7 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 
 	needs.identity = entry.ID
 	needs.username = entry.Username
-	canRun := !namedAgent && (entry.ID == "" || gateway.permissions.allows(entry.Username, scopeRun))
+	canRun := !namedAgent && !namedPurpose && !files && (entry.ID == "" || gateway.permissions.allows(entry.Username, scopeRun))
 	if !canRun && pendingHandoff(api, body) {
 		writeError(out, http.StatusForbidden, "listener permission denied")
 		return
@@ -926,6 +1002,7 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 		}
 
 		worker := selected.worker
+		worker.messagesControls = needs.controls
 		if planRequest || selected.release == nil || !nativeGeneration(worker.Protocol) {
 			writeError(out, http.StatusBadRequest, "exact token counting unavailable for this route")
 			return
@@ -1561,6 +1638,7 @@ func (gateway *router) retryQuota(ctx context.Context, selected *reservation, ne
 
 func (gateway *router) forward(ctx context.Context, out http.ResponseWriter, request generationRequest, needs requirements, selected reservation, activity *requestLog) (stall error) {
 	defer selected.release()
+	selected.worker.messagesControls = needs.controls
 	if writer, ok := activity.ResponseWriter.(*messagesWriter); ok {
 		writer.metadata = nil
 		if selected.worker.Protocol == AnthropicMessages {

@@ -6,6 +6,8 @@ import (
 )
 
 type AnthropicOptions struct {
+	Betas              string `json:"betas,omitempty"`
+	RequestCache       bool   `json:"request_cache,omitempty"`
 	AdaptiveThinking   bool   `json:"adaptive_thinking"`
 	DefaultOutput      int    `json:"default_output_tokens"`
 	CacheTTL           string `json:"cache_ttl"`
@@ -29,6 +31,10 @@ func (options *AnthropicOptions) withDefaults() AnthropicOptions {
 }
 
 func (options AnthropicOptions) validate() error {
+	if options.Betas != "" && !reviewedBetas(options.Betas) {
+		return errors.New("anthropic.betas contains duplicate or unsupported beta features")
+	}
+
 	if options.DefaultOutput < 1 {
 		return errors.New("anthropic.default_output_tokens must be positive")
 	}

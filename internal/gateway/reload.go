@@ -78,12 +78,14 @@ func profileDiff(current, next Config) ProfileChange {
 
 		change.Fields = append(change.Fields, name)
 		switch name {
+		case "local_runtimes":
+			change.State = "restart"
 		case "runtime.cli_responses", "runtime.cli_show_route", "runtime.status_json", "runtime.status_costs", "runtime.status_watch",
 			"runtime.cache_json", "runtime.cache_documents", "runtime.npu_tokens", "runtime.npu_port",
 			"runtime.workflow_directory", "runtime.workflow_output", "runtime.workflow_debug",
 			"rules.queue", "runtime.profile_interval", "runtime.progress_interval", "runtime.profile_indent", "runtime.help_width", "runtime.probe_timeout",
 			"runtime.console_bytes", "runtime.console_key_bytes", "runtime.refresh_interval", "runtime.refresh_timeout", "runtime.scroll_margin":
-		case "listen", "api_keys", "listener_access", "admin", "provider_vault", "assistant_vault", "sessions", "agents", "agent_templates", "agent_teams", "agent_cards", "managed_tools", "research", "notifications", "anthropic_listener", "anthropic_aliases", "runtime.quiet", "runtime.request_usage", "runtime.workflow_team",
+		case "purposes", "openai_files", "listen", "api_keys", "listener_access", "admin", "provider_vault", "assistant_vault", "sessions", "agents", "agent_templates", "agent_teams", "agent_cards", "managed_tools", "research", "notifications", "anthropic_listener", "anthropic_aliases", "runtime.quiet", "runtime.request_usage", "runtime.workflow_team",
 			"runtime.header_bytes", "runtime.header_timeout", "runtime.read_timeout", "runtime.idle_timeout", "runtime.ollama_binary":
 			change.State = "restart"
 		default:
@@ -94,6 +96,14 @@ func profileDiff(current, next Config) ProfileChange {
 	}
 
 	slices.Sort(change.Fields)
+	if current.LocalRuntimes != nil {
+		for name := range current.LocalRuntimes.Servers {
+			m, n := current.Model(name), next.Model(name)
+			if m == nil || n == nil || m.Model != n.Model || m.BaseURL != n.BaseURL {
+				change.State = "restart"
+			}
+		}
+	}
 	if planner := current.Pool(plannerPool); planner != nil && !planner.Disabled {
 		updated := next.Pool(plannerPool)
 		change.ClearCache = updated == nil || updated.Disabled || slices.Contains(change.Fields, "planner_cache") ||
@@ -290,6 +300,7 @@ func (handler *Handler) replace(next Config, services map[string]*npu.Service) e
 		}
 	}
 
+	next.runtimes = handler.runtimes
 	workers, err := configuredPool(next, services)
 	if err != nil {
 		return err

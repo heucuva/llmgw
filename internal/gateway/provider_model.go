@@ -70,6 +70,10 @@ func (page *providerPage) decode(protocol string, data []byte) bool {
 }
 
 func (config Config) DiscoverModels(ctx context.Context, name string) ([]ProviderModel, error) {
+	if config.ownsServer(name) {
+		return nil, errors.New("dedicated local models use the registered model only")
+	}
+
 	model := config.Model(name)
 	if model == nil || model.Disabled || model.NPU != nil {
 		return nil, errors.New("discovery requires an enabled HTTP model registration")

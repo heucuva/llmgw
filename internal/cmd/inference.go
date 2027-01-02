@@ -216,6 +216,10 @@ type workflowClient struct {
 }
 
 func workflowConsole(cmd *cobra.Command, config gateway.Config) (*workflowClient, error) {
+	return runningConsole(cmd, config, "/api/inference-workflows")
+}
+
+func runningConsole(cmd *cobra.Command, config gateway.Config, path string) (*workflowClient, error) {
 	var policy adminauth.Config
 	if config.Admin != nil {
 		policy = *config.Admin
@@ -233,7 +237,7 @@ func workflowConsole(cmd *cobra.Command, config gateway.Config) (*workflowClient
 		host = "localhost"
 	}
 	client := newConversation(config)
-	client.baseURL = fmt.Sprintf("http://%s:%d/api/inference-workflows", host, port)
+	client.baseURL = fmt.Sprintf("http://%s:%d%s", host, port, path)
 	client.client.Transport = &http.Transport{DisableKeepAlives: true}
 	token, err := readToken(cmd, "console-key", "Console session key")
 	client.token = token

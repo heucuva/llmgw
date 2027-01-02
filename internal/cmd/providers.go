@@ -95,6 +95,21 @@ func (application *app) providers() *cobra.Command {
 			return err
 		}
 
+		if cmd.Name() == "statement" {
+			if err := bindProviders(cmd, &config); err != nil {
+				return err
+			}
+
+			const limit = 16 << 10
+			data, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), limit+1))
+			defer clear(data)
+			if err != nil || len(data) > limit {
+				return errors.New("expected a JSON account statement of at most 16 KiB on standard input")
+			}
+
+			return config.ImportProviderStatement(args[0], data)
+		}
+
 		if !config.ProviderAccounts[args[0]].Vault {
 			return errors.New("expected an account with vault: true")
 		}
@@ -128,6 +143,7 @@ func (application *app) providers() *cobra.Command {
 	set := &cobra.Command{Use: "set ACCOUNT", Short: "Store or replace an account's API key locally", Args: cobra.ExactArgs(1), RunE: run}
 	set.Flags().BoolVar(&piped, "key-stdin", false, "Read one provider key from redirected standard input")
 	group.AddCommand(set,
+		&cobra.Command{Use: "statement ACCOUNT", Short: "Import a quota or billing snapshot from standard input into the encrypted provider vault", Args: cobra.ExactArgs(1), RunE: run},
 		&cobra.Command{Use: "init", Short: "Create a separate encrypted provider vault", Args: cobra.NoArgs, RunE: run},
 		&cobra.Command{Use: "login ACCOUNT", Short: "Sign in using the configured provider's OAuth device flow", Args: cobra.ExactArgs(1), RunE: run},
 		&cobra.Command{Use: "revoke ACCOUNT", Short: "Revoke a stored OAuth grant at its configured issuer, then remove it locally", Args: cobra.ExactArgs(1), RunE: run},

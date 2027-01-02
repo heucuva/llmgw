@@ -11,6 +11,8 @@ import (
 
 const (
 	scopeChat            = "chat"
+	scopeDecide          = "models:decide"
+	scopeFileRoute       = "files:route"
 	scopeEmbeddings      = "embeddings"
 	scopeModels          = "models:read"
 	scopeAgentCardsRead  = "agent-cards:read"
@@ -98,6 +100,8 @@ func (access ListenerAccess) InferenceLimitCoverage() (limited, total int) {
 
 func listenerScope(scope string) bool {
 	switch scope {
+	case scopeDecide, scopeFileRoute:
+		return true
 	case scopeChat, scopeEmbeddings, scopeModels, scopeStatus, scopeProgress, scopeCache, scopeKeys, scopeRun, scopeWrite, scopeApprove, scopeFlowRun, scopeFlowAnswer,
 		scopeSessionRead, scopeSessionWrite, scopeSessionShare, scopeSessionDetach, scopeSessionQueue, scopeSessionTransfer, scopeSessionDelegate,
 		scopeSessionSteer, scopeSessionLive, scopeSessionLink, scopeSessionTools, scopeIncognito,

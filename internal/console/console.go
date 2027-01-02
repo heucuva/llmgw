@@ -90,6 +90,7 @@ func newConsole(host, path string, handler *gateway.Handler, store *apikey.Store
 	console.api.HandleFunc("PUT /api/inference-workflows", console.inferenceLibrary)
 	console.api.HandleFunc("GET /api/inference-workflows/runs", console.inferenceRuns)
 	console.api.HandleFunc("GET /api/inference-workflows/runs/{id}", console.inferenceRuns)
+	console.api.HandleFunc("POST /api/runtimes/{name}/{action}", console.runtimeControl)
 	return console, key
 }
 
@@ -282,6 +283,29 @@ func (console *Console) ServeHTTP(out http.ResponseWriter, req *http.Request) {
 	}
 
 	console.api.ServeHTTP(out, req)
+}
+
+func (console *Console) runtimeControl(out http.ResponseWriter, req *http.Request) {
+	console.controlMu.Lock()
+	running := console.state == "running"
+	console.controlMu.Unlock()
+	if !running || console.gateway == nil {
+		http.Error(out, "Gateway is not running", http.StatusServiceUnavailable)
+		return
+	}
+
+	if req.ContentLength != 0 || req.URL.RawQuery != "" {
+		http.Error(out, "Runtime actions do not accept parameters", http.StatusBadRequest)
+		return
+	}
+
+	status, err := console.gateway.ControlRuntime(req.Context(), req.PathValue("name"), req.PathValue("action"))
+	if err != nil {
+		http.Error(out, err.Error(), http.StatusConflict)
+		return
+	}
+
+	respond(out, status)
 }
 
 func (console *Console) authorized(key string) bool {

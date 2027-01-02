@@ -715,6 +715,17 @@ export function dashboard(status, page, controlling) {
     byID('server-state').dataset.state = state;
     byID('start-server').disabled = controlling || !['stopped', 'failed'].includes(state);
     byID('restart-server').disabled = byID('stop-server').disabled = controlling || state !== 'running';
+    const runtimes = Object.entries(status.local_runtimes || {});
+    byID('local-runtime').hidden = state !== 'running' || !runtimes.length;
+    if (runtimes.length) options(byID('runtime-name'), runtimes.map(([name, kind]) => [name, `${name} (${kind})`]));
+    const statements = Object.values(status.provider_accounts || {}).map(a => a.imported_statement).filter(Boolean);
+    byID('provider-statements').hidden = !statements.length;
+    details('statement-details', statements.map(s => {
+      const amounts = [];
+      if (s.billed_micros != null) amounts.push(`${s.billed_micros / 1e6} ${s.currency} billed`);
+      if (s.limit != null) amounts.push(`${s.remaining} of ${s.limit} ${s.unit} remaining`);
+      return [s.account, `${amounts.join(', ')} as of ${new Date(s.as_of).toLocaleString()}`];
+    }));
     details('server-details', [['Listener', status.listen], ['Profile', status.profile], ['Uptime', state === 'running' ? uptime : 'N/A'],
       ['Requests in flight', number(active)], ['Queued', number(queued)], ['Authentication', status.keyed ? 'API key' : 'Off']]);
     details('storage-details', cache?.quota ? [['Mode', cache.persistent ? 'Persistent' : 'Temporary'], ['Encryption', 'AES-256-GCM'],

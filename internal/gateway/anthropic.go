@@ -28,6 +28,7 @@ var (
 )
 
 type messageBlock struct {
+	Cache     *requestCache     `json:"cache_control,omitempty"`
 	IsError   bool              `json:"is_error,omitempty"`
 	Thinking  *string           `json:"thinking,omitempty"`
 	Signature string            `json:"signature,omitempty"`
@@ -381,6 +382,10 @@ func (worker Endpoint) messagesPayload(api string, data []byte) ([]byte, error) 
 	}
 
 	options := worker.Anthropic.withDefaults()
+	if worker.messagesControls.disablesThinking() {
+		body["reasoning_effort"] = planJSON("none")
+	}
+
 	if err := options.apply(api, body, payload, count); err != nil {
 		return nil, err
 	}
@@ -395,6 +400,10 @@ func (worker Endpoint) messagesPayload(api string, data []byte) ([]byte, error) 
 		if raw := body["stream"]; raw != nil {
 			payload["stream"] = raw
 		}
+	}
+
+	if err := worker.messagesControls.apply(options, payload, system, messages, count); err != nil {
+		return nil, err
 	}
 
 	return json.Marshal(payload)

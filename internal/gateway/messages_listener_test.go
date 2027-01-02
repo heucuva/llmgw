@@ -9,10 +9,152 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestMessagesClaudeCode(t *testing.T) {
+	binary := os.Getenv("LLMGW_CLAUDE_CODE_FIXTURE")
+	if binary == "" {
+		t.Skip("set LLMGW_CLAUDE_CODE_FIXTURE to an authorized Claude Code executable")
+	}
+
+	if !filepath.IsAbs(binary) {
+		t.Fatal("expected absolute fixture path")
+	}
+
+	provider := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/classifier/chat/completions":
+			io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
+		case "/v1/messages":
+			var fields map[string]json.RawMessage
+			if json.NewDecoder(req.Body).Decode(&fields) != nil || fields["thinking"] == nil || fields["output_config"] == nil ||
+				fields["metadata"] != nil || !strings.Contains(req.Header.Get("Anthropic-Beta"), "claude-code-20250219") || req.Header.Get("X-Api-Key") != "" {
+				t.Error("missing Claude Code controls or leaked listener metadata")
+			}
+
+			io.WriteString(out, `{"id":"msg_fixture","stop_reason":"end_turn","content":[{"type":"text","text":"loopback-reply-8421"}],"usage":{"input_tokens":5,"output_tokens":2}}`)
+		case "/v1/messages/count_tokens":
+			io.WriteString(out, `{"input_tokens":5}`)
+		default:
+			t.Errorf("unexpected path %s", req.URL.Path)
+		}
+	}))
+	defer provider.Close()
+	cfg := workloadOnlyConfig()
+	cfg.AnthropicListener = true
+	cfg.Model("classifier").BaseURL = provider.URL + "/classifier"
+	cfg.Model(DefaultName).Target = Target{BaseURL: provider.URL, Model: "test", Protocol: AnthropicMessages, Anthropic: &AnthropicOptions{
+		AdaptiveThinking: true, RequestCache: true, Betas: "claude-code-20250219,interleaved-thinking-2025-05-14,effort-2025-11-24",
+	}}
+	h, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer h.Close()
+	listener := httptest.NewServer(h)
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	cmd := exec.CommandContext(ctx, binary, "--bare", "--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands",
+		"--tools", "", "--model", ModelID, "--system-prompt", "Answer the test.", "-p", "Send a test response.")
+	cmd.Dir = dir
+	cmd.Env = []string{"HOME=" + dir, "USERPROFILE=" + dir, "APPDATA=" + dir, "LOCALAPPDATA=" + dir,
+		"TMP=" + dir, "TEMP=" + dir, "TMPDIR=" + dir, "CLAUDE_CONFIG_DIR=" + dir, "ANTHROPIC_BASE_URL=" + listener.URL,
+		"ANTHROPIC_API_KEY=test-fixture", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "DISABLE_AUTOUPDATER=1",
+		"CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1", "DISABLE_PROMPT_CACHING=1", "DISABLE_TELEMETRY=1",
+		"HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1"}
+	output, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(output), "loopback-reply-8421") {
+		t.Fatalf("Claude Code loopback: %v %.400s", err, output)
+	}
+}
+
+func TestMessagesReviewedControls(t *testing.T) {
+	const beta = "prompt-caching-2024-07-31"
+	const body = `{"model":"llmgw","max_tokens":2048,"thinking":{"type":"enabled","budget_tokens":1024},
+	"tools":[{"name":"lookup","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral","ttl":"1h"}}],
+	"system":[{"type":"text","text":"guide","cache_control":{"type":"ephemeral","ttl":"5m"}}],
+	"messages":[{"role":"user","content":[{"type":"text","text":"hello","cache_control":{"type":"ephemeral"}}]}],
+	"cache_control":{"type":"ephemeral"}}`
+	provider := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/classifier/"+ChatAPI {
+			io.WriteString(out, `{"choices":[{"message":{"content":"{\"workload\":\"simple\"}"}}]}`)
+			return
+		}
+
+		data, _ := io.ReadAll(req.Body)
+		if req.Header.Get("Anthropic-Beta") != beta || !strings.Contains(string(data), `"budget_tokens":1024`) {
+			t.Error("lost beta or thinking controls")
+		}
+
+		count := strings.Count(string(data), `"cache_control"`)
+		if req.URL.Path == "/v1/messages/count_tokens" {
+			if count != 0 {
+				t.Error("count carried cache markers")
+			}
+
+			io.WriteString(out, `{"input_tokens":5}`)
+			return
+		}
+
+		if req.URL.Path != "/v1/messages" || count != 4 {
+			t.Errorf("wrong route or cache placement %s %d", req.URL.Path, count)
+		}
+
+		io.WriteString(out, `{"id":"msg_fixture","stop_reason":"end_turn","content":[{"type":"text","text":"answer"}],"usage":{"input_tokens":5,"output_tokens":2}}`)
+	}))
+	defer provider.Close()
+	cfg := workloadOnlyConfig()
+	cfg.AnthropicListener = true
+	cfg.Model("classifier").BaseURL = provider.URL + "/classifier"
+	cfg.Model(DefaultName).BaseURL = provider.URL + "/unapproved"
+	options := &AnthropicOptions{AdaptiveThinking: true, Betas: beta}
+	model := *cfg.Model(DefaultName)
+	model.Name = "approved"
+	model.Target = Target{BaseURL: provider.URL, Model: "native", Protocol: AnthropicMessages, Anthropic: options}
+	cfg.Models = append(cfg.Models, model)
+	group := cfg.Pool("simple")
+	group.Members = append(group.Members, Member{Model: model.Name})
+	call := func(handler *Handler, path, betas, input string, want int) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/v1/messages"+path, strings.NewReader(input))
+		req.Header.Set("Anthropic-Version", anthropicVersion)
+		req.Header.Set("Anthropic-Beta", betas)
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, req)
+		if out.Code != want {
+			t.Fatalf("got %d want %d: %s", out.Code, want, out.Body.String())
+		}
+	}
+	h, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call(h, "", beta, body, 400)
+	h.Close()
+	options.RequestCache = true
+	h, err = New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer h.Close()
+	for _, bad := range []string{"other", beta + "," + beta, "claude-code-20250219"} {
+		call(h, "", bad, body, 400)
+	}
+	for _, bad := range []string{strings.Replace(body, "1h", "2h", 1), strings.Replace(body, "2048", "1024", 1),
+		strings.Replace(body, `"cache_control":{"type":"ephemeral"}}`, `"cache_control":{"type":"ephemeral","ttl":"1h"}}`, 1)} {
+		call(h, "", beta, bad, 400)
+	}
+	call(h, "", beta, body, 200)
+	call(h, "/count_tokens", beta, strings.Replace(body, `"max_tokens":2048,`, "", 1), 200)
+}
 
 func TestMessagesListenerRoutes(t *testing.T) {
 	for _, protocol := range []string{"", AnthropicMessages, GeminiGenerateContent} {

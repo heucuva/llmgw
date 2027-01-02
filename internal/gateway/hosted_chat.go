@@ -94,8 +94,9 @@ func (target Target) ValidHostedChatURL() bool {
 }
 
 func (worker Endpoint) validateHostedChat() error {
-	if !worker.Remote || !worker.ValidHostedChatURL() || worker.Account != "" || !providerKeyName.MatchString(worker.KeyEnv) {
-		return errors.New("hosted Chat requires the official HTTPS base URL, remote routing and a per-model key_env")
+	if !worker.Remote || !worker.ValidHostedChatURL() || worker.Account == "" && !providerKeyName.MatchString(worker.KeyEnv) ||
+		worker.Account != "" && worker.KeyEnv != "" {
+		return errors.New("hosted Chat requires the official HTTPS base URL, remote routing and a per-model key_env or matching provider account")
 	}
 
 	chat := slices.Contains(worker.APIs, ChatAPI)

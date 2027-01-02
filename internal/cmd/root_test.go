@@ -1164,6 +1164,59 @@ func hasAgentStages(text string) bool {
 	})
 }
 
+func TestLocalRuntimeCommand(t *testing.T) {
+	config := gateway.DefaultConfig()
+	m := config.Model(gateway.DefaultName)
+	m.BaseURL, m.APIs = "http://127.0.0.1:32177/v1", []string{gateway.ChatAPI}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(dir, "test.yaml")
+	model := filepath.Join(dir, "test.gguf")
+	if err := os.WriteFile(model, []byte("GGUF"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	config.LocalRuntimes = &gateway.LocalRuntimePolicy{Budget: 32, Servers: map[string]gateway.LocalServer{
+		gateway.DefaultName: {Kind: "llama-server", Memory: 16, Executable: filepath.Join(dir, "test"), SHA256: strings.Repeat("a", 64), GGUF: model, GGUFSHA256: strings.Repeat("b", 64)},
+	}}
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	handler, err := gateway.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer handler.Close()
+	server := httptest.NewUnstartedServer(nil)
+	host := server.Listener.Addr().String()
+	_, port, _ := net.SplitHostPort(host)
+	web, key := console.New(host, path, handler, nil, nil, time.ParseDuration)
+	server.Config.Handler = web
+	server.Start()
+	defer server.Close()
+	const variable = "LLMGW_TEST_ADMIN_CONSOLE"
+	invoke := func(token string) (string, error) {
+		t.Setenv(variable, token)
+		root := newRoot()
+		var result strings.Builder
+		root.SetOut(&result)
+		root.SetArgs([]string{"-c", path, "models", "runtime", gateway.DefaultName, "status", "--web-port", port, "--console-key-env", variable})
+		err := root.ExecuteContext(t.Context())
+		return result.String(), err
+	}
+	if _, err := invoke("not-an-admin"); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatal("missing admin authentication", err)
+	}
+	if text, err := invoke(key); err != nil || !strings.Contains(text, `"fits":true`) || !strings.Contains(text, `"gguf_bytes":4`) {
+		t.Fatal("runtime status", text, err)
+	}
+}
+
 func TestLiveWorkflowCommands(t *testing.T) {
 	t.Run("keyless", func(t *testing.T) { testLiveWorkflowCommands(t, false) })
 	t.Run("keyed", func(t *testing.T) { testLiveWorkflowCommands(t, true) })

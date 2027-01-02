@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/heucuva/llmgw/internal/apikey"
 )
@@ -35,8 +36,182 @@ func providerOAuthFixture(t *testing.T, origin string) Config {
 		Issuer: origin, DeviceEndpoint: origin + "/device", TokenEndpoint: origin + "/token",
 		RevokeEndpoint: origin + "/revoke", ClientID: "fixture-client", Scopes: []string{"models:read", "offline_access"},
 	}
+
 	config.ProviderAccounts["team"] = account
 	return config
+}
+
+func TestProviderHostedAccounts(t *testing.T) {
+	t.Setenv("FIXTURE_KEY", "fixture")
+	for _, target := range []Target{
+		{Protocol: DeepSeekChat, BaseURL: DeepSeekURL, Model: "test"},
+		{Protocol: MistralChat, BaseURL: MistralURL, Model: "test"},
+		{Protocol: CerebrasChat, BaseURL: CerebrasURL, Model: "test"},
+		{Protocol: NVIDIAChat, BaseURL: NVIDIAURL, Model: "test"},
+		{Protocol: SambaNovaChat, BaseURL: SambaNovaURL, Model: "test"},
+		{Protocol: OpenRouterChat, BaseURL: OpenRouterURL, Model: "author/test", OpenRouterProvider: "approved"},
+		{Protocol: AzureOpenAIChat, BaseURL: "https://example.openai.azure.com/openai/v1", Model: "test"},
+		{Protocol: FoundryChat, BaseURL: "https://example.services.ai.azure.com/openai/v1", Model: "test"},
+		{Protocol: BedrockMantle, BaseURL: MantleURL("us-east-1", "/v1"), Model: "test"},
+		{Protocol: BedrockConverse, BaseURL: BedrockURL("us-east-1"), Model: "us.anthropic.claude-3-5-sonnet-20240620-v1:0"},
+		{Protocol: VertexGenerateContent, BaseURL: VertexURL("test-project", "us-central1"), Model: "gemini-2.5-flash"},
+	} {
+		t.Run(target.Protocol, func(t *testing.T) {
+			config := workloadOnlyConfig()
+			config.AllowRemote = true
+			target.Account = "primary"
+			m := config.Model(DefaultName)
+			m.Target, m.Remote, m.DisableChatTools, m.APIs = target, true, true, []string{ChatAPI}
+			account := ProviderAccount{Protocol: target.Protocol, BaseURL: target.BaseURL, KeyEnv: "FIXTURE_KEY", Organization: "team", Region: "us", FallbackGroup: "approved"}
+			config.DefaultProviderAccount = "primary"
+			config.ProviderAccounts = map[string]ProviderAccount{"primary": account, "backup": account}
+			if err := config.Validate(); err != nil {
+				t.Fatal(err)
+			}
+
+			policy := config.providerPolicy()
+			worker := Endpoint{Target: target, Remote: true, accounts: policy}
+			now := time.Now()
+			if !worker.accountReady("", now) {
+				t.Fatal("primary not selected")
+			}
+
+			worker.Account = "backup"
+			if worker.accountReady("", now) {
+				t.Fatal("unexpected paid switch")
+			}
+
+			policy.quotas["primary"].quotaUntil = now.Add(time.Minute)
+			if !worker.accountReady("", now) {
+				t.Fatal("approved quota fallback unavailable")
+			}
+
+			account.ExpiresAt = &now
+			policy.accounts["backup"] = account
+			if worker.accountReady("", now) {
+				t.Fatal("expired account selected")
+			}
+		})
+	}
+}
+
+func TestProviderCompatibleContract(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		data, _ := io.ReadAll(req.Body)
+		if req.URL.Path != "/v1/chat/completions" || !bytes.Contains(data, []byte(`"model":"pinned"`)) || req.Header.Get("Authorization") != "Bearer fixture" {
+			t.Error("unexpected wire contract")
+		}
+		calls.Add(1)
+		io.WriteString(out, `{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"OK"}}]}`)
+	}))
+	defer server.Close()
+	t.Setenv("FIXTURE_KEY", "fixture")
+	cfg := workloadOnlyConfig()
+	m := cfg.Model(DefaultName)
+	m.Target = Target{BaseURL: server.URL + "/v1", KeyEnv: "FIXTURE_KEY", Model: "pinned"}
+	for _, service := range ProviderInventory()["pinned-contract"] {
+		cfg.ProviderContracts = map[string]string{DefaultName: service}
+		if err := cfg.ProbeModel(t.Context(), DefaultName, ModelProbe{Capability: "chat", OutputTokens: 16}); err != nil {
+			t.Fatalf("%s: %v", service, err)
+		}
+	}
+	worker := Endpoint{Target: m.Target, contract: "litellm"}
+	if _, err := worker.post(t.Context(), ChatAPI, map[string]any{"model": "pinned", "provider": "other"}); err == nil ||
+		int(calls.Load()) != len(ProviderInventory()["pinned-contract"]) {
+		t.Fatal("contract allowed provider override")
+	}
+}
+
+func TestProviderStatement(t *testing.T) {
+	config := providerVaultFixture(t)
+	if err := config.ProviderVault.InitProviders(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := config.ProviderVault.OpenProviders(nil)
+	if err != nil || config.BindProviderStore(store) != nil {
+		t.Fatal("open fixture")
+	}
+
+	const input = `{"account":"team","start":"2025-01-01T00:00:00Z","end":"2025-02-01T00:00:00Z","as_of":"2025-01-10T00:00:00Z","currency":"USD","billed_micros":12340000,"unit":"tokens","limit":100,"remaining":15}`
+	for _, bad := range []string{strings.Replace(input, "team", "other", 1), strings.Replace(input, ":15}", ":101}", 1), strings.Replace(input, "USD", "$USD", 1)} {
+		if config.ImportProviderStatement("team", []byte(bad)) == nil {
+			t.Fatal("accepted invalid statement")
+		}
+	}
+
+	if err := config.ImportProviderStatement("team", []byte(input)); err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer h.Close()
+	if h.Status().ProviderAccounts["team"].State != "missing_key" || config.ImportProviderStatement("team", []byte(input)) == nil {
+		t.Fatal("statement enabled credentials or stale import")
+	}
+
+	if err := config.SetProviderKey("team", []byte("test")); err != nil {
+		t.Fatal(err)
+	}
+
+	status := h.Status().ProviderAccounts["team"]
+	if status.Statement == nil || *status.Statement.Remaining != 15 || status.State != "ready" || h.status(false).ProviderAccounts != nil {
+		t.Fatal("statement not preserved across rotation or exposed to listener")
+	}
+}
+
+func TestProviderCatalogReview(t *testing.T) {
+	var changed atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/v1/models" {
+			t.Error(req.URL.Path)
+		}
+
+		if changed.Load() {
+			io.WriteString(out, `{"data":[{"id":"different"}]}`)
+			return
+		}
+
+		io.WriteString(out, `{"data":[{"id":"fixture","max_tokens":100,"key":"not-a-setting"}]}`)
+	}))
+	defer server.Close()
+	config := workloadOnlyConfig()
+	config.Model(DefaultName).BaseURL = server.URL + "/v1"
+	config.ProviderContracts = map[string]string{DefaultName: "litellm"}
+	path := filepath.Join(t.TempDir(), "profile.json")
+	if err := config.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil || cfg.ProviderContracts[DefaultName] != "litellm" {
+		t.Fatal("contract roundtrip", err)
+	}
+	review, err := cfg.RefreshCatalog(t.Context(), path, DefaultName, "")
+	if err != nil || review.Applied || review.Revision == "" {
+		t.Fatal("preview", err)
+	}
+	changed.Store(true)
+	if _, err := cfg.RefreshCatalog(t.Context(), path, DefaultName, review.Revision); err == nil {
+		t.Fatal("accepted changed catalog")
+	}
+	changed.Store(false)
+	if _, err := cfg.RefreshCatalog(t.Context(), path, DefaultName, review.Revision); err != nil {
+		t.Fatal(err)
+	}
+	server.Close()
+	catalog, err := cfg.CachedCatalog(path, DefaultName)
+	if err != nil || len(catalog.Models) != 1 || catalog.Models[0].MaxOutput != 100 || cfg.Model(DefaultName).Model == "fixture" {
+		t.Fatal("offline catalog", err)
+	}
+	cfg.ProviderContracts[DefaultName] = "apple-fm"
+	if cfg.Validate() == nil {
+		t.Fatal("unsupported native runtime registered as compatible")
+	}
 }
 
 func TestProviderOAuthProfile(t *testing.T) {

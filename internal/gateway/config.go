@@ -99,6 +99,10 @@ func legacyCooldown(minutes int) (units.Duration, error) {
 }
 
 type Config struct {
+	LocalRuntimes          *LocalRuntimePolicy `json:"local_runtimes,omitempty"`
+	runtimes               *runtimeFleet
+	Purposes               map[string]ModelPurpose  `json:"purposes,omitempty"`
+	OpenAIFiles            *FileInputPolicy         `json:"openai_files,omitempty"`
 	Sessions               *SessionPolicy           `json:"sessions,omitempty"`
 	Agents                 map[string]AgentProfile  `json:"agents,omitempty"`
 	AgentTemplates         map[string]AgentTemplate `json:"agent_templates,omitempty"`
@@ -109,6 +113,7 @@ type Config struct {
 	providers              *apikey.ProviderStore
 	EmbeddingSpaces        map[string]EmbeddingSpace     `json:"embedding_spaces,omitempty"`
 	ProviderAccounts       map[string]ProviderAccount    `json:"provider_accounts,omitempty"`
+	ProviderContracts      map[string]string             `json:"provider_contracts,omitempty"`
 	DefaultProviderAccount string                        `json:"default_provider_account,omitempty"`
 	UserProviderAccounts   map[string]string             `json:"user_provider_accounts,omitempty"`
 	Listen                 string                        `json:"listen"`
@@ -174,6 +179,18 @@ func DefaultConfig() Config {
 }
 
 func (config Config) Validate() error {
+	if err := config.validateLocalRuntimes(); err != nil {
+		return err
+	}
+
+	if err := config.validateProviderContracts(); err != nil {
+		return err
+	}
+
+	if err := config.validateInferenceExtensions(); err != nil {
+		return err
+	}
+
 	for index, alias := range config.AnthropicAliases {
 		if alias == ModelID || !routeName.MatchString(alias) || slices.Contains(config.AnthropicAliases[:index], alias) {
 			return errors.New("anthropic_aliases must contain unique gateway aliases")

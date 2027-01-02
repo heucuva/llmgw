@@ -570,6 +570,60 @@ Before you allow remote routing, the browser groups enabled remote models by
 endpoint so you can see which models share a destination. Importing a catalog
 does not contact those endpoints.
 
+### Reviewed catalogs and compatible providers
+
+`llmgw models --inventory` classifies the provider inventory. Native and
+preset mean the documented transports have fixture coverage, not that a
+vendor, account or deployment was tested live. `pinned-contract` means
+only an operator-reviewed OpenAI-compatible endpoint: configure the
+registration's exact `base_url`, model ID, `apis`, limits and credentials,
+omit `protocol`, then label it, e.g. `provider_contracts: {my-chat: litellm}`.
+Remote contracts require HTTPS and a credential reference. A label does
+not select a URL, provision an account, authorize remote use or certify
+the vendor. Check each needed capability explicitly, e.g.
+`llmgw models --probe my-chat --capability chat-structured`. A probe can
+cost money. `voyage` requires an embeddings-only compatible contract.
+`rerank` uses typed decisions below. No native Apple FM, ONNX,
+GitHub Copilot subscription or Anthropic-on-Vertex transport. Compatible
+proxies are separate registrations, not emulation of these runtimes.
+
+`llmgw models --refresh NAME` fetches a bounded catalog and prints old
+and candidate metadata plus a revision. Review it, then repeat with
+`--apply REVISION`. This fetches again and rejects a changed profile,
+catalog or candidate. `llmgw models --cached NAME` reads the last saved
+snapshot offline. The registration-bound JSON sidecar beside the profile
+is metadata, not a credential vault; protect it like the profile. Remove
+the old sidecar before repurposing a registration. Neither refresh nor
+startup activates discovered IDs or changes operator overrides. Add chosen
+models explicitly. Fixed deployments and dedicated runtimes use explicit IDs.
+
+### Direct purpose and file policies
+
+Optional top-level example for an authenticated listener with an enabled
+ordinary `simple` pool. Replace names with real registrations and users.
+
+```yaml
+purposes:
+  rank:
+    pool: simple
+    users: [alice]
+    apis: [chat/completions, responses]
+    decisions: true
+openai_files:
+  pool: simple
+  max_files: 3
+  max_bytes: 262144
+  pdf_models: [document-worker]
+  private: true
+```
+
+`decisions` needs Chat and a model supporting structured output. All enabled
+members of the file pool are candidates for quoted text; `pdf_models` names
+only approved vision registrations in that pool. Set `private` only with
+session attachments configured. `max_bytes` cannot exceed `runtime.request_bytes`.
+Combining files with a purpose requires matching pools. Restart to change
+these permissions. See the [client contract](clients.md#purpose-aliases-and-decisions).
+
 ### Named provider accounts
 
 `llmgw models` lists registrations offline. `llmgw models --discover NAME`
@@ -605,7 +659,8 @@ Use the same URL and protocol on the registration and account, and omit the
 registration's `key_env`. For OpenAI-compatible models omit `protocol` on both.
 Choose exactly one source on each account: `key_env` for an environment
 variable or `vault: true` with the [provider vault](security.md#provider-vault).
-Vault-backed OpenAI-compatible accounts may use [OAuth device sign-in](security.md#oauth-device-sign-in)
+Hosted presets can also use a matching named account, keeping their exact
+protocol and destination restrictions. Vault-backed bearer accounts may use [OAuth device sign-in](security.md#oauth-device-sign-in)
 instead of a static key. Pin the issuer, endpoints, public client ID and
 scopes under `oauth`. Profile changes do not initiate sign-in.
 Both sources are read at use time. `disabled: true` or
@@ -1317,9 +1372,10 @@ Keep the classifier local. Public Anthropic access also requires the top-level
 
 The `apis` list names client formats, not upstream paths. Direct, planner,
 delegated and workflow queries use `/v1/messages` with version `2023-06-01`.
-The provider key comes from the gateway process environment, never a client
-header or CLI subscription. A base URL with or without `/v1` works. No beta
-headers or provider-hosted tools are enabled. Use `llmgw models` to list the
+The provider key comes from the gateway environment or named account, never a client
+header or CLI subscription. A base URL with or without `/v1` works. Beta
+features are off by default; provider-hosted tools are not enabled.
+Use `llmgw models` to list the
 configured registrations offline. `llmgw models --discover claude` queries
 that registration's `/v1/models` and prints the catalog without saving changes.
 Both commands use local admin authorization. A failed lookup leaves the
@@ -1327,12 +1383,28 @@ configured registrations usable.
 
 `default_output_tokens` applies when neither a request nor a model output
 limit supplies a value. `max_output_tokens` remains the model cap. Enable
-`vision` for image and PDF data URLs or HTTPS references. The adapter maps
+`vision` for images and documents. OpenAI file inputs require the separate
+[file policy](#direct-purpose-and-file-policies); no file URLs. The adapter maps
 function tools, parallel results, stop sequences and JSON schema output. It
 does not emulate JSON-object mode, multiple choices, or simultaneous
 `temperature` and `top_p`. Set `disable_sampling`, `disable_structured_output`
 or `disable_forced_tools` under `anthropic` for incompatible models. The optional
 `service_tier` is `auto` or `standard_only`.
+
+For the Messages listener, `anthropic.betas` is a comma-separated
+allowlist. The reviewed names are `claude-code-20250219`,
+`interleaved-thinking-2025-05-14`, `effort-2025-11-24`,
+`structured-outputs-2025-11-13` and `prompt-caching-2024-07-31`. The first
+three were requested by the tested Claude Code client. Only requested,
+registered names are rebuilt upstream. `anthropic.request_cache: true`
+allows up to four `cache_control` markers on tools, system blocks,
+message blocks or the request. Use `type: ephemeral` and optional `ttl`
+(`1h` before `5m` or omitted). They replace the default cache policy on
+that request; counts omit markers. No nested tool-result markers.
+Thinking requests support `disabled`, `adaptive` or `enabled` with a
+`budget_tokens` of at least 1024 and below the final output cap. Active
+thinking and effort require the adaptive-thinking capability. No forced
+tools or sampling with active thinking.
 
 Set `anthropic.adaptive_thinking: true` only on compatible models and list
 the supported `reasoning_efforts` on the registration. Adaptive thinking cannot

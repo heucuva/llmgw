@@ -24,6 +24,10 @@ type ModelProbe struct {
 }
 
 func (config Config) ProbeModel(ctx context.Context, name string, probe ModelProbe) error {
+	if config.ownsServer(name) {
+		return errors.New("use the running gateway for dedicated local models")
+	}
+
 	if err := config.Validate(); err != nil {
 		return err
 	}
@@ -51,6 +55,7 @@ func (config Config) ProbeModel(ctx context.Context, name string, probe ModelPro
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(settings.ProbeTimeout))
 	defer cancel()
 	worker := PoolConfig{}.endpoint(*model, Member{})
+	worker.contract = config.ProviderContracts[name]
 	worker.accounts, worker.runtime = config.providerPolicy(), &settings
 	if worker.Account != "" && worker.Account != worker.accounts.assignment("") || !worker.accountReady("", time.Now()) {
 		return errProviderAccount

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"io"
 	"net/http"
 	"slices"
@@ -27,6 +28,7 @@ type messagesTerminal struct {
 }
 
 type messagesWriter struct {
+	controls   *messagesControls
 	metadata   *messagesMetadata
 	cancel     context.CancelFunc
 	out        http.ResponseWriter
@@ -113,9 +115,7 @@ func (handler *Handler) serveMessages(out http.ResponseWriter, req *http.Request
 	}
 
 	var input messagesInput
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if !json.Valid(data) || decoder.Decode(&input) != nil {
+	if jsonv2.Unmarshal(data, &input, jsonv2.RejectUnknownMembers(true)) != nil {
 		messagesListenerError(out, http.StatusBadRequest, "invalid or unsupported Messages request")
 		return
 	}
@@ -129,6 +129,12 @@ func (handler *Handler) serveMessages(out http.ResponseWriter, req *http.Request
 	}
 
 	count := req.URL.Path == "/v1/messages/count_tokens"
+	controls, err := input.controls(req.Header.Get("Anthropic-Beta"))
+	if err != nil || controls != nil && (!directInferenceHeaders(req.Header) || !controls.available(handler.config)) {
+		messagesListenerError(out, http.StatusBadRequest, "requested native features require a compatible enabled direct worker")
+		return
+	}
+
 	body, err := input.chat(count)
 	if err != nil {
 		messagesListenerError(out, http.StatusBadRequest, "invalid or unsupported Messages content")
@@ -140,6 +146,11 @@ func (handler *Handler) serveMessages(out http.ResponseWriter, req *http.Request
 	internal := req.Clone(ctx)
 	internal.Header.Del("Authorization")
 	internal.Header.Del("X-Api-Key")
+	internal.Header.Del("Anthropic-Beta")
+	if controls != nil {
+		internal.Header.Set(RunHeader, directFlow)
+	}
+
 	internal.Body = io.NopCloser(bytes.NewReader(body))
 	internal.ContentLength = int64(len(body))
 	if !count {
@@ -148,6 +159,7 @@ func (handler *Handler) serveMessages(out http.ResponseWriter, req *http.Request
 
 	writer := messagesWriter{out: out, model: input.Model, header: make(http.Header), limit: int(settings.ReplyBytes), eventBytes: int(settings.EventBytes)}
 	writer.cancel = cancel
+	writer.controls = controls
 	defer writer.close()
 	handler.router.route(&writer, internal)
 	if writer.pipe != nil {
@@ -284,8 +296,10 @@ func messagesSurface(next http.Handler) http.Handler {
 		out.Header().Set("Request-Id", "req_"+rand.Text())
 		out.Header().Set("Cache-Control", "no-store")
 		version := req.Header.Get("Anthropic-Version")
-		if len(req.Header.Values("Anthropic-Version")) != 1 || version != anthropicVersion && version != messagesSDKVersion || len(req.Header.Values("Anthropic-Beta")) != 0 {
-			messagesListenerError(out, http.StatusBadRequest, "expected anthropic-version: "+anthropicVersion+" or "+messagesSDKVersion+" without beta headers")
+		betas := req.Header.Values("Anthropic-Beta")
+		if len(req.Header.Values("Anthropic-Version")) != 1 || version != anthropicVersion && version != messagesSDKVersion ||
+			len(betas) > 0 && (models || len(betas) != 1 || !reviewedBetas(betas[0])) {
+			messagesListenerError(out, http.StatusBadRequest, "unsupported Anthropic version or beta feature")
 			return
 		}
 

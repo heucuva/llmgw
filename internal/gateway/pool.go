@@ -70,6 +70,8 @@ func (busy *capacityError) Error() string {
 }
 
 type Endpoint struct {
+	contract string
+	owned    *ownedRuntime
 	Target
 	Pool                    string           `json:"-"`
 	Name                    string           `json:"name"`
@@ -104,6 +106,7 @@ type Endpoint struct {
 	messagesCache           *messagesReplay
 	messagesTurn            *messagesTurn
 	messagesMetadata        *messagesMetadata
+	messagesControls        *messagesControls
 	accounts                *providerAccounts
 }
 
@@ -117,6 +120,9 @@ type quotaRetry struct {
 }
 
 type requirements struct {
+	pinnedInput       bool
+	files             *FileInputPolicy
+	controls          *messagesControls
 	messages          messagesRequirements
 	choices           *workflowChoices
 	privateDelegation bool
@@ -161,18 +167,34 @@ func (worker Endpoint) mappedEffort(requested string) string {
 }
 
 func (worker Endpoint) supports(needs requirements) bool {
+	if worker.owned != nil && worker.owned.ready.Load() == nil {
+		return false
+	}
+
+	if needs.files != nil && needs.messages.document && !slices.Contains(needs.files.PDFModels, worker.Name) {
+		return false
+	}
+
+	if needs.controls != nil && (worker.Protocol != AnthropicMessages || !needs.controls.supports(worker.Anthropic.withDefaults())) {
+		return false
+	}
+
 	if worker.Protocol == GeminiGenerateContent && (!needs.messages.geminiCompatible() || needs.messages.document && !worker.Vision) {
 		return false
 	}
 
 	if worker.Protocol == AnthropicMessages {
 		options := worker.Anthropic.withDefaults()
+		if needs.controls != nil && needs.controls.budget > 0 && worker.MaxOutputTokens > 0 && needs.controls.budget >= int(worker.MaxOutputTokens) {
+			return false
+		}
+
 		if !options.supports(needs.messages) || needs.messages.document && !worker.Vision {
 			return false
 		}
 
 		effort := cmp.Or(worker.mappedEffort(needs.effort), worker.ReasoningEffort)
-		if effort != "none" && effort != "off" && worker.FixedReasoningEffort == "" {
+		if !needs.controls.disablesThinking() && effort != "none" && effort != "off" && worker.FixedReasoningEffort == "" {
 			if effort == "minimal" || effort != "" && !options.AdaptiveThinking || options.AdaptiveThinking && (needs.messages.forced || needs.messages.sampling) {
 				return false
 			}
@@ -447,6 +469,11 @@ func newPool(config Config) *pool {
 		for _, member := range definition.Members {
 			model := config.Model(member.Model)
 			worker := definition.endpoint(*model, member)
+			worker.contract = config.ProviderContracts[model.Name]
+			if config.runtimes != nil {
+				worker.owned = config.runtimes.servers[model.Name]
+			}
+
 			worker.accounts = workers.accounts
 			worker.runtime = &workers.runtime
 			worker.watchReasoning = definition.Name != plannerPool && definition.Name != classifierPool && definition.Name != exceptionalPool &&

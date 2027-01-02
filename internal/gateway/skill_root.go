@@ -68,5 +68,6 @@ func (root SkillRoot) inspect(name string, limit int64) skillView {
 	}
 	v.Revision = workDigest([]any{root.Source, root.Project, root.Directory, root.Users, root.Agents, name, pin})
 	v.Text, v.Resources = string(data), resources
+	v.description = report.Description
 	return v
 }

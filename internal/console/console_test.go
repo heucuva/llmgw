@@ -1021,7 +1021,7 @@ data: [DONE]
 	request("GET", "/api/cache", "", token, nil, 401)
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
-	const input = `{"stream":true,"messages":[{"role":"user","content":"private prompt"}]}`
+	const input = `{"user":"untrusted-user","stream":true,"messages":[{"role":"user","content":"private prompt"}]}`
 	call := httptest.NewRequest(http.MethodPost, "/v1/"+gateway.ChatAPI, strings.NewReader(input))
 	call.Header.Set("Authorization", "Bearer "+token)
 	call.Header.Set(gateway.ProgressIDHeader, "39ae4d27-3430-4cc3-9393-b57e1804f905")
@@ -1046,7 +1046,11 @@ data: [DONE]
 		t.Fatal("missing active inference in the admin console")
 	}
 
-	for _, private := range []string{token, "private prompt", "client_id", "username", "editor"} {
+	if snapshot.Progress[0].Username != "test" || snapshot.Progress[0].Workflow != "chat" {
+		t.Fatal("missing authenticated user or selected workflow in live requests")
+	}
+
+	for _, private := range []string{token, "private prompt", "client_id", "untrusted-user", "editor"} {
 		if bytes.Contains(live, []byte(private)) {
 			t.Fatal("unexpected client data in admin status")
 		}

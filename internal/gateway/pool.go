@@ -123,6 +123,7 @@ type quotaRetry struct {
 }
 
 type requirements struct {
+	menu              *toolWindow
 	pinnedInput       bool
 	files             *FileInputPolicy
 	controls          *messagesControls
@@ -136,6 +137,7 @@ type requirements struct {
 	categoryStep      *WorkflowStep
 	classifierRoute   bool
 	direct            bool
+	directReason      string
 	role              string
 	category          string
 	route             *RoutePreference

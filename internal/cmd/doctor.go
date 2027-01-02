@@ -251,6 +251,38 @@ func (r *doctorReport) policyAndStorage(bundle diagnostics.Bundle) {
 }
 
 func (r *doctorReport) routingAndPrivacy(cfg gateway.Config) {
+	if name := cfg.OversizedPrompt(); name != "" {
+		r.warn("Model prompts", name+" reaches the request byte limit.", "Shorten the text to leave room for messages and tool definitions.")
+	} else {
+		r.pass("Model prompts", "Individual prompt fragments fit within runtime.request_bytes.")
+	}
+
+	if cfg.Sessions != nil {
+		if memory := cfg.Sessions.Memory; memory != nil && memory.Recall != nil && memory.Recall.IndexBytes > 0 {
+			if memory.Recall.IndexBytes >= cfg.Sessions.QuotaBytes/2 {
+				r.suggest("Memory vector index", "Index budget consumes at least half the assistant quota.", "Reduce sessions.memory.recall.index_bytes to leave room for primary state.")
+			} else {
+				r.pass("Memory vector index", "Bounded by the encrypted assistant quota.")
+			}
+		}
+		if skills := cfg.Sessions.Skills; skills != nil && skills.SuggestionSpace != "" {
+			if skills.MaxSkills > cfg.EmbeddingSpaces[skills.SuggestionSpace].MaxBatch {
+				r.suggest("Skill suggestions", "Eligible skills may require several embedding batches.", "Check listener limits and local embedding capacity.")
+			} else {
+				r.pass("Skill suggestions", "Local name-only suggestions enabled.")
+			}
+		}
+	}
+	if cfg.Research != nil && cfg.Research.Web != nil {
+		if reports := cfg.Research.Web.Reports; reports != nil && reports.MaxPlanningRounds > 0 {
+			if reports.MaxPlanningRounds >= reports.MaxSources {
+				r.suggest("Research planning", "Planning rounds can exceed remaining source slots.", "Lower research.web.reports.max_planning_rounds to limit extra charges.")
+			} else {
+				r.pass("Research planning", "Bounded, opt-in model planning enabled.")
+			}
+		}
+	}
+
 	enabled := 0
 	now := time.Now()
 	for _, model := range cfg.Models {
@@ -329,6 +361,22 @@ func (r *doctorReport) workflows(cmd *cobra.Command, options workflow.Options, c
 
 	if valid > 0 {
 		r.pass("Workflows", fmt.Sprintf("%d definitions validated.", valid))
+	}
+
+	menu := cfg.Planner.ToolSelection.WithDefaults()
+	if menu.DiscoveryPinned() {
+		r.suggest("Tool selection", "Pinned tools can consume every discovery slot.",
+			"Reduce always or raise max_tools in planner.tool_selection and its overrides.")
+	} else if !*menu.Enabled {
+		r.pass("Tool selection", "Disabled by configuration; compatible client tools are preserved.")
+	} else if *menu.DiscoveryRounds == 0 && len(menu.Recovery) == 0 && len(menu.Always) == 0 {
+		r.suggest("Tool selection", "No fallback tools or planned discovery for unmatched requests.",
+			"Configure planner.tool_selection.recovery or set discovery_rounds above zero.")
+	} else {
+		r.pass("Tool selection", fmt.Sprintf("%d families, at most %d client tools per selection, %d overrides.",
+			len(menu.Families),
+			menu.MaxTools,
+			len(menu.Rules)))
 	}
 
 	available := 0

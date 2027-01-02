@@ -43,6 +43,12 @@ func TestWorkflowIntent(t *testing.T) {
 						t.Error("classifier was offered the wrong workflows", format)
 					}
 
+					messages := string(planJSON(body.Messages))
+					if strings.Contains(messages, "review fixture") != (api == ChatAPI) || strings.Contains(messages, "inactive fixture") ||
+						strings.Contains(messages, "Fix the build and run the unit tests.") != (api == ResponsesAPI) {
+						t.Error("workflow examples were not replaced or filtered by eligibility")
+					}
+
 					workflowReply(out, string(planJSON(map[string]any{"workload": decision.Load()})))
 				case "small":
 					sendPlan(out, api, false, textTurn("assistant", "chat reply"))
@@ -69,6 +75,14 @@ func TestWorkflowIntent(t *testing.T) {
 			}, func(config *Config) {
 				config.Planner.Mode = toolsMode
 				config.Router = WorkflowRouting{Selectable: []string{"reviewer", "inactive"}}
+				if api == ChatAPI {
+					config.Router.WorkflowPrompt = "Choose: {workflows}"
+					config.Prompts.WorkflowExamples = []WorkflowExample{
+						{Task: "review fixture", Workload: "workflow:reviewer"},
+						{Task: "inactive fixture", Workload: "workflow:inactive"},
+					}
+				}
+
 				config.Workflows = make(map[string]WorkflowDefinition)
 				for _, name := range []string{"reviewer", "hidden", "inactive"} {
 					config.Workflows[name] = WorkflowDefinition{

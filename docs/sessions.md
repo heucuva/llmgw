@@ -83,6 +83,22 @@ provider request can still incur cost. Read the session before retrying.
 
 ## Reviewed skills
 
+The operator can customize [model prompts](configuration.md#model-prompts)
+for generating a draft (`prompts.skill_draft`) and framing a reviewed skill
+for one turn (`prompts.skill_context`). These do not activate a skill or
+save its instructions in the conversation.
+
+Optional recommendations: set `sessions.skills.suggestion_space` to a
+numeric-loopback embedding space. Synchronous session chat and WebChat show
+up to three suggested **names only** for users with `skills:read`,
+`skills:use` and `embeddings` access to that space. The local embedder
+receives the current prompt and eligible names and reviewed descriptions,
+not skill bodies or resources. This can add embedding requests and latency.
+The gateway rechecks visibility and revisions before returning the transient
+`skill_suggestions` list. Suggestions never activate skills, appear in model
+history or grant WebChat access to the native library. Omit the setting to
+disable suggestions.
+
 Use a direct native client with the [skill library](configuration.md#reviewed-skill-library)
 enabled. All operations below POST JSON to `/v1/skills/ACTION`:
 
@@ -1366,7 +1382,15 @@ lists, ranked results or prompts. Approval does not imply `recall: true`.
   for ranking.
 - Vector modes require `embeddings` and an accessible configured local space.
   The gateway embeds the query and eligible candidate texts in batches on
-  demand. No persistent vector cache or public embeddings HTTP hop. Normal
+  demand. Set `sessions.memory.recall.index_bytes` to a positive byte budget
+  (for example `1048576` within the assistant quota) to persist candidate
+  vectors in the encrypted assistant state. Queries are always embedded anew.
+  The index is scoped by owner, user, library, embedding configuration,
+  revision and content. Changed or forgotten entries are discarded; primary
+  assistant state takes precedence over cached vectors. Use a new space
+  alias when replacing a model in place. The default `0` disables persistence
+  and removes cached entries on the next state access. No public embeddings
+  HTTP hop is used. Normal
   account visibility, reservations, usage, listener limits per batch, request
   sizes and deadlines apply. An unavailable space or permission returns 403,
   rate exhaustion 429, excessive batch bytes 413 and provider failure 502;

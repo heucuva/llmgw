@@ -10,6 +10,34 @@ import (
 	"github.com/heucuva/llmgw/internal/openai"
 )
 
+func TestCompletedArguments(t *testing.T) {
+	long := strings.Repeat("s", 512)
+	p := Policy{Methods: []string{ToolArguments}, ExcerptRunes: 64, MinSavingsBytes: 128}
+	for api, history := range map[string]string{
+		openai.ChatAPI:      `[{"role":"user","content":"one"},{"role":"assistant","tool_calls":[{"type":"function","id":"a","function":{"name":"edit","arguments":"{\"patch\":\"LONG\"}"}}]},{"role":"tool","tool_call_id":"a","content":"ok"},{"role":"user","content":"two"}]`,
+		openai.ResponsesAPI: `[{"role":"user","content":"one"},{"type":"function_call","call_id":"a","name":"edit","arguments":"{\"patch\":\"LONG\"}"},{"type":"function_call_output","call_id":"a","output":"ok"},{"role":"user","content":"two"}]`,
+	} {
+		field := historyField(api)
+		full := strings.Replace(history, "LONG", long, 1)
+		body := map[string]json.RawMessage{field: []byte(full)}
+		if !p.CompactArguments(api, body) || !strings.Contains(string(body[field]), `\"llmgw_omitted_argument_bytes\"`) ||
+			!strings.Contains(string(body[field]), `"edit"`) || strings.Count(string(body[field]), `"a"`) != 2 {
+			t.Fatalf("projection: %s", body[field])
+		}
+
+		for _, protected := range []string{
+			strings.Replace(full, `,{"role":"user","content":"two"}`, "", 1),
+			strings.Replace(full, `"a"`, `"b"`, 1),
+			strings.Replace(full, `"name":`, `"signature":"signed","name":`, 1),
+		} {
+			body[field] = []byte(protected)
+			if p.CompactArguments(api, body) || string(body[field]) != protected {
+				t.Fatal("changed a protected call")
+			}
+		}
+	}
+}
+
 func TestPolicy(t *testing.T) {
 	defaults := Defaults{
 		Omission: "[gap]", OverflowMessage: "overflow", CheckpointLabel: "prior",

@@ -82,6 +82,7 @@ type Config struct {
 	Notifications          *NotificationPolicy           `json:"notifications,omitempty"`
 	PlannerCache           *documents.Config             `json:"planner_cache,omitempty"`
 	Planner                PlannerPolicy                 `json:"planner,omitzero"`
+	Prompts                ModelPrompts                  `json:"prompts,omitzero"`
 	Router                 WorkflowRouting               `json:"router,omitzero"`
 	Workflows              map[string]WorkflowDefinition `json:"workflows,omitempty"`
 	ReadLoop               ReadLoopPolicy                `json:"read_loop,omitzero"`
@@ -293,6 +294,10 @@ func (config Config) Validate() error {
 
 	if config.PlannerCache.Persists() && config.APIKeys == nil {
 		return errors.New("persistent planner_cache requires api_keys")
+	}
+
+	if err := config.modelPrompts().validate(); err != nil {
+		return err
 	}
 
 	if _, err := config.Planner.compile(); err != nil {

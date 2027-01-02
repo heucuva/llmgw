@@ -742,7 +742,8 @@ These are independent of the default Ollama integration. Register one
 enabled, credential-free, Chat-only model per dedicated IPv4 loopback port
 outside the existing Ollama and listener ports. `llama-server` uses a plain
 `http://127.0.0.1:PORT/v1` base URL and the configured model ID as its
-alias. Ollama uses `protocol: ollama-chat`, `disable_chat_tools: true`,
+alias. Ollama uses `protocol: ollama-chat`, `disable_chat_tools: true` for
+text-only models (`false` for [native tools](configuration.md#native-ollama-chat)),
 `http://127.0.0.1:PORT` and a model ID with an explicit tag. Reference
 the registration names in the usual pools and in the top-level policy:
 
@@ -902,10 +903,16 @@ the listener key used by Copilot or any other client.
 While a keyed listener is running, **Home** summarizes live requests by
 stage and shows the longest elapsed time. Parallel workers do not count as
 separate requests. Select **View all** or the **Live requests** tab for the
-full list, oldest first. Search by request ID, API, stage, output label or pool. A worker
-match keeps its parent request and sibling workers together.
+full list, oldest first. Search by request ID, API, username, workflow, stage,
+output label or pool. A worker match keeps its parent request and sibling
+workers together.
 
-Each request shows its full gateway ID, API, stage, pool and elapsed time. Queued requests show
+**User** is the authenticated listener username, not the key name or the
+request body's `user` field. **Workflow** shows **Pending** until selection,
+then the actual route (for example, `chat`, `agent` or `direct`). Workers
+belong to the user and workflow shown on their parent request.
+
+Each request also shows its full gateway ID, API, stage, pool and elapsed time. Queued requests show
 position, wait time and the reason for waiting. A cooldown countdown is not
 a guaranteed start time. Planner phases, rounds, compaction passes and
 parallel workers appear when applicable. Select a pool to inspect capacity.
@@ -926,7 +933,7 @@ between refreshes. **Pause updates** freezes the display, not the requests.
 
 The authenticated console's `GET /api/status` includes these snapshots in
 `progress` (`[]` when idle or detached). They omit prompt and response text,
-tool data, usernames, key identities and caller-supplied `client_id` values.
+tool data, key identities and caller-supplied `client_id` values.
 This does not change the listener's aggregate `GET /v1/status` or the
 per-key scope of `GET /v1/progress`. Keep admin credentials on the console
 port; never configure them as model credentials.
@@ -1428,6 +1435,20 @@ Example output:
 - `route` means the worker was reserved. Its budget check can still reject
   the request before generation. A stream can fail after HTTP `200` has
   already been sent.
+- Check `workflow=` on the matching `done` line, not just the workload or
+  category. For VS Code, check the **first user request** separately from
+  subsequent tool results. `workflow=chat` means ordinary chat was selected;
+  `workflow=agent` means a named agent run. When selection is bypassed, the
+  `route` line can include `workflow_reason=`. For example, `not_user_turn`
+  is normal for an ordinary tool reply. `workflow_permission` indicates a
+  missing `workflows:run` grant, `tool_search` or `non_function_tool` an
+  incompatible tool, and `text_format` or `text_options` unsupported output
+  settings. These labels don't include prompt text or tool arguments.
+- For automatic workflow classification, `agent_input=` on the outcome line
+  reports whether the gateway isolated a wrapped user request (`wrapped`),
+  used the latest user turn as-is (`latest`), or could not offer the agent
+  (`unavailable`). This is separate from `classify_input=history` or `delta`,
+  which describes conversation matching, not the workflow decision.
 - `503` with `error.code: gateway_busy` identifies local scheduling pressure,
   not a provider rate limit. Check `error.pool` and `error.reason` or the
   logged `reason`. With `runtime.busy_status: 429`, clients may display

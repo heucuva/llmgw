@@ -202,13 +202,13 @@ func (handler *Handler) serveMessages(out http.ResponseWriter, req *http.Request
 		return
 	}
 
+	if !validCallBatch(choice.Message.ToolCalls, choice.Finish) {
+		messagesListenerError(out, http.StatusBadGateway, "invalid worker tool call")
+		return
+	}
+
 	for _, call := range choice.Message.ToolCalls {
 		args := bytes.TrimSpace([]byte(call.Function.Arguments))
-		if call.ID == "" || call.Function.Name == "" || !json.Valid(args) || args[0] != '{' {
-			messagesListenerError(out, http.StatusBadGateway, "invalid worker tool call")
-			return
-		}
-
 		blocks = append(blocks, messageBlock{Type: "tool_use", ID: call.ID, Name: call.Function.Name, Input: args})
 	}
 

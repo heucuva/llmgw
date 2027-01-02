@@ -120,9 +120,9 @@ func (policy Policy) Compile(defaults Defaults) (Rules, error) {
 		}
 
 		if label.Examples == nil && policy.Prompt == "" {
-			rules.addExample(example.Task, string(example.Work))
+			rules.AddExample(example.Task, string(example.Work))
 		} else if index := used[example.Work]; useDescriptions && index < len(label.Examples) {
-			rules.addExample(label.Examples[index], string(example.Work))
+			rules.AddExample(label.Examples[index], string(example.Work))
 			used[example.Work]++
 		}
 	}
@@ -134,7 +134,7 @@ func (policy Policy) Compile(defaults Defaults) (Rules, error) {
 			}
 
 			if index >= used[name] {
-				rules.addExample(example, string(name))
+				rules.AddExample(example, string(name))
 			}
 		}
 	}
@@ -192,7 +192,7 @@ func (policy Policy) categoryRules() (*Prompt, error) {
 				return nil, fmt.Errorf("empty example for category %q", name)
 			}
 
-			rules.addExample(example, name)
+			rules.AddExample(example, name)
 		}
 	}
 

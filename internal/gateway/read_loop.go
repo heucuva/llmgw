@@ -82,6 +82,7 @@ type ReadLoopPolicy struct {
 	EditNotice           string   `json:"edit_notice,omitempty"`
 	EditFailure          string   `json:"edit_failure,omitempty"`
 	editFailure          *regexp.Regexp
+	matches              string
 	RepeatMessage        string `json:"repeat_message,omitempty"`
 	TotalMessage         string `json:"total_message,omitempty"`
 	Guidance             string `json:"guidance,omitempty"`
@@ -154,6 +155,7 @@ func (policy ReadLoopPolicy) withDefaults() ReadLoopPolicy {
 	policy.MaxReads = cmp.Or(policy.MaxReads, defaultTotalReads)
 	policy.ReadTTL = cmp.Or(policy.ReadTTL, defaultReadTTL)
 	policy.RepeatMessage = cmp.Or(policy.RepeatMessage, defaultMessages.ReadLoop.RepeatMessage)
+	policy.matches = cmp.Or(policy.matches, defaultMessages.ReadMatches)
 	policy.TotalMessage = cmp.Or(policy.TotalMessage, defaultMessages.ReadLoop.TotalMessage)
 	policy.Guidance = cmp.Or(policy.Guidance, defaultReadGuidance)
 	policy.StopReply = cmp.Or(policy.StopReply, defaultReadStop)
@@ -347,7 +349,7 @@ func (caller *callerReads) matchDetails(policy ReadLoopPolicy, tool string, span
 		"{tool}", tool,
 		"{ttl}", string(ttl),
 		"{times}", strings.Join(times, ", "),
-	).Replace(defaultMessages.ReadMatches)
+	).Replace(policy.matches)
 }
 
 func (window *readWindow) check(policy ReadLoopPolicy, call functionCall) string {

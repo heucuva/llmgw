@@ -176,7 +176,9 @@ with trusted clients, not publish the listener on all interfaces.
   On failure switch back, never run two instances against a live store.
   `bash deploy/smoke.sh /absolute/llmgw` exercises two starts, API status,
   termination and unchanged profile bytes on a disposable Linux host with
-  loopback port 18280 free.
+  loopback port 18280 free. The host and container checks share a
+  [smoke profile](../deploy/smoke-profile.sh) that does not start Ollama
+  or require installed models. They verify the gateway, not inference.
 - **Docker, Compose and Podman:** copy only the static Linux binary, a trusted
   PEM CA bundle as `ca-certificates.crt` and [Containerfile](../deploy/Containerfile)
   into a fresh build context. Build with `docker build -f Containerfile -t

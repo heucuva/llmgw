@@ -88,14 +88,98 @@ func TestResearchProviders(t *testing.T) {
 	}
 }
 
+func TestResearchPlanningAndCorroboration(t *testing.T) {
+	f := newMemoryFixture(t)
+	f.config.Prompts = ModelPrompts{ResearchSystem: "Report fixture.", ResearchPlanning: "Plan next."}
+	var plans, searches atomic.Int32
+	model := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		input, _ := io.ReadAll(req.Body)
+		if strings.Contains(string(input), "private document") || !strings.Contains(string(input), "Report fixture. Plan next.") {
+			t.Error("unexpected query planner prompt or private document disclosure")
+		}
+		plans.Add(1)
+		workflowReply(out, `{"query":"revenue 2026"}`)
+	}))
+	defer model.Close()
+	f.config.Model(DefaultName).BaseURL = model.URL
+	search := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		searches.Add(1)
+		out.Header().Set("Content-Type", "application/json")
+		switch req.URL.Query().Get("q") {
+		case "revenue":
+			io.WriteString(out, `{"results":[{"url":"https://example.org/first","content":"Revenue was 12."}]}`)
+		case "revenue 2026":
+			io.WriteString(out, `{"results":[{"url":"https://example.org/more","content":"Revenue was 12."},{"url":"https://example.net/annual","content":"Annual revenue reached 12."}]}`)
+		default:
+			t.Error("unexpected query")
+		}
+	}))
+	defer search.Close()
+	web := &WebResearchPolicy{
+		MaxResults: 3, Users: map[string]ResearchGrant{"alice": {Providers: []string{"local"}}},
+		Providers: map[string]SearchProvider{"local": {Kind: "searxng", Endpoint: search.URL + "/query", USDPerCall: new(0.01)}},
+		Reports: &ReportPolicy{MaxJobs: 2, MaxSources: 4, MaxBytes: 8192, ModelTokens: 128, MaxPlanningRounds: 1,
+			Retention: units.Duration(time.Hour), Timeout: units.Duration(10 * time.Second)},
+	}
+	f.config.Research = &ResearchPolicy{Web: web, MaxConcurrent: 1, ResponseBytes: 4096, TextBytes: 512, Timeout: units.Duration(5 * time.Second)}
+	f.config.ListenerAccess.Users["alice"] = append(f.config.ListenerAccess.Users["alice"], scopeResearchWeb, scopeResearchReport)
+	f.start()
+	run := func(in researchInput) reportView {
+		t.Helper()
+		raw, _ := f.request(f.alice, "POST", "/v1/research/start", string(planJSON(in)), "", 200)
+		var job reportView
+		if err := json.Unmarshal([]byte(raw), &job); err != nil {
+			t.Fatal(err)
+		}
+		for until := time.Now().Add(5 * time.Second); job.State == reportRunning && time.Now().Before(until); {
+			time.Sleep(10 * time.Millisecond)
+			raw, _ = f.request(f.alice, "POST", "/v1/research/get", string(planJSON(researchInput{ID: job.ID})), "", 200)
+			if err := json.Unmarshal([]byte(raw), &job); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return job
+	}
+
+	in := researchInput{Request: "copies", Question: "Compare revenue", Documents: []researchDocument{
+		{Title: "private document", Text: "Revenue was 12."}, {Title: "copy", Text: "Revenue was 12."},
+	}}
+	first := run(in)
+	if first.State != "partial" || first.Result == nil || len(first.Result.Findings) != 2 || !strings.Contains(string(planJSON(first.Result.Gaps)), "corroboration") {
+		t.Fatalf("duplicate sources: %s", planJSON(first))
+	}
+
+	in.Request, in.Provider, in.Query, in.PlanningRounds = "plan", "local", "revenue", 1
+	in.Documents = in.Documents[:1]
+	f.request(f.alice, "POST", "/v1/research/start", string(planJSON(in)), "", 403)
+	in.AllowRouting, in.PlanningRounds = true, 2
+	f.request(f.alice, "POST", "/v1/research/start", string(planJSON(in)), "", 400)
+	in.PlanningRounds = 1
+	job := run(in)
+	if job.State != "completed" || job.Result == nil || len(job.Result.Sources) != 4 || job.Result.Sources[2].URL != "https://example.net/annual" ||
+		len(job.Result.Usage) != 3 || job.Result.Usage[1].Provider != "gateway:planning" || job.Result.Usage[2].USD == nil ||
+		plans.Load() != 1 || searches.Load() != 2 {
+		t.Fatalf("planning: %s, plans=%d searches=%d", planJSON(job), plans.Load(), searches.Load())
+	}
+}
+
 func TestResearchReports(t *testing.T) {
 	f := newMemoryFixture(t)
+	f.config.Prompts = ModelPrompts{ResearchSystem: "Evidence fixture.", ResearchSynthesis: "Draft.", ResearchReview: "Verify."}
 	var generations atomic.Int32
 	model := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		input, _ := io.ReadAll(req.Body)
+		want := "Evidence fixture. Draft."
 		answer := `{"findings":[{"source":1,"quote":"Revenue was 12","claim":"12 reported"},{"source":2,"quote":"made up","claim":"unsupported"}]}`
 		if generations.Add(1) == 2 {
+			want = "Evidence fixture. Verify."
 			answer = `{"supported":[true],"gaps":[]}`
 		}
+
+		if !strings.Contains(string(input), want) {
+			t.Errorf("missing research instruction %q", want)
+		}
+
 		json.NewEncoder(out).Encode(map[string]any{"choices": []any{map[string]any{"finish_reason": "stop", "message": map[string]string{"content": answer}}}})
 	}))
 	defer model.Close()

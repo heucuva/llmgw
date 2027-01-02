@@ -132,7 +132,8 @@ function renderProgress(requests) {
   const outputLabels = {reasoning: 'Reasoning', response: 'Writing response', tool_call: 'Tool call'};
   let visible = 0;
   function matchesTask(task) {
-    return matches('progress-filter', [task.id, task.api, task.stage.replaceAll('_', ' '), outputLabels[task.output_kind], task.pool, task.phase, task.reason]) ||
+    return matches('progress-filter', [task.id, task.api, task.username, task.workflow, task.stage.replaceAll('_', ' '),
+      outputLabels[task.output_kind], task.pool, task.phase, task.reason]) ||
       (task.workers || []).some(matchesTask);
   }
   function addTask(label, task) {
@@ -158,7 +159,9 @@ function renderProgress(requests) {
       received = node('span', `${number(count)} B`);
       received.title = count ? `${bytes(count)} received from the model in this call` : 'Waiting for the first upstream byte';
     }
-    rows.push([label, stage, task.pool ? poolLink(task.pool) : '', details.join(' / '), received,
+    const user = task.id ? task.username || 'Unnamed' : '';
+    const workflow = task.id ? task.workflow || 'Pending' : '';
+    rows.push([label, user, workflow, stage, task.pool ? poolLink(task.pool) : '', details.join(' / '), received,
       task.elapsed_ms == null ? '' : elapsed(task.elapsed_ms)]);
     for (const [index, worker] of (task.workers || []).entries()) addTask(node('small', `Worker ${index + 1}`), worker);
   }

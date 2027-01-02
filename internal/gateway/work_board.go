@@ -326,7 +326,12 @@ func (config Config) workBinding(item *workItem) string {
 		source = p.Sources[item.Job.Trigger.Source]
 	}
 
-	return workDigest([]any{lane, config.Model(lane.Model), p.Webhooks[item.Webhook], source})
+	fields := []any{lane, config.Model(lane.Model), p.Webhooks[item.Webhook], source}
+	if prompt := config.Prompts.WorkContext; prompt != "" && prompt != defaultMessages.WorkContext {
+		fields = append(fields, prompt)
+	}
+
+	return workDigest(fields)
 }
 
 func (config Config) allowsWork(item *workItem) bool {

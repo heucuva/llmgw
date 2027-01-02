@@ -694,6 +694,22 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 		return
 	}
 
+	if skillPolicy != nil && skillPolicy.SuggestionSpace != "" && !isDaily && flight.skills == "" &&
+		(useSkills || req.Context().Value(webChatKey{}) != nil) {
+		names, err := handler.suggestSkills(req.Context(), entry, chat, turn.User, *skillPolicy)
+		if err != nil {
+			handler.workLog("skill suggestions unavailable; session answer unaffected")
+		} else if len(names) > 0 {
+			out.Header().Set("Content-Type", "application/json")
+			out.Header().Set("ETag", `"`+chat.Revision+`"`)
+			json.NewEncoder(out).Encode(struct {
+				sessionTurn
+				Names []string `json:"skill_suggestions"`
+			}{turn, names})
+			return
+		}
+	}
+
 	writeSessionTurn(out, chat.Revision, turn)
 }
 

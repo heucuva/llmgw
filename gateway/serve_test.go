@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -19,7 +20,17 @@ func TestEmbeddedService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	provider := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		t.Errorf("unexpected model request: %s %s", req.Method, req.URL.Path)
+		out.WriteHeader(http.StatusBadRequest)
+	}))
+	defer provider.Close()
+
 	config := engine.DefaultConfig()
+	for i := range config.Models {
+		config.Models[i].BaseURL = provider.URL + "/v1"
+	}
+
 	config.Listen = listener.Addr().String()
 	listener.Close()
 	path := filepath.Join(t.TempDir(), "config.json")

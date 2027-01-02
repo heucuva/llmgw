@@ -63,16 +63,7 @@ func validRole(role string) bool {
 func (plan *planState) coordinatorPrompt(policy planningPolicy) string {
 	labels := strings.NewReplacer("{roles}", strings.Join(plan.roles(), ", "), "{max_concurrent}", strconv.Itoa(plan.concurrency(policy)))
 	prompt := policy.Prompt + "\n" + labels.Replace(policy.TaskPrompt) + "\n" + policy.WorkflowLabel + ": " + plan.Workflow
-	available := make(map[string]string)
-	for _, tool := range plan.Tools {
-		if kind := policy.ClientTools[tool.Function.Name]; kind != "" {
-			available[tool.Function.Name] = kind
-		}
-	}
-
-	if len(available) != 0 {
-		prompt += "\n" + policy.ClientPrompt + "\n" + string(planJSON(available))
-	}
+	prompt += coordinationHint(policy.ClientPrompt, policy.ClientTools, plan.Tools, nil)
 
 	appendIDs := func(label string, parts []component) {
 		ids := make([]string, 0, len(parts))
@@ -90,6 +81,22 @@ func (plan *planState) coordinatorPrompt(policy planningPolicy) string {
 	appendIDs(policy.CompletedLabel, plan.Completed)
 	appendIDs(policy.OutstandingLabel, plan.Blocked)
 	return prompt
+}
+
+func coordinationHint(prompt string, kinds map[string]string, tools []planTool, selected []string) string {
+	available := make(map[string]string)
+	for _, tool := range tools {
+		name := tool.Function.Name
+		if kind := kinds[name]; kind != "" && (selected == nil || slices.Contains(selected, name)) {
+			available[name] = kind
+		}
+	}
+
+	if len(available) == 0 {
+		return ""
+	}
+
+	return "\n" + prompt + "\n" + string(planJSON(available))
 }
 
 func (gateway *router) reviewDraft(ctx context.Context, owner string, plan *planState, draft planTurn, activity requestLog) (int, error) {

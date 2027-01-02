@@ -10,4 +10,5 @@ type RecallPolicy struct {
 	AllowAttach    bool           `json:"allow_attach,omitempty"`
 	AllowActive    bool           `json:"allow_active,omitempty"`
 	EmbeddingSpace string         `json:"embedding_space,omitempty"`
+	IndexBytes     units.ByteSize `json:"index_bytes,omitempty"`
 }

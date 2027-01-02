@@ -44,6 +44,91 @@ func TestAdaptivePolicy(t *testing.T) {
 	}
 }
 
+func TestResponsesWorkflowRouting(t *testing.T) {
+	const job = "Complete the conversion of the sample project from C++ to Go."
+	var logs strings.Builder
+	handler, auth := adaptivePlannerHandler(t, ChatAPI, func(out http.ResponseWriter, req *http.Request) {
+		switch strings.Split(req.URL.Path, "/")[1] {
+		case "classify":
+			var input struct {
+				Format   json.RawMessage `json:"response_format"`
+				Messages []planTurn
+			}
+			if err := json.NewDecoder(req.Body).Decode(&input); err != nil {
+				t.Error(err)
+				return
+			}
+
+			last := turnText(input.Messages[len(input.Messages)-1])
+			if strings.Contains(string(input.Format), "workflow:agent") && last == job {
+				workflowReply(out, `{"workload":"workflow:agent"}`)
+			} else {
+				workflowReply(out, `{"workload":"simple"}`)
+			}
+
+		case "coordinator":
+			workflowReply(out, "planned")
+
+		case "small":
+			sendPlan(out, ResponsesAPI, false, textTurn("assistant", "ordinary"))
+
+		default:
+			t.Errorf("unexpected worker: %s", req.URL.Path)
+		}
+	}, func(config *Config) {
+		config.Router = WorkflowRouting{}
+		config.Planner.Mode = toolsMode
+		config.Planner.RequireFirstAction = new(false)
+		config.Model(DefaultName).ReasoningEfforts = []string{"low"}
+		config.Model("coordinator").ReasoningEfforts = []string{"low"}
+	})
+	handler.router.options.Logger = log.New(&logs, "", 0)
+	for _, test := range []struct {
+		prompt, text, workflow, reason string
+	}{
+		{job, `{"verbosity":"low"}`, agentWorkflow, ""},
+		{"<current_datetime>2027-01-02T10:32:29.123-08:00</current_datetime>\n\n" + job +
+			"\n\n\n\n<tagged_files>\n* sample.cpp (100 lines)\n</tagged_files>", `{"verbosity":"low"}`, agentWorkflow, ""},
+		{"What is C++?", `{"format":{"type":"text"},"verbosity":"medium"}`, chatWorkflow, ""},
+		{job, `{"format":{"type":"json_object"},"verbosity":"low"}`, directFlow, "text_format"},
+		{job, `{"unknown":"opaque-test"}`, directFlow, "text_options"},
+	} {
+		logs.Reset()
+		query := test.prompt
+		if !strings.HasPrefix(query, "<current_datetime>") {
+			query = "<context>sample</context><user_query>" + query + "</user_query>"
+		}
+
+		body := map[string]any{
+			"input": []any{
+				textTurn("user", "<system_reminder>Workspace documentation</system_reminder>"),
+				map[string]any{"role": "user", "content": []map[string]string{{"type": "input_text", "text": query}}},
+			},
+			"reasoning": map[string]string{"effort": "low"},
+			"text":      json.RawMessage(test.text),
+			"tools":     []map[string]string{{"type": "function", "name": "read_file"}},
+		}
+		out := workflowPost(handler, auth, ResponsesAPI, body, nil)
+		if out.Code != http.StatusOK || out.Header().Get(WorkflowHeader) != test.workflow {
+			t.Errorf("expected %s for %s, got %d %s: %s",
+				test.workflow,
+				test.text,
+				out.Code,
+				out.Header().Get(WorkflowHeader),
+				out.Body.String())
+		}
+
+		if test.reason != "" && !strings.Contains(logs.String(), "workflow_reason="+test.reason) ||
+			strings.Contains(logs.String(), test.prompt) || strings.Contains(logs.String(), job) || strings.Contains(logs.String(), "opaque-test") {
+			t.Errorf("missing routing reason or private input in route log: %s", logs.String())
+		}
+
+		if strings.Contains(logs.String(), "agent_input=wrapped") != (test.reason == "") {
+			t.Errorf("incorrect automatic workflow input diagnostic: %s", logs.String())
+		}
+	}
+}
+
 func TestAdaptiveRouting(t *testing.T) {
 	policy, err := (PlannerPolicy{Mode: adaptiveMode}).compile()
 	if err != nil {
@@ -70,11 +155,11 @@ func TestAdaptiveRouting(t *testing.T) {
 		}
 
 		task, _, err := inspectTask(ChatAPI, body)
-		if err != nil || policy.workflow(test.work, task, body, "") != test.want {
+		if err != nil || policy.workflow(test.work, ChatAPI, task, body, "") != test.want {
 			t.Fatalf("workflow for %s: wanted %s, err %v", test.body, test.want, err)
 		}
 
-		if test.want == directFlow && policy.workflow(test.work, task, body, parallelFlow) != directFlow {
+		if test.want == directFlow && policy.workflow(test.work, ChatAPI, task, body, parallelFlow) != directFlow {
 			t.Fatalf("route overrode direct-only request: %s", test.body)
 		}
 	}

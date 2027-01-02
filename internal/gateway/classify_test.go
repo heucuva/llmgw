@@ -46,8 +46,13 @@ func TestClassifierPlaceholders(t *testing.T) {
 		map[string]string{"type": "function_call_output", "output": ""},
 	})}
 	task, needs, err := rules.inspectTask(ResponsesAPI, body)
-	if err != nil || !needs.vision || task.user != defaultMediaPlaceholder || !slices.Equal(task.turns, []taskTurn{{"user", "continue"}, {"tool", "output"}}) {
+	if err != nil || !needs.vision || task.user != "continue" || !slices.Equal(task.turns, []taskTurn{{"user", "continue"}, {"tool", "output"}}) {
 		t.Fatalf("unexpected classifier placeholders: %+v, %v", task, err)
+	}
+
+	body["input"] = json.RawMessage(`[{"type":"function_call_output","output":""}]`)
+	if task, _, err := rules.inspectTask(ResponsesAPI, body); err != nil || task.user != "output" {
+		t.Fatal("lost configured placeholder for tool-only continuation", err)
 	}
 
 	if _, err := (ClassificationPolicy{ToolPlaceholder: " "}).rules(); err == nil {
@@ -199,6 +204,26 @@ func TestClassifierTask(t *testing.T) {
 		messages := defaultRules.Input(classifierString(t, input), ClassifierLimits{SampleRunes: maxSampleRunes})
 		if got := messages[len(messages)-1]["content"]; got != want {
 			t.Errorf("unexpected classifier input: %.80q", got)
+		}
+	}
+}
+
+func TestCopilotRequest(t *testing.T) {
+	const timestamp = "<current_datetime>2027-01-02T10:32:29.123-08:00</current_datetime>\n\n"
+	const files = "\n\n\n\n<tagged_files>\n* sample.go (14 lines)\n</tagged_files>"
+	const request = "Finish the migration.\n\nRun the tests."
+	for input, want := range map[string]string{
+		timestamp + request:                                       request,
+		timestamp + request + files:                               request,
+		strings.ReplaceAll(timestamp+request+files, "\n", "\r\n"): strings.ReplaceAll(request, "\n", "\r\n"),
+		timestamp + request + files + "\nMore instructions":       request + files + "\nMore instructions",
+		timestamp + request + "\n<code>example</code>":            request + "\n<code>example</code>",
+		request + files:                                           request + files,
+		timestamp + files:                                         timestamp + files,
+		"<current_datetime>sample</current_datetime>\n" + request: "<current_datetime>sample</current_datetime>\n" + request,
+	} {
+		if got := classifierString(t, input); got != want {
+			t.Errorf("classifier got %q, want %q", got, want)
 		}
 	}
 }

@@ -68,16 +68,13 @@ func promptReformat(prompt string) string {
 }
 
 type promptMessages struct {
-	QuotaMessage      string            `json:"quota_message"`
-	ProbePrompt       string            `json:"probe_prompt"`
-	ProbeToolPrompt   string            `json:"probe_tool_prompt"`
-	ProbeSchemaPrompt string            `json:"probe_schema_prompt"`
-	ReadMatches       string            `json:"read_matches"`
-	Router            WorkflowRouting   `json:"router"`
-	Classification    routing.Defaults  `json:"classification"`
-	Planner           PlannerPolicy     `json:"planner"`
-	Watchdog          ReasoningWatchdog `json:"reasoning_watchdog"`
-	ReadLoop          ReadLoopPolicy    `json:"read_loop"`
+	ModelPrompts
+	QuotaMessage   string            `json:"quota_message"`
+	Router         WorkflowRouting   `json:"router"`
+	Classification routing.Defaults  `json:"classification"`
+	Planner        PlannerPolicy     `json:"planner"`
+	Watchdog       ReasoningWatchdog `json:"reasoning_watchdog"`
+	ReadLoop       ReadLoopPolicy    `json:"read_loop"`
 }
 
 func loadMessages() promptMessages {

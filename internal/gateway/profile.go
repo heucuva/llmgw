@@ -95,6 +95,7 @@ func (config Config) fileSettings() any {
 	}
 
 	config.ReadLoop = config.ReadLoop.withDefaults()
+	config.Prompts = config.modelPrompts()
 	config.Watchdog = config.Watchdog.withDefaults()
 	config.Runtime = config.Runtime.WithDefaults()
 	config.Costs = config.Costs.withDefaults()

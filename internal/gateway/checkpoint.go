@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/heucuva/llmgw/internal/documents"
+	"github.com/heucuva/llmgw/internal/toolmenu"
 	"github.com/heucuva/llmgw/internal/units"
 )
 
@@ -41,6 +42,7 @@ type PlannerPolicy struct {
 	StreamUpstreamResponses *bool               `json:"stream_upstream_responses,omitempty"`
 	ChatInputFallback       *bool               `json:"chat_fallback_on_invalid_input,omitempty"`
 	ClientTools             map[string]string   `json:"client_tools,omitzero"`
+	ToolSelection           toolmenu.Policy     `json:"tool_selection,omitzero"`
 	ToolDescriptions        map[string]string   `json:"tool_descriptions,omitempty"`
 	ClientPrompt            string              `json:"client_prompt,omitempty"`
 	RoleRoutes              map[string]Workload `json:"role_routes,omitempty"`
@@ -89,6 +91,7 @@ type PlannerPolicy struct {
 
 func (policy PlannerPolicy) withDefaults() PlannerPolicy {
 	policy.Mode = cmp.Or(policy.Mode, toolsMode)
+	policy.ToolSelection = policy.ToolSelection.WithDefaults()
 	if policy.StreamProgress == nil {
 		policy.StreamProgress = new(false)
 	}
@@ -207,6 +210,10 @@ type checkpointReport struct {
 
 func (policy PlannerPolicy) compile() (planningPolicy, error) {
 	policy = policy.withDefaults()
+	if err := policy.ToolSelection.Validate(); err != nil {
+		return planningPolicy{}, fmt.Errorf("planner.tool_selection: %w", err)
+	}
+
 	for name, kind := range policy.ClientTools {
 		if strings.TrimSpace(name) != name || name == "" || strings.HasPrefix(name, "llmgw_") || kind != agentTool && kind != progressTool {
 			return planningPolicy{}, fmt.Errorf("invalid planner.client_tools entry %q: %q", name, kind)

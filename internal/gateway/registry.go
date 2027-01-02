@@ -315,7 +315,7 @@ func (gateway *router) selectWorkflow(req *http.Request, api string, body map[st
 		}
 
 		if catalogWorkflow(name) {
-			if !workflowTurn(task, body) {
+			if workflowBypassReason(api, task, body) != "" {
 				return unavailable
 			}
 
@@ -353,7 +353,7 @@ func (gateway *router) selectWorkflow(req *http.Request, api string, body map[st
 		if continuation {
 			return errors.New("workflow execution is disabled")
 		}
-		needs.direct = true
+		needs.direct, needs.directReason = true, "router_disabled"
 	}
 	if continuation || needs.direct || control.workflow != "" {
 		return nil
@@ -371,8 +371,8 @@ func (gateway *router) selectWorkflow(req *http.Request, api string, body map[st
 		return nil
 	}
 	if name == classifyRouting {
-		if !workflowTurn(task, body) {
-			needs.direct = true
+		if reason := workflowBypassReason(api, task, body); reason != "" {
+			needs.direct, needs.directReason = true, reason
 			needs.followReadFlow = true
 			return nil
 		}
@@ -388,7 +388,11 @@ func (gateway *router) selectWorkflow(req *http.Request, api string, body map[st
 
 	definition := registry.definitions[name]
 	if definition == nil {
-		needs.direct = true
+		needs.direct, needs.directReason = true, "workflow_unavailable"
+		if name == directFlow {
+			needs.directReason = "router_direct"
+		}
+
 		return nil
 	}
 	values, _ := req.Context().Value(workflowInputsKey{}).(map[string]string)
@@ -398,7 +402,7 @@ func (gateway *router) selectWorkflow(req *http.Request, api string, body map[st
 	}
 
 	control.pools = selection.pools
-	if console && selection.classify && registry.Default == classifyRouting && workflowTurn(task, body) {
+	if console && selection.classify && registry.Default == classifyRouting && workflowBypassReason(api, task, body) == "" {
 		choices, err := gateway.workflowChoices(entry, facts)
 		if err != nil {
 			return errors.New("workflow catalog unavailable")
@@ -415,11 +419,13 @@ func (gateway *router) selectWorkflow(req *http.Request, api string, body map[st
 		needs.classifierRoute = selection.classify
 		return nil
 	}
-	if gateway.workers.planner == nil || !supportsPlan(task, body) {
+	reason := planBypassReason(api, task, body)
+	if gateway.workers.planner == nil || reason != "" {
 		if len(requested) > 0 {
 			return errors.New("selected workflow requires a planner pool and a compatible fresh request")
 		}
-		needs.direct = true
+
+		needs.direct, needs.directReason = true, cmp.Or(reason, "planner_unavailable")
 		return nil
 	}
 	control.workflow = name

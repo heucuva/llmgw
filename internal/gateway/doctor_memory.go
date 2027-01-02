@@ -39,7 +39,7 @@ func (handler *Handler) doctorRecall(req *http.Request, entry apikey.Entry, agen
 		return nil, err
 	}
 
-	hits, err := handler.rankMemory(req.Context(), entry.Username, query, selection.Mode, candidates, true, agent)
+	hits, err := handler.rankMemory(req.Context(), entry, "", query, selection.Mode, candidates, true, agent)
 	if err != nil {
 		return nil, err
 	}
@@ -60,19 +60,19 @@ func (handler *Handler) attachDoctorNotes(req *http.Request, entry apikey.Entry,
 	}
 
 	// A saved turn may already carry an untrusted reference block.
-	_, question, found := strings.Cut(query, "\n\nUser request:\n")
+	prompts := handler.router.prompts
+	_, question, found := strings.Cut(query, prompts.requestSeparator())
 	if !found {
 		question = query
 	}
-	reference := memory.DoctorReference(userRequest(question))
+	reference := memory.DoctorReference(userRequest(question), prompts.DoctorNotes)
 	if reference == "" && len(hits) == 0 {
 		return nil
 	}
 
-	prefix := memoryPrompt("", hits)
+	prefix := prompts.memoryPrompt("", hits)
 	if reference != "" {
-		prefix = "llmgw product reference (general information, not this installation's settings):\n" +
-			reference + "\n\nUser request:\n" + prefix
+		prefix = prompts.context(prompts.DoctorContext, reference, prefix)
 	}
 
 	key := "messages"

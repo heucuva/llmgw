@@ -8,6 +8,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/heucuva/llmgw/internal/openai"
@@ -79,13 +80,46 @@ func (workers *pool) evaluateEscalation(ctx context.Context, classifier Endpoint
 }
 
 func userRequest(text string) string {
-	const open, close = "<userRequest>", "</userRequest>"
 	text = strings.TrimSpace(text)
-	if start := strings.LastIndex(text, open); start >= 0 && strings.HasSuffix(text, close) {
-		return strings.TrimSpace(text[start+len(open) : len(text)-len(close)])
+	if rest, ok := strings.CutPrefix(text, "<current_datetime>"); ok {
+		text = copilotRequest(text, rest)
+	}
+
+	for _, name := range []string{"userRequest", "user_query"} {
+		open, close := "<"+name+">", "</"+name+">"
+		if strings.HasSuffix(text, close) {
+			if start := strings.LastIndex(text, open); start >= 0 {
+				return strings.TrimSpace(text[start+len(open) : len(text)-len(close)])
+			}
+		}
 	}
 
 	return text
+}
+
+// Copilot Chat can send the request between a timestamp and a file list
+// instead of wrapping the request itself. Leave ordinary markup alone.
+func copilotRequest(original, rest string) string {
+	stamp, body, ok := strings.Cut(rest, "</current_datetime>")
+	if !ok || !(strings.HasPrefix(body, "\n") || strings.HasPrefix(body, "\r\n")) {
+		return original
+	}
+
+	if _, err := time.Parse(time.RFC3339, stamp); err != nil {
+		return original
+	}
+
+	if strings.HasSuffix(body, "</tagged_files>") {
+		if start := strings.LastIndex(body, "\n<tagged_files>"); start >= 0 {
+			body = body[:start]
+		}
+	}
+
+	if request := strings.TrimSpace(body); request != "" {
+		return request
+	}
+
+	return original
 }
 
 func (needs *requirements) scopedDigest(data []byte) [sha256.Size]byte {

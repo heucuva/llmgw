@@ -617,6 +617,10 @@ func TestSaveYAML(t *testing.T) {
 		"#   categories:",
 		"#     implementation:",
 		"#   prompt:",
+		"# prompts:",
+		"#   tool_call_correction:",
+		"#   doctor_notes:",
+		"#   workflow_examples:",
 		"#   retry_pool: standard",
 		"#   quota_status: 402",
 		"#   quota_message: The upstream model provider",
@@ -1037,6 +1041,56 @@ func TestFollowupWorkload(t *testing.T) {
 	}
 }
 
+func TestPromptProfiles(t *testing.T) {
+	config := DefaultConfig()
+	if strings.Contains(string(planJSON(config.fileSettings())), `"prompts":`) {
+		t.Fatal("compact profile materialized the prompt library")
+	}
+
+	config.Router.WorkflowPrompt = "Select {workflows}"
+	if len(config.modelPrompts().WorkflowExamples) != 0 {
+		t.Fatal("added built-in examples to an existing custom workflow prompt")
+	}
+
+	config.Router.WorkflowPrompt = ""
+	config.Prompts = ModelPrompts{
+		ToolCallCorrection: "Retry.\nOnly use \"visible\" functions.",
+		DoctorNotes:        map[string]string{"health": "Health fixture."},
+		WorkflowExamples:   []WorkflowExample{},
+	}
+	for _, ext := range []string{".yaml", ".json"} {
+		for _, explicit := range []bool{false, true} {
+			config.ExplicitDefaults = explicit
+			path := filepath.Join(t.TempDir(), "profile"+ext)
+			if err := config.Save(path); err != nil {
+				t.Fatal(err)
+			}
+
+			loaded, err := Load(path)
+			if err != nil || !reflect.DeepEqual(loaded.modelPrompts(), config.modelPrompts()) ||
+				loaded.Prompts.WorkflowExamples == nil || loaded.Prompts.DoctorNotes["health"] != "Health fixture." {
+				t.Fatalf("lost prompt overrides (%s, explicit=%v): %v", ext, explicit, err)
+			}
+		}
+	}
+
+	if config.modelPrompts().DoctorNotes["health"] == DefaultConfig().modelPrompts().DoctorNotes["health"] {
+		t.Fatal("doctor note override changed the shared defaults")
+	}
+
+	for _, invalid := range []ModelPrompts{
+		{ToolCallCorrection: "\t"}, {Decision: " "}, {ResearchReview: "\n"},
+		{ReadMatches: "{tool}"}, {HostedFlow: "{data} {outputs}"}, {WorkContext: "{goal} {data} {data}"},
+		{DoctorNotes: map[string]string{"unknown": "note"}}, {DoctorNotes: map[string]string{"overview": "  "}},
+		{WorkflowExamples: []WorkflowExample{{Task: "missing label"}}},
+	} {
+		config.Prompts = invalid
+		if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "prompts.") {
+			t.Errorf("unexpected validation for %+v: %v", invalid, err)
+		}
+	}
+}
+
 func TestExplicitProfile(t *testing.T) {
 	config := DefaultConfig()
 	config.ExplicitDefaults = true
@@ -1079,6 +1133,11 @@ func TestExplicitProfile(t *testing.T) {
 
 	if !loaded.ExplicitDefaults || loaded.Classification.RetryPool != "complex" || !reflect.DeepEqual(newPool(loaded).rules, defaultRules) {
 		t.Fatal("expanded profile changed classification settings")
+	}
+
+	if !reflect.DeepEqual(loaded.Prompts, config.modelPrompts()) ||
+		loaded.Planner.ToolSelection.ClassifierPrompt == "" || loaded.Planner.ToolSelection.DiscoveryPrompt == "" {
+		t.Fatal("expanded profile lost model prompts")
 	}
 
 	if loaded.Pool("standard").Defaults.cooldownLimit() != 4 || loaded.Pool(exceptionalPool).Defaults.cooldownLimit() != 1 {

@@ -117,6 +117,8 @@ func TestProfileReload(t *testing.T) {
 	<-done
 	<-drained
 	config.Model(DefaultName).Capacity = 3
+	config.Prompts.Decision = "Replacement decision."
+	config.Prompts.ReadMatches = "{tool}: {times} during {ttl}"
 	if err := config.Save(path); err != nil {
 		t.Fatal(err)
 	}
@@ -136,6 +138,10 @@ func TestProfileReload(t *testing.T) {
 	profiles.apply(t.Context(), nil)
 	if handler.router.workers.models[DefaultName].capacity != 3 || handler.Status().Failed != 1 || handler.Status().Change.State != "" {
 		t.Fatal("did not switch pools while retaining statistics")
+	}
+
+	if handler.router.prompts.Decision != config.Prompts.Decision || handler.router.readLoop.matches != config.Prompts.ReadMatches {
+		t.Fatal("drained reload retained stale prompts")
 	}
 
 	models := httptest.NewRecorder()

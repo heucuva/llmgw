@@ -2439,25 +2439,28 @@ func TestAuthenticatedCLI(t *testing.T) {
 	t.Setenv(tokenEnv, string(token))
 	checkAttached := func() {
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-		server := newRoot()
+		defer cancel()
+		ready := make(chan struct{})
+		application := &app{ready: func() { close(ready) }}
+		server := application.root()
 		server.SetArgs([]string{"--config", path, "serve", "--quiet"})
-		reader, writer := io.Pipe()
-		server.SetErr(writer)
+		server.SetErr(io.Discard)
 		done := make(chan error, 1)
-		go func() {
-			done <- server.ExecuteContext(ctx)
-			writer.Close()
-		}()
+		go func() { done <- server.ExecuteContext(ctx) }()
+		select {
+		case <-ready:
+		case err := <-done:
+			t.Fatalf("service exited before startup: %v", err)
+		case <-ctx.Done():
+			t.Fatalf("waiting for service startup: %v", ctx.Err())
+		}
+
 		defer func() {
 			cancel()
-			reader.Close()
 			if err := <-done; err != nil {
 				t.Error(err)
 			}
 		}()
-		if line, err := bufio.NewReader(reader).ReadString('\n'); err != nil || !strings.HasPrefix(line, "Serving ") {
-			t.Fatal("service did not start")
-		}
 
 		status := newRoot()
 		status.SetArgs([]string{"status", "--watch", "0s", "-c", path, "--api-key-env", tokenEnv, "--json"})

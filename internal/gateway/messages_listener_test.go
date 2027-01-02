@@ -286,6 +286,33 @@ func TestMessagesListenerRejectsUnsupported(t *testing.T) {
 	}
 }
 
+func TestMessagesAtomicToolStream(t *testing.T) {
+	const batch = `data: {"choices":[{"delta":{"content":"checking","tool_calls":[{"index":0,"id":"first","function":{"name":"read","arguments":"{}"}},{"index":1,"id":"second","function":{"name":"read","arguments":"{\"path\":1}"}}]},"finish_reason":"tool_calls"}]}`
+	const end = "\n\ndata: [DONE]\n\n"
+	for i, data := range []string{
+		batch + end, batch + "\n\n",
+		strings.Replace(batch, "second", "first", 1) + end,
+		strings.Replace(batch, `{\"path\":1}`, `[]`, 1) + end,
+		strings.Replace(batch, `{\"path\":1}`, `{`, 1) + end,
+		strings.Replace(batch, `"finish_reason":"tool_calls"`, `"finish_reason":"length"`, 1) + end,
+		strings.Replace(batch, `"finish_reason":"tool_calls"`, `"finish_reason":"content_filter"`, 1) + end,
+	} {
+		out := httptest.NewRecorder()
+		stream := listenerStream{out: out}
+		stream.read(strings.NewReader(data), 4096, 4096)
+		result := out.Body.String()
+		want := 0
+		if i == 0 {
+			want = 2
+		}
+
+		if strings.Count(result, `"type":"tool_use"`) != want || !strings.Contains(result, "checking") ||
+			strings.Contains(result, "event: error") != (i != 0) || strings.Contains(result, "event: message_stop") != (i == 0) {
+			t.Fatalf("batch %d: %s", i, result)
+		}
+	}
+}
+
 func TestMessagesListenerToolStream(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		if req.Header.Get("X-Api-Key") != "" || req.Header.Get("Authorization") != "" {

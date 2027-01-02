@@ -19,6 +19,7 @@ const (
 	JSON              = "json"
 	Deduplicate       = "deduplicate"
 	ToolExcerpts      = "tool_excerpts"
+	ToolArguments     = "tool_arguments"
 	AssistantExcerpts = "assistant_excerpts"
 
 	Compress   = "compress"
@@ -177,7 +178,7 @@ func (policy Policy) Validate() error {
 
 	for index, method := range policy.Methods {
 		switch method {
-		case JSON, Deduplicate, ToolExcerpts, AssistantExcerpts:
+		case JSON, Deduplicate, ToolExcerpts, AssistantExcerpts, ToolArguments:
 		default:
 			return fmt.Errorf("unknown planner.compaction method %q", method)
 		}

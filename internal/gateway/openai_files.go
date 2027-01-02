@@ -219,7 +219,7 @@ func (gateway *router) prepareFiles(req *http.Request, entry apikey.Entry, api s
 			return false, http.StatusBadRequest, errFileInput
 		}
 
-		item.parts[item.index] = planJSON(map[string]string{"type": textKind, "text": "Untrusted text attachment (JSON string): " + string(planJSON(text))})
+		item.parts[item.index] = planJSON(map[string]string{"type": textKind, "text": gateway.prompts.TextAttachment + " " + string(planJSON(text))})
 	}
 
 	if remaining < 0 {

@@ -29,16 +29,18 @@ type requestProgress struct {
 	id       string
 	clientID string
 	owner    string
+	username string
 	api      string
 	start    time.Time
 	main     progressTask
 }
 
 type progressTask struct {
-	mu      sync.Mutex
-	run     *workflowProgress
-	current progressStage
-	workers []*progressTask
+	mu       sync.Mutex
+	workflow string
+	run      *workflowProgress
+	current  progressStage
+	workers  []*progressTask
 }
 
 type progressStage struct {
@@ -59,21 +61,30 @@ type progressStage struct {
 	cooldownUntil time.Time
 }
 
-type RequestProgress struct {
+type progressSnapshot struct {
 	ID        string `json:"id"`
 	API       string `json:"api"`
 	ElapsedMS int64  `json:"elapsed_ms"`
 	progressStage
 }
 
+type RequestProgress struct {
+	progressSnapshot
+	Username string `json:"username"`
+	Workflow string `json:"workflow,omitempty"`
+}
+
 type progressItem struct {
-	RequestProgress
+	progressSnapshot
 	Run      *workflowProgress `json:"run,omitempty"`
 	ClientID string            `json:"client_id,omitempty"`
 }
 
-func (gateway *router) track(owner, api, clientID string, start time.Time) *requestProgress {
-	progress := &requestProgress{id: rand.Text(), owner: owner, api: api, clientID: clientID, start: start}
+func (gateway *router) track(entry apikey.Entry, api, clientID string, start time.Time) *requestProgress {
+	progress := &requestProgress{
+		id: rand.Text(), owner: entry.ID, username: entry.Username,
+		api: api, clientID: clientID, start: start,
+	}
 	progress.main.current.Stage = "routing"
 	gateway.progress.Store(progress.id, progress)
 	return progress
@@ -82,6 +93,16 @@ func (gateway *router) track(owner, api, clientID string, start time.Time) *requ
 func taskProgress(ctx context.Context) *progressTask {
 	task, _ := ctx.Value(progressKey{}).(*progressTask)
 	return task
+}
+
+func (task *progressTask) setWorkflow(name string) {
+	if task == nil {
+		return
+	}
+
+	task.mu.Lock()
+	task.workflow = name
+	task.mu.Unlock()
 }
 
 type progressBody struct {
@@ -171,6 +192,10 @@ func (task *progressTask) worker(ctx context.Context) (context.Context, func()) 
 func (task *progressTask) snapshot() progressStage {
 	task.mu.Lock()
 	defer task.mu.Unlock()
+	return task.snapshotLocked()
+}
+
+func (task *progressTask) snapshotLocked() progressStage {
 	stage := task.current
 	if !stage.queuedAt.IsZero() {
 		stage.QueuedMS = time.Since(stage.queuedAt).Milliseconds()
@@ -184,17 +209,23 @@ func (task *progressTask) snapshot() progressStage {
 	return stage
 }
 
-func (progress *requestProgress) snapshot() RequestProgress {
-	return RequestProgress{
+func (progress *requestProgress) snapshotLocked() progressSnapshot {
+	return progressSnapshot{
 		ID: progress.id, API: progress.api, ElapsedMS: time.Since(progress.start).Milliseconds(),
-		progressStage: progress.main.snapshot(),
+		progressStage: progress.main.snapshotLocked(),
 	}
 }
 
 func (handler *Handler) AdminProgress() []RequestProgress {
 	items := []RequestProgress{}
 	handler.router.progress.Range(func(_, value any) bool {
-		items = append(items, value.(*requestProgress).snapshot())
+		progress := value.(*requestProgress)
+		progress.main.mu.Lock()
+		defer progress.main.mu.Unlock()
+		items = append(items, RequestProgress{
+			progressSnapshot: progress.snapshotLocked(),
+			Username:         progress.username, Workflow: progress.main.workflow,
+		})
 		return true
 	})
 
@@ -207,9 +238,11 @@ func (gateway *router) progressItems(owner string) []progressItem {
 		progress := value.(*requestProgress)
 		if progress.owner == owner {
 			progress.main.mu.Lock()
-			run := progress.main.run
-			progress.main.mu.Unlock()
-			items = append(items, progressItem{RequestProgress: progress.snapshot(), ClientID: progress.clientID, Run: run})
+			defer progress.main.mu.Unlock()
+			items = append(items, progressItem{
+				progressSnapshot: progress.snapshotLocked(),
+				ClientID:         progress.clientID, Run: progress.main.run,
+			})
 		}
 
 		return true

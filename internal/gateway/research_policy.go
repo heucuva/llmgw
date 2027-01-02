@@ -71,7 +71,8 @@ func (c Config) validateWebResearch() error {
 
 	if r := p.Reports; r != nil && (c.Sessions == nil || r.MaxJobs < 1 || r.MaxSources < 1 || r.MaxSources > 64 ||
 		r.MaxFollow < 0 || r.MaxFollow > r.MaxSources || r.MaxBytes < c.Research.TextBytes || r.MaxBytes > c.Sessions.QuotaBytes || r.MaxBytes > maxRequestSize ||
-		r.Timeout <= 0 || r.Timeout > units.Duration(24*time.Hour) || r.Retention <= 0 || r.ModelTokens < 0 || r.ModelTokens > 65536) {
+		r.Timeout <= 0 || r.Timeout > units.Duration(24*time.Hour) || r.Retention <= 0 || r.ModelTokens < 0 || r.ModelTokens > 65536 ||
+		r.MaxPlanningRounds < 0 || r.MaxPlanningRounds > 8 || r.MaxPlanningRounds > 0 && r.ModelTokens == 0) {
 		return errors.New("research.web.reports requires sessions and bounded job, source, byte, retention, timeout and model limits")
 	}
 

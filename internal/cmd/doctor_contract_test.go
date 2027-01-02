@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/gateway"
+	"github.com/heucuva/llmgw/internal/toolmenu"
 	"github.com/heucuva/llmgw/internal/units"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -173,6 +175,162 @@ var doctorContracts = map[string]doctorContract{
 			check: "Workflow directory", status: "warn", detail: "Missing",
 		},
 	},
+}
+
+func init() {
+	for _, key := range strings.Fields(`tool_call_correction discovery_feedback read_matches decision skill_draft
+		research_system research_planning research_synthesis research_review hosted_flow work_context text_attachment
+		memory_context note_context skill_context workspace_context doctor_context user_request_label doctor_notes
+		workflow_examples.task workflow_examples.workload probe_prompt probe_tool_prompt probe_schema_prompt probe_embedding`) {
+		field, part, _ := strings.Cut(key, ".")
+		scenario := func(status, detail string) doctorScenario {
+			return doctorScenario{check: "Model prompts", status: status, detail: detail, prepare: func(t *testing.T, cfg *gateway.Config) []string {
+				cfg.Runtime.RequestBytes = 4096
+				text := "fixture"
+				if status == "warn" {
+					text = strings.Repeat("x", int(cfg.Runtime.RequestBytes))
+				}
+
+				var value any = text
+				switch field {
+				case "hosted_flow":
+					value = text + " {prompt} {data} {outputs}"
+				case "work_context":
+					value = text + " {data} {goal}"
+				case "read_matches":
+					value = text + " {tool} {ttl} {times}"
+				case "doctor_notes":
+					value = map[string]string{"overview": text}
+				case "workflow_examples":
+					example := map[string]string{"task": "test", "workload": "standard"}
+					example[part] = text
+					value = []map[string]string{example}
+				}
+
+				data, err := json.Marshal(map[string]any{field: value})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if err := json.Unmarshal(data, &cfg.Prompts); err != nil {
+					t.Fatal(err)
+				}
+
+				return []string{"--offline"}
+			}}
+		}
+		pair := doctorContract{positive: scenario("pass", "fit within"), negative: scenario("warn", "prompts."+field)}
+		doctorContracts["setting prompts."+key] = pair
+		if key == "tool_call_correction" {
+			doctorContracts["check Model prompts"] = pair
+			doctorContracts["setting prompts"] = pair
+		}
+		if field == "workflow_examples" {
+			doctorContracts["setting prompts.workflow_examples"] = pair
+		}
+	}
+
+	for key, label := range map[string]string{
+		"sessions.memory.recall.index_bytes":       "Memory vector index",
+		"sessions.skills.suggestion_space":         "Skill suggestions",
+		"research.web.reports.max_planning_rounds": "Research planning",
+	} {
+		scenario := func(status string) doctorScenario {
+			return doctorScenario{check: label, status: status, prepare: func(t *testing.T, cfg *gateway.Config) []string {
+				args := listenerGrantContract(false).positive.prepare(t, cfg)
+				cfg.ListenerAccess.Users["alice"] = append(cfg.ListenerAccess.Users["alice"], "research:web", "research:report", "embeddings", "skills:read", "skills:use")
+				dir := t.TempDir()
+				cfg.AssistantVault = &apikey.Config{Vault: filepath.Join(dir, "assistant"), UnlockFile: filepath.Join(dir, "unlock")}
+				cfg.Models = append(cfg.Models, gateway.Model{Name: "embedding", Target: gateway.Target{Model: "local", BaseURL: cfg.Models[0].BaseURL},
+					Capacity: 1, APIs: []string{gateway.EmbeddingsAPI}})
+				cfg.EmbeddingSpaces = map[string]gateway.EmbeddingSpace{"local": {MaxBatch: 4, Dimensions: 2, Replicas: []string{"embedding"}}}
+				cfg.Sessions = &gateway.SessionPolicy{
+					IdleTTL: units.Duration(time.Hour), QuotaBytes: 65536,
+					Memory: &gateway.MemoryPolicy{MaxNotes: 4, MaxBytes: 4096, Recall: &gateway.MemoryRecallPolicy{
+						MaxResults: 2, MaxBytes: 1024, EmbeddingSpace: "local", IndexBytes: 4096,
+					}},
+					Skills: &gateway.SkillPolicy{MaxSkills: 2, MaxVersions: 2, MaxBytes: 8192, ContextBytes: 4096, SuggestionSpace: "local"},
+				}
+				cfg.Research = &gateway.ResearchPolicy{MaxConcurrent: 1, ResponseBytes: 4096, TextBytes: 512, Timeout: units.Duration(time.Second),
+					Web: &gateway.WebResearchPolicy{MaxResults: 2, Users: map[string]gateway.ResearchGrant{"alice": {Public: true}},
+						Reports: &gateway.ReportPolicy{MaxJobs: 2, MaxSources: 3, MaxBytes: 8192, ModelTokens: 128, MaxPlanningRounds: 1,
+							Retention: units.Duration(time.Hour), Timeout: units.Duration(time.Minute)}}}
+				if status == "sugg" {
+					cfg.Sessions.Memory.Recall.IndexBytes = 32768
+					cfg.Sessions.Skills.MaxSkills = 8
+					cfg.Research.Web.Reports.MaxPlanningRounds = 3
+				}
+				if err := cfg.AssistantVault.InitAssistant(nil); err != nil {
+					t.Fatal(err)
+				}
+
+				store, err := cfg.AssistantVault.OpenAssistant(nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := cfg.Sessions.Initialize(store); err != nil {
+					t.Fatal(err)
+				}
+				return args
+			}}
+		}
+		pair := doctorContract{positive: scenario("pass"), negative: scenario("sugg")}
+		doctorContracts["setting "+key] = pair
+		doctorContracts["check "+label] = pair
+	}
+
+	scenario := func(fallback bool, status, detail string) doctorScenario {
+		return doctorScenario{
+			prepare: func(t *testing.T, cfg *gateway.Config) []string {
+				cfg.Planner.ToolSelection = toolmenu.Policy{
+					Enabled: new(true), MinTools: 3, MaxTools: 4, Recent: new(1), RetainBytes: 1024,
+					ClassifierMin: new(8), ClassifierTimeout: units.Duration(2 * time.Second),
+					ClassifierPrompt: "Choose from {families}", DiscoveryPrompt: "Find a tool",
+					DiscoveryRounds: new(0), Recovery: []string{}, NativeDiscovery: []string{"tool_search"},
+					Exclude: []string{"shell"},
+					Families: []toolmenu.Family{
+						{Name: "read", Tools: []string{"read_file"}, Keywords: []string{"inspect"}},
+						{Name: "edit", Tools: []string{"patch"}, Roles: []string{"implementation"}, Also: []string{"read"}},
+					},
+					Rules: []toolmenu.Rule{{
+						Stage: "worker", Workflow: "agent", Role: "review", Model: gateway.DefaultName,
+						Enabled: new(true), MaxTools: 2, MinTools: 1, Recent: new(0),
+						ClassifierMin: new(0), DiscoveryRounds: new(1), Always: []string{"read_file"},
+						Exclude: []string{"patch"}, Recovery: []string{"read_file"},
+					}},
+				}
+				if fallback {
+					cfg.Planner.ToolSelection.Always = []string{"read_file"}
+					cfg.Planner.ToolSelection.Recovery = []string{"search"}
+					cfg.Planner.ToolSelection.DiscoveryRounds = new(1)
+				}
+
+				return []string{"--offline"}
+			},
+			check: "Tool selection", status: status, detail: detail,
+		}
+	}
+	pair := doctorContract{
+		positive: scenario(true, "pass", "2 families, at most 4 client tools"),
+		negative: scenario(false, "sugg", "No fallback tools"),
+	}
+	doctorContracts["check Tool selection"] = pair
+	pinned := scenario(true, "sugg", "Pinned tools")
+	prepare := pinned.prepare
+	pinned.prepare = func(t *testing.T, cfg *gateway.Config) []string {
+		args := prepare(t, cfg)
+		cfg.Planner.ToolSelection.Rules[0].MaxTools = 1
+		return args
+	}
+	doctorContracts["setting planner.tool_selection.retain_bytes"] = doctorContract{positive: pair.positive, negative: pinned}
+	doctorContracts["setting planner.tool_selection"] = pair
+	for _, key := range strings.Fields(`enabled min_tools max_tools recent always exclude recovery native_discovery
+		discovery_rounds discovery_prompt classifier_min_tools classifier_timeout classifier_prompt
+		families families.name families.tools families.roles families.keywords families.also
+		rules rules.workflow rules.stage rules.role rules.model rules.enabled rules.min_tools rules.max_tools
+		rules.recent rules.classifier_min_tools rules.discovery_rounds rules.always rules.exclude rules.recovery`) {
+		doctorContracts["setting planner.tool_selection."+key] = pair
+	}
 }
 
 func (pair doctorContract) complete() bool {

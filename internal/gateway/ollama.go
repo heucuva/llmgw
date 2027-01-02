@@ -13,8 +13,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-
-	"github.com/heucuva/llmgw/internal/codec"
 )
 
 const OllamaChat = "ollama-chat"
@@ -42,9 +40,9 @@ func (worker Endpoint) validateOllama() error {
 		return errors.New("native Ollama requires a local model and no credentials")
 	}
 
-	if worker.NPU != nil || worker.IsClassifier() || worker.Vision || !worker.DisableChatTools ||
+	if worker.NPU != nil || worker.IsClassifier() || worker.Vision ||
 		!slices.Equal(worker.APIs, []string{ChatAPI}) || worker.ReasoningEffort != "" || len(worker.ReasoningEfforts) != 0 {
-		return errors.New("native Ollama requires text Chat only, disable_chat_tools and no reasoning overrides")
+		return errors.New("native Ollama requires Chat only, without vision or reasoning overrides")
 	}
 
 	return nil
@@ -53,6 +51,8 @@ func (worker Endpoint) validateOllama() error {
 type ollamaGeneration struct {
 	worker    Endpoint
 	streaming bool
+	tools     []planTool
+	serial    bool
 }
 
 func (generation *ollamaGeneration) payload(api string, data []byte) ([]byte, error) {
@@ -62,22 +62,13 @@ func (generation *ollamaGeneration) payload(api string, data []byte) ([]byte, er
 	}
 
 	var body map[string]json.RawMessage
-	if api != ChatAPI || json.Unmarshal(data, &body) != nil || !worker.nativeTextInput(api, body) {
+	if api != ChatAPI || json.Unmarshal(data, &body) != nil {
 		return nil, errOllamaInput
 	}
 
-	var turns []struct {
-		Role    string `json:"role"`
-		Content string `json:"content"`
-	}
-	if codec.Decode(body["messages"], &turns) != nil {
+	turns, ok := generation.messages(body)
+	if !ok || !worker.nativeTextInput(api, body) {
 		return nil, errOllamaInput
-	}
-
-	for _, turn := range turns {
-		if turn.Role == "developer" {
-			return nil, errOllamaInput
-		}
 	}
 
 	if raw := body["stream"]; raw != nil && json.Unmarshal(raw, &generation.streaming) != nil {
@@ -114,7 +105,12 @@ func (generation *ollamaGeneration) payload(api string, data []byte) ([]byte, er
 		options["stop"] = stops
 	}
 
-	return json.Marshal(map[string]any{"model": worker.Model, "messages": turns, "stream": generation.streaming, "options": options})
+	payload := map[string]any{"model": worker.Model, "messages": turns, "stream": generation.streaming, "options": options}
+	if len(generation.tools) != 0 {
+		payload["tools"] = generation.tools
+	}
+
+	return json.Marshal(payload)
 }
 
 type ollamaEvent struct {
@@ -133,7 +129,7 @@ type ollamaEvent struct {
 
 func (event ollamaEvent) accept(reply *messagesReply) bool {
 	if event.Error != nil || event.Done == nil || reply.Stop != "" || event.Message.Role != "assistant" ||
-		event.Message.Content == nil || len(event.Message.Calls) > 0 || len(event.Message.Images) > 0 {
+		event.Message.Content == nil && len(event.Message.Calls) == 0 || len(event.Message.Images) > 0 {
 		return false
 	}
 
@@ -184,12 +180,23 @@ func (generation *ollamaGeneration) response(response *http.Response) (*http.Res
 	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	var event ollamaEvent
 	reply := messagesReply{Model: generation.worker.Model, ID: "ollama_" + rand.Text()}
+	var batch ollamaBatch
 	if err != nil || int64(len(data)) > limit || json.Unmarshal(data, &event) != nil || !event.accept(&reply) ||
-		reply.Stop == "" || reply.Stop == "end_turn" && *event.Message.Content == "" {
+		reply.Stop == "" || len(event.Message.Calls) != 0 && reply.Stop != "end_turn" {
 		return nil, errOllamaReply
 	}
 
-	reply.Content = []messageBlock{{Type: "text", Text: *event.Message.Content}}
+	if !batch.add(event.Message.Calls) || !generation.finishBatch(batch, &reply) {
+		return nil, errInvalidBatch
+	}
+
+	if text := event.Message.Content; text != nil && *text != "" {
+		reply.Content = append([]messageBlock{{Type: "text", Text: *text}}, reply.Content...)
+	}
+	if reply.Stop == "end_turn" && len(reply.Content) == 0 {
+		return nil, errOllamaReply
+	}
+
 	result, err := reply.translated(ChatAPI, nil)
 	if err != nil {
 		return nil, errOllamaReply
@@ -205,21 +212,35 @@ func (generation *ollamaGeneration) readStream(source io.Reader, stream *message
 	scanner := bufio.NewScanner(input)
 	scanner.Buffer(nil, int(settings.EventBytes)+1)
 	stream.start(messagesReply{Model: generation.worker.Model, ID: "ollama_" + rand.Text()})
+	var batch ollamaBatch
 	for scanner.Scan() {
 		var event ollamaEvent
 		if input.N == 0 || len(scanner.Bytes()) > int(settings.EventBytes) || json.Unmarshal(scanner.Bytes(), &event) != nil || !event.accept(&stream.reply) {
 			return invalid
 		}
 
-		if text := *event.Message.Content; text != "" {
-			stream.chat(map[string]any{"content": text}, nil)
+		if len(event.Message.Calls) != 0 && len(generation.tools) == 0 || !batch.add(event.Message.Calls) {
+			return invalid
+		}
+
+		if text := event.Message.Content; text != nil && *text != "" {
+			stream.chat(map[string]any{"content": *text}, nil)
 			if stream.err != nil {
 				return invalid
 			}
 		}
 	}
 
-	if input.N == 0 || scanner.Err() != nil || stream.reply.Stop == "" || stream.reply.Stop == "end_turn" && !stream.opened || stream.complete() != nil {
+	if input.N == 0 || scanner.Err() != nil || !generation.finishBatch(batch, &stream.reply) || stream.reply.Stop == "end_turn" && !stream.opened {
+		return invalid
+	}
+
+	for index, call := range batch.calls {
+		delta := map[string]any{"index": index, "id": call.ID, "type": call.Type, "function": call.Function}
+		stream.chat(map[string]any{"tool_calls": []any{delta}}, nil)
+	}
+
+	if stream.err != nil || stream.complete() != nil {
 		return invalid
 	}
 

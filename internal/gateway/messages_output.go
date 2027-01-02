@@ -91,8 +91,13 @@ func (stream *listenerStream) read(reader io.Reader, limit, eventBytes int) {
 	var choice chatAssembly
 	parts := make(map[int][]string)
 	complete := false
+events:
 	for event, err := range sse.Read(input, &sse.ReadConfig{MaxEventSize: eventBytes}) {
 		if err != nil || input.N == 0 || stream.err != nil {
+			break
+		}
+
+		if event.Type == "error" {
 			break
 		}
 
@@ -106,7 +111,7 @@ func (stream *listenerStream) read(reader io.Reader, limit, eventBytes int) {
 			Choices []chatFragment
 			Error   *json.RawMessage
 		}
-		if json.Unmarshal([]byte(event.Data), &chunk) != nil || chunk.Error != nil || chunk.Groq.Error != "" || event.Type == "error" || len(chunk.Choices) > 1 {
+		if json.Unmarshal([]byte(event.Data), &chunk) != nil || chunk.Error != nil || chunk.Groq.Error != "" || len(chunk.Choices) > 1 {
 			break
 		}
 
@@ -128,7 +133,15 @@ func (stream *listenerStream) read(reader io.Reader, limit, eventBytes int) {
 			stream.text(fragment.Delta.Refusal)
 		}
 
+		indices := make(map[int]bool)
 		for _, call := range fragment.Delta.Calls {
+			part := choice.calls[call.Index]
+			if indices[call.Index] || call.Type != "" && call.Type != "function" ||
+				part != nil && part.call.ID != "" && call.ID != "" && part.call.ID != call.ID {
+				break events
+			}
+
+			indices[call.Index] = true
 			if call.Function.Arguments != "" {
 				parts[call.Index] = append(parts[call.Index], call.Function.Arguments)
 			}
@@ -141,22 +154,26 @@ func (stream *listenerStream) read(reader io.Reader, limit, eventBytes int) {
 		choice.finish = fragment.Finish
 	}
 
-	if complete {
-		for _, index := range slices.Sorted(maps.Keys(choice.calls)) {
-			call := choice.calls[index]
-			args := strings.TrimSpace(call.args.String())
-			if call.call.ID == "" || call.call.Function.Name == "" || !strings.HasPrefix(args, "{") || !json.Valid([]byte(args)) {
-				complete = false
-				break
-			}
-
-			stream.tool(call.call.ID, call.call.Function.Name, parts[index])
+	var calls []functionCall
+	for _, index := range slices.Sorted(maps.Keys(choice.calls)) {
+		if index != len(calls) {
+			complete = false
+			break
 		}
+
+		part := choice.calls[index]
+		call := part.call
+		call.Function.Arguments = part.args.String()
+		calls = append(calls, call)
 	}
 
-	if !complete || choice.finish == "tool_calls" && len(choice.calls) == 0 {
+	if !complete || !validCallBatch(calls, choice.finish) {
 		stream.emit("error", map[string]any{"error": map[string]string{"type": "api_error", "message": "interrupted or invalid worker stream"}})
 		return
+	}
+
+	for index, call := range calls {
+		stream.tool(call.ID, call.Function.Name, parts[index])
 	}
 
 	stream.finish(stream.metadata.stop(choice.finish, len(choice.calls) > 0), usage)

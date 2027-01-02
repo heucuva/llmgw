@@ -19,11 +19,12 @@ import (
 )
 
 type SkillPolicy struct {
-	Roots        []SkillRoot    `json:"roots,omitempty"`
-	MaxSkills    int            `json:"max_skills"`
-	MaxVersions  int            `json:"max_versions"`
-	MaxBytes     units.ByteSize `json:"max_bytes"`
-	ContextBytes units.ByteSize `json:"context_bytes"`
+	SuggestionSpace string         `json:"suggestion_space,omitempty"`
+	Roots           []SkillRoot    `json:"roots,omitempty"`
+	MaxSkills       int            `json:"max_skills"`
+	MaxVersions     int            `json:"max_versions"`
+	MaxBytes        units.ByteSize `json:"max_bytes"`
+	ContextBytes    units.ByteSize `json:"context_bytes"`
 }
 
 var skillSources = []string{"bundled", "managed", "personal", "workspace"}
@@ -86,11 +87,12 @@ type skillRule struct {
 }
 type skillView struct {
 	skillReference
-	Name      string            `json:"name"`
-	Source    string            `json:"source"`
-	Reason    string            `json:"skipped,omitempty"`
-	Text      string            `json:"text,omitempty"`
-	Resources map[string]string `json:"resources,omitempty"`
+	Name        string            `json:"name"`
+	Source      string            `json:"source"`
+	Reason      string            `json:"skipped,omitempty"`
+	Text        string            `json:"text,omitempty"`
+	Resources   map[string]string `json:"resources,omitempty"`
+	description string
 }
 
 func (index *sessionIndex) initSkills() error {
@@ -423,7 +425,7 @@ func (handler *Handler) serveSkills(out http.ResponseWriter, req *http.Request) 
 		}
 
 		data, status := handler.router.sessionGeneration(req.Context(), ChatAPI, model, map[string]json.RawMessage{
-			"messages": planJSON([]planTurn{textTurn("system", "Draft reusable skill instructions from the quoted conversation. No commands, secrets, or private details."), textTurn("user", prompt)}),
+			"messages": planJSON([]planTurn{textTurn("system", handler.router.prompts.SkillDraft), textTurn("user", prompt)}),
 		})
 		defer clear(data)
 		generated, status := sessionChatAnswer(data, status)

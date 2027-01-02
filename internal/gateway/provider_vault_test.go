@@ -252,6 +252,21 @@ func TestProviderOAuthProfile(t *testing.T) {
 	}
 }
 
+func TestProbePromptPrecedence(t *testing.T) {
+	prompts := ModelPrompts{ProbePrompt: "plain", ProbeToolPrompt: "call", ProbeSchemaPrompt: "object"}
+	for mode, want := range map[string]string{"": "plain", "stream": "plain", "tools": "call", "structured": "object"} {
+		probe := ModelProbe{OutputTokens: 16}
+		if got := probe.request(ResponsesAPI, mode, prompts); string(got["input"]) != string(planJSON(want)) {
+			t.Errorf("missing %s probe override", mode)
+		}
+
+		probe.Prompt = "one-off"
+		if got := probe.request(ChatAPI, mode, prompts); !strings.Contains(string(got["messages"]), `"one-off"`) {
+			t.Errorf("profile overrode explicit %s probe", mode)
+		}
+	}
+}
+
 func TestProviderProbe(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
@@ -311,6 +326,10 @@ func TestProviderProbe(t *testing.T) {
 
 			io.WriteString(out, result)
 		case "/embeddings":
+			if string(body["input"]) != `"embed fixture"` {
+				t.Error("embedding probe ignored profile prompt")
+			}
+
 			io.WriteString(out, `{"data":[{"index":0,"embedding":[1,2]}],"usage":{"prompt_tokens":1,"total_tokens":1}}`)
 		default:
 			t.Error("unexpected routing or retry")
@@ -318,6 +337,7 @@ func TestProviderProbe(t *testing.T) {
 	}))
 	defer server.Close()
 	config := unlockedOAuthFixture(t, server.URL)
+	config.Prompts.ProbeEmbedding = "embed fixture"
 	account := config.ProviderAccounts["team"]
 	account.OAuth, account.BaseURL = nil, server.URL
 	config.ProviderAccounts["team"] = account

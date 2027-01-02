@@ -275,6 +275,10 @@ func TestKnowledgeCorrectionsAndForget(t *testing.T) {
 func TestDoctorGatewayRecall(t *testing.T) {
 	f := newMemoryFixture(t)
 	f.options.Doctor = true
+	f.config.Prompts = ModelPrompts{
+		DoctorNotes:   map[string]string{"quickstart": "Fixture quickstart."},
+		DoctorContext: "Fixture product:", MemoryContext: "Fixture notes:", UserRequestLabel: "Fixture question:",
+	}
 	f.start()
 	const notes = "/v1/memory/notes"
 	f.request(f.alice, "POST", notes, `{"text":"llmgw personal-orchid","recall":true}`, "", 201)
@@ -314,7 +318,9 @@ func TestDoctorGatewayRecall(t *testing.T) {
 	const question = "tell me more about the llmgw."
 	send(other, question, 403, "once")
 	send(f.alice, question, 400, "once", "once")
-	if got := send(f.alice, question, 200, "once"); !strings.Contains(got, "personal-orchid") || !strings.Contains(got, "OpenAI-compatible gateway") {
+	if got := send(f.alice, question, 200, "once"); !strings.Contains(got, "personal-orchid") || !strings.Contains(got, "OpenAI-compatible gateway") ||
+		!strings.Contains(got, "Fixture quickstart.") || !strings.Contains(got, "Fixture product:") ||
+		!strings.Contains(got, "Fixture notes:") || !strings.Contains(got, "Fixture question:") {
 		t.Fatal("missing private or built-in references")
 	}
 
@@ -326,8 +332,54 @@ func TestDoctorGatewayRecall(t *testing.T) {
 		t.Fatal("unrelated question received product notes")
 	}
 
+	if got := send(other, "llmgw\n\nFixture question:\nWhat is a CPU?", 200); strings.Contains(got, "Fixture product:") {
+		t.Fatal("doctor selected product notes from context instead of the question")
+	}
+
 	f.request(f.alice, "PUT", memoryPausePath, `{"paused":true}`, "", 200)
 	send(f.alice, question, 409, "once")
+}
+
+func TestMemoryPersistentIndex(t *testing.T) {
+	f := newMemoryFixture(t)
+	f.config.Sessions.Memory.Recall.IndexBytes = 4096
+	stop := f.start()
+	const query = `{"mode":"vector","query":"length"}`
+	const note = `{"text":"distance in kilometers","recall":true}`
+	_, headers := f.request(f.alice, "POST", "/v1/memory/notes", note, "", 201)
+	f.request(f.alice, "POST", memoryRetrievePath, query, "", 200)
+	if !strings.Contains(f.drain(), "kilometers") {
+		t.Fatal("missing initial embedding")
+	}
+
+	stop()
+	defer f.start()()
+	hits, _ := f.request(f.alice, "POST", memoryRetrievePath, query, "", 200)
+	if payload := f.drain(); !strings.Contains(hits, "kilometers") || strings.Contains(payload, "kilometers") || !strings.Contains(payload, "length") {
+		t.Fatalf("expected query-only retrieval: %s %s", hits, payload)
+	}
+
+	f.request(f.bob, "POST", "/v1/memory/notes", note, "", 201)
+	f.request(f.bob, "POST", memoryRetrievePath, query, "", 200)
+	if !strings.Contains(f.drain(), "kilometers") {
+		t.Fatal("reused another owner's vector")
+	}
+
+	f.request(f.alice, "DELETE", headers.Get("Location"), "", headers.Get("ETag"), 204)
+	handler := f.server.Config.Handler.(*Handler)
+	if err := f.config.Sessions.access(handler.router.options.Assistant, func(index sessionIndex, _ time.Time) (bool, error) {
+		if len(index.Vectors) != 1 {
+			t.Fatalf("unexpected retained vectors: %d", len(index.Vectors))
+		}
+		for _, row := range index.Vectors {
+			if row.User != "bob" {
+				t.Fatal("retained a forgotten note")
+			}
+		}
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestMemoryActiveRecallAndCompaction(t *testing.T) {

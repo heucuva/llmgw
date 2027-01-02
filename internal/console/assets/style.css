@@ -173,8 +173,10 @@ dialog .section-title { margin-top: 0 }
 #progress-summary { flex: 1; min-width: 0 }
 #live-requests .scroll { max-height: max(320px, calc(100dvh - 230px)) }
 #live-requests th { position: sticky; top: 0 }
-#live-requests :is(th, td):nth-child(4) { text-align: left; white-space: normal; min-width: 170px }
-#live-requests :is(th, td):nth-child(5) { min-width: 118px }
+#live-requests :is(th, td):is(:nth-child(2), :nth-child(3)) { text-align: left; min-width: 90px; max-width: 190px; white-space: normal; overflow-wrap: anywhere }
+#live-requests :is(th, td):nth-child(4) { text-align: left }
+#live-requests :is(th, td):nth-child(6) { text-align: left; white-space: normal; min-width: 170px }
+#live-requests :is(th, td):nth-child(7) { min-width: 118px }
 #progress-rows td:nth-last-child(-n+2) { font-variant-numeric: tabular-nums }
 #progress-rows .mono { display: block; font-size: 12px; user-select: all }
 #progress-rows td:first-child > small { padding-left: 18px }
@@ -649,11 +651,14 @@ article strong { display: block; margin-bottom: 6px; color: var(--accent); font-
   }
   #live-requests #progress-rows td { min-width: 0; white-space: normal; overflow-wrap: anywhere; padding: 0; border: 0 }
   #progress-rows .empty { grid-column: 1 / -1 }
-  #progress-rows td:nth-child(6) { grid-area: 1 / 2 }
-  #progress-rows td:nth-child(5) { grid-area: 3 / 2 }
-  #progress-rows td:nth-child(5):not(:empty)::after { content: ' received'; color: var(--muted) }
-  #progress-rows td:nth-child(4) { grid-area: 3 / 1; color: var(--muted) }
-  #progress-rows td:nth-child(4):has(+ td:empty) { grid-column: 1 / -1 }
+  #progress-rows td:nth-child(8) { grid-area: 1 / 2 }
+  #progress-rows td:is(:nth-child(2), :nth-child(3)):empty { display: none }
+  #progress-rows td:nth-child(2)::before { content: 'User: '; color: var(--muted) }
+  #progress-rows td:nth-child(3)::before { content: 'Workflow: '; color: var(--muted) }
+  #progress-rows td:nth-child(7):not(:empty)::after { content: ' received'; color: var(--muted) }
+  #progress-rows td:nth-child(6) { text-align: left; color: var(--muted) }
+  #progress-rows td:nth-child(6):has(+ td:empty) { grid-column: 1 / -1 }
+  #progress-rows td:nth-child(7):empty { display: none }
   #progress-rows td:first-child > small { padding-left: 8px }
   .workflow-layout { grid-template-columns: minmax(0, 1fr); gap: 12px }
   #flow-info { border: 0; padding: 0 }

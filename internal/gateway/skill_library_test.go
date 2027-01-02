@@ -2,13 +2,18 @@ package gateway
 
 import (
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/heucuva/llmgw/extension"
+	"github.com/heucuva/llmgw/internal/units"
 )
 
 func skillFixture(t *testing.T) *memoryFixture {
@@ -21,8 +26,99 @@ func skillFixture(t *testing.T) *memoryFixture {
 	return f
 }
 
+func TestSkillSuggestions(t *testing.T) {
+	f := skillFixture(t)
+	f.config.Sessions.Skills.SuggestionSpace = "local"
+	data := []byte("---\nname: brief\ndescription: Write a brief\n---\nprivate-instruction")
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "brief"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "brief", skillFilename), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	f.config.Sessions.Skills.Roots = []SkillRoot{{
+		Source: "bundled", Directory: dir, Users: []string{"alice", "bob"},
+		Pins: map[string]SkillPin{"brief": {SHA256: extension.Digest(data)}},
+	}}
+	f.config.ListenerAccess.Users["bob"] = slices.DeleteFunc(f.config.ListenerAccess.Users["bob"], func(s string) bool { return s == scopeSkillUse })
+	f.config.ListenerAccess.Users["bob"] = append(f.config.ListenerAccess.Users["bob"], scopeChat, scopeSessionRead, scopeSessionWrite)
+	browser := httptest.NewUnstartedServer(nil)
+	defer browser.Close()
+	f.config.Sessions.WebChat = &WebChatPolicy{Listen: browser.Listener.Addr().String(), CodeTTL: units.Duration(time.Minute), GrantTTL: units.Duration(time.Hour), MaxCodes: 2, MaxGrants: 2}
+	f.config.ListenerAccess.Users["alice"] = append(f.config.ListenerAccess.Users["alice"], scopeWebChatLogin)
+	f.start()
+	browser.Config.Handler = f.server.Config.Handler.(*Handler).WebChat(http.NotFoundHandler())
+	browser.Start()
+	base, tag := createConversation(t, f, `{}`)
+	const input = `{"id":"one","user":"summarize this"}`
+	reply, saved := f.request(f.alice, "POST", base+"/turns", input, tag, 200)
+	if !strings.Contains(reply, `"skill_suggestions":["brief"]`) || strings.Contains(reply, "Write a brief") ||
+		strings.Contains(f.drain(), "private-instruction") {
+		t.Fatalf("expected a name-only recommendation: %s", reply)
+	}
+
+	history, _ := f.request(f.alice, "GET", base, "", "", 200)
+	if strings.Contains(history, "brief") {
+		t.Fatal("stored a suggestion as conversation history")
+	}
+
+	code, _ := f.request(f.alice, "POST", "/v1/webchat/code", "", "", 200)
+	var receipt struct{ Code string }
+	if err := json.Unmarshal([]byte(code), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	post := func(path, auth, body, revision string, status int) string {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), "POST", browser.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", browser.URL)
+		req.Header.Set("Authorization", auth)
+		if revision != "" {
+			req.Header.Set("If-Match", revision)
+		}
+
+		response, err := browser.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		data, err := io.ReadAll(response.Body)
+		if err != nil || response.StatusCode != status {
+			t.Fatalf("WebChat %s: %d %v", path, response.StatusCode, err)
+		}
+		return string(data)
+	}
+	var login struct{ Grant string }
+	if err := json.Unmarshal([]byte(post("/v1/login", "Code "+receipt.Code, "", "", 200)), &login); err != nil {
+		t.Fatal(err)
+	}
+	auth := "Bearer " + login.Grant
+	post(base+"/turns", auth, `{"id":"two","user":"write","skills":[{"id":"x","revision":"y"}],"allow_skill_routing":true}`, saved.Get("ETag"), 403)
+	web := post(base+"/turns", auth, `{"id":"two","user":"summarize"}`, saved.Get("ETag"), 200)
+	if !strings.Contains(web, `"skill_suggestions":["brief"]`) || strings.Contains(web, "private-instruction") ||
+		strings.Contains(web, "Write a brief") || strings.Contains(web, "bundled:") || strings.Contains(f.drain(), "private-instruction") {
+		t.Fatal("WebChat must show names only without routing skill content")
+	}
+
+	session, headers := f.request(f.bob, "POST", "/v1/sessions", `{}`, "", 201)
+	var chat conversation
+	if err := json.Unmarshal([]byte(session), &chat); err != nil {
+		t.Fatal(err)
+	}
+	reply, _ = f.request(f.bob, "POST", "/v1/sessions/"+chat.ID+"/turns", input, headers.Get("ETag"), 200)
+	if strings.Contains(reply, "skill_suggestions") || strings.Contains(f.drain(), "brief") {
+		t.Fatal("recommended a skill without use permission")
+	}
+}
+
 func TestSkillSelection(t *testing.T) {
 	f := skillFixture(t)
+	f.config.Prompts.SkillContext = "Fixture skill guidance:"
 	p := f.config.Sessions.Skills
 	agent := AgentProfile{Users: []string{"alice"}, Instructions: "help"}
 	f.config.Agents = map[string]AgentProfile{"lead": agent}
@@ -70,7 +166,7 @@ func TestSkillSelection(t *testing.T) {
 	selection := string(planJSON([]skillReference{in.skillReference}))
 	send(`{"id":"one","user":"manual","skills":`+selection+`}`, 403)
 	got := send(`{"id":"one","user":"manual","allow_skill_routing":true,"skills":`+selection+`}`, 200)
-	if !strings.Contains(got, "resource-canary") || !strings.Contains(got, "use-short-paragraphs") {
+	if !strings.Contains(got, "resource-canary") || !strings.Contains(got, "use-short-paragraphs") || !strings.Contains(got, "Fixture skill guidance:") {
 		t.Fatal("reviewed instructions missing")
 	}
 	in.Trigger, in.AllowRouting = "draft brief", true
@@ -143,6 +239,7 @@ func TestSkillLearning(t *testing.T) {
 
 func TestSkillLessonSelection(t *testing.T) {
 	f := skillFixture(t)
+	f.config.Prompts.SkillDraft = "Draft fixture lesson."
 	f.config.Sessions.Skills.MaxBytes = 128
 	f.config.Sessions.Skills.ContextBytes = 128
 	f.start()
@@ -180,7 +277,8 @@ func TestSkillLessonSelection(t *testing.T) {
 	result, _ := f.request(f.alice, "POST", "/v1/skills/generate", string(planJSON(in)), "", 200)
 	payload := f.drain()
 	first, last := strings.Index(payload, "first-example"), strings.Index(payload, "last-example")
-	if last < 0 || first <= last || strings.Contains(payload, "unselected") || !strings.Contains(result, ":last-,first:") {
+	if last < 0 || first <= last || strings.Contains(payload, "unselected") || !strings.Contains(result, ":last-,first:") ||
+		!strings.Contains(payload, "Draft fixture lesson.") {
 		t.Fatal("lesson or saved provenance did not preserve the exact ordered selection")
 	}
 }

@@ -343,6 +343,7 @@ func (s *session) policies() error {
 		{"cache", "Planner cache and storage", &config.PlannerCache},
 		{"read-loop", "Tool and read limits", &config.ReadLoop},
 		{"watchdog", "Reasoning watchdog", &config.Watchdog},
+		{"prompts", "Model prompt overrides, doctor product notes and workflow examples", &config.Prompts},
 	} {
 		if err := s.settings(section.id, section.title, section.target); err != nil {
 			return err

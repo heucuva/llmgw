@@ -25,19 +25,20 @@ type researchDocument struct {
 }
 
 type researchInput struct {
-	ID           string             `json:"id,omitempty"`
-	Request      string             `json:"request_id,omitempty"`
-	Question     string             `json:"question,omitempty"`
-	Query        string             `json:"query,omitempty"`
-	Provider     string             `json:"provider,omitempty"`
-	AllowNative  bool               `json:"allow_native,omitempty"`
-	URL          string             `json:"url,omitempty"`
-	URLs         []string           `json:"urls,omitempty"`
-	Sources      []string           `json:"sources,omitempty"`
-	Documents    []researchDocument `json:"documents,omitempty"`
-	Follow       int                `json:"follow,omitempty"`
-	Synthesize   bool               `json:"synthesize,omitempty"`
-	AllowRouting bool               `json:"allow_routing,omitempty"`
+	ID             string             `json:"id,omitempty"`
+	Request        string             `json:"request_id,omitempty"`
+	Question       string             `json:"question,omitempty"`
+	Query          string             `json:"query,omitempty"`
+	Provider       string             `json:"provider,omitempty"`
+	AllowNative    bool               `json:"allow_native,omitempty"`
+	URL            string             `json:"url,omitempty"`
+	URLs           []string           `json:"urls,omitempty"`
+	Sources        []string           `json:"sources,omitempty"`
+	Documents      []researchDocument `json:"documents,omitempty"`
+	Follow         int                `json:"follow,omitempty"`
+	PlanningRounds int                `json:"planning_rounds,omitempty"`
+	Synthesize     bool               `json:"synthesize,omitempty"`
+	AllowRouting   bool               `json:"allow_routing,omitempty"`
 }
 
 type reportView struct {
@@ -117,7 +118,11 @@ func (h *Handler) checkResearch(entry apikey.Entry, action string, in researchIn
 		return errWorkInput
 	}
 
-	if in.Synthesize && (!in.AllowRouting || !can(scopeChat) || r.ModelTokens == 0) {
+	if in.PlanningRounds < 0 || in.PlanningRounds > r.MaxPlanningRounds || in.PlanningRounds > 0 && in.Query == "" {
+		return errWorkInput
+	}
+
+	if (in.Synthesize || in.PlanningRounds > 0) && (!in.AllowRouting || !can(scopeChat) || r.ModelTokens == 0) {
 		return errWorkDenied
 	}
 	for _, doc := range in.Documents {

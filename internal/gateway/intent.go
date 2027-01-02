@@ -20,6 +20,7 @@ const workflowLabel = "workflow:"
 
 type workflowChoices struct {
 	prompt   string
+	examples []WorkflowExample
 	labels   map[string]string
 	personal personalCatalog
 	selected string
@@ -29,9 +30,10 @@ type workflowChoices struct {
 func (gateway *router) workflowChoices(entry apikey.Entry, facts workflowFacts) (*workflowChoices, error) {
 	registry := gateway.registry
 	choices := &workflowChoices{
-		prompt: registry.WorkflowPrompt,
-		labels: map[string]string{workflowLabel + listWorkflow: ""},
-		chat:   directFlow,
+		prompt:   registry.WorkflowPrompt,
+		examples: gateway.prompts.WorkflowExamples,
+		labels:   map[string]string{workflowLabel + listWorkflow: ""},
+		chat:     directFlow,
 	}
 	if gateway.activeWorkflow(chatWorkflow, facts) != nil {
 		choices.chat = chatWorkflow
@@ -39,6 +41,8 @@ func (gateway *router) workflowChoices(entry apikey.Entry, facts workflowFacts) 
 
 	if flow := gateway.activeWorkflow(agentWorkflow, facts); flow != nil {
 		choices.labels[workflowLabel+agentWorkflow] = flow.Description
+	} else if slices.Equal(choices.examples, defaultMessages.WorkflowExamples) {
+		choices.examples = nil
 	}
 
 	for _, name := range registry.Selectable {
@@ -72,6 +76,13 @@ func (choices *workflowChoices) decision(base routing.Prompt) routing.Prompt {
 	base.Messages = slices.Clone(base.Messages)
 	content := base.Messages[0]["content"] + "\n" + strings.ReplaceAll(choices.prompt, "{workflows}", string(planJSON(choices.labels)))
 	base.Messages[0] = map[string]string{"role": "system", "content": content}
+	// Workload-only examples label code changes by difficulty, not intent.
+	for _, example := range choices.examples {
+		if slices.Contains(labels, example.Workload) {
+			base.AddExample(example.Task, example.Workload)
+		}
+	}
+
 	return base
 }
 
@@ -79,8 +90,12 @@ func catalogWorkflow(name string) bool {
 	return name == listWorkflow || name == createWorkflow || strings.Contains(name, "/")
 }
 
-func workflowTurn(task taskInput, body map[string]json.RawMessage) bool {
-	return supportsPlan(task, body) && !hasToolEntries(body["functions"])
+func workflowBypassReason(api string, task taskInput, body map[string]json.RawMessage) string {
+	if hasToolEntries(body["functions"]) {
+		return "legacy_functions"
+	}
+
+	return planBypassReason(api, task, body)
 }
 
 func (gateway *router) listWorkflows(choices *workflowChoices, username string) string {
@@ -124,6 +139,7 @@ func (gateway *router) runCatalogWorkflow(ctx context.Context, entry apikey.Entr
 		choices.personal = current
 	}
 
+	taskProgress(ctx).setWorkflow(name)
 	activity.Header().Set(WorkflowHeader, name)
 	activity.Header().Set(RunIDHeader, rand.Text())
 	if name == listWorkflow {

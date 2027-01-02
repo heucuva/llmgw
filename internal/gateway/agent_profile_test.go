@@ -21,6 +21,7 @@ import (
 func TestAgentWorkspaceTurns(t *testing.T) {
 	f := newMemoryFixture(t)
 	config := &f.config
+	config.Prompts = ModelPrompts{NoteContext: "note-framing", WorkspaceContext: "project-framing", UserRequestLabel: "current-query"}
 	config.ListenerAccess.Users["alice"] = append(config.ListenerAccess.Users["alice"], scopeWorkspace)
 	config.AgentTemplates = map[string]AgentTemplate{"editor": {Version: 1, Instructions: "template-instruction"}}
 	config.AgentTeams = map[string]AgentTeam{"reviewers": {Guidance: "team-instruction"}}
@@ -100,7 +101,8 @@ func TestAgentWorkspaceTurns(t *testing.T) {
 
 	_, h := req(f.alice, "POST", red+"/turns", turn, tag, 200)
 	payload := f.drain()
-	for _, value := range []string{"red-reference", "red-guide", "private-choice", "red-identity", "red-voice", "red-start", "red-policy", "team-instruction", "template-instruction"} {
+	for _, value := range []string{"red-reference", "red-guide", "private-choice", "red-identity", "red-voice", "red-start", "red-policy",
+		"team-instruction", "template-instruction", "note-framing", "project-framing", "current-query"} {
 		if !strings.Contains(payload, value) {
 			t.Fatalf("missing %s", value)
 		}
@@ -118,7 +120,8 @@ func TestAgentWorkspaceTurns(t *testing.T) {
 
 	_, h = req(f.alice, "POST", red+"/turns", `{"id":"second","user":"another"}`, h.Get("ETag"), 200)
 	tag = h.Get("ETag")
-	if payload := f.drain(); strings.Contains(payload, "red-reference") || strings.Contains(payload, "red-guide") || strings.Contains(payload, "private-choice") {
+	if payload := f.drain(); strings.Contains(payload, "red-reference") || strings.Contains(payload, "red-guide") ||
+		strings.Contains(payload, "private-choice") || strings.Contains(payload, "current-query") {
 		t.Fatal("workspace or preferences persisted into another turn")
 	}
 

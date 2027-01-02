@@ -233,7 +233,9 @@ func TestDoctorRoutingAndPrivacy(t *testing.T) {
 	t.Setenv(env, doctorCanary)
 	var healthy doctorReport
 	healthy.routingAndPrivacy(cfg)
-	if healthy.Warnings+healthy.Failed != 0 || len(healthy.Checks) != 1 {
+	wantFinding(t, healthy, "Routing", "pass", "1 enabled")
+	wantFinding(t, healthy, "Model prompts", "pass", "fit within")
+	if healthy.Warnings+healthy.Failed != 0 || len(healthy.Checks) != 2 {
 		t.Fatal("disabled model or configured credentials caused warnings", healthy)
 	}
 
@@ -265,6 +267,7 @@ func TestDoctorRoutingAndPrivacy(t *testing.T) {
 
 func TestDoctorWorkflowIsolation(t *testing.T) {
 	cfg, path := doctorProfile(t)
+	cfg.Planner.ToolSelection.Enabled = new(false)
 	if err := cfg.Save(path); err != nil {
 		t.Fatal(err)
 	}
@@ -295,6 +298,7 @@ func TestDoctorWorkflowIsolation(t *testing.T) {
 	}
 
 	untrusted := doctorJSON(t, path, strings.NewReader(""), "--offline")
+	wantFinding(t, untrusted, "Tool selection", "pass", "Disabled by configuration")
 	if !slices.Equal(untrusted.Workflows, []string{workflow.Review}) || untrusted.Failed != 0 {
 		t.Fatal("project definitions loaded without trust")
 	}

@@ -336,6 +336,7 @@ func TestHostedFlowExpirationAndRecovery(t *testing.T) {
 
 func TestHostedFlowQuestionsAndModel(t *testing.T) {
 	f := newActionFixture(t)
+	f.config.Prompts.HostedFlow = "Fixture {prompt} with {data} expecting {outputs}"
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		data, _ := io.ReadAll(req.Body)
@@ -345,6 +346,10 @@ func TestHostedFlowQuestionsAndModel(t *testing.T) {
 		}
 
 		calls.Add(1)
+		if !strings.Contains(string(data), `Fixture Check with {\"value\":`) || !strings.Contains(string(data), `expecting {\"ok\":\"boolean\"}`) {
+			t.Error("flow prompt lost its arguments or output contract")
+		}
+
 		answer := `{"ok":true}`
 		if strings.Contains(string(data), "invalid-shape") {
 			answer = `{"ok":"yes"}`

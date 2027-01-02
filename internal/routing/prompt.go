@@ -10,7 +10,7 @@ type Prompt struct {
 	Messages []map[string]string
 }
 
-func (rules *Prompt) addExample(task, name string) {
+func (rules *Prompt) AddExample(task, name string) {
 	label, _ := json.Marshal(map[string]string{rules.Field: name})
 	rules.Messages = append(rules.Messages,
 		map[string]string{"role": "user", "content": task},

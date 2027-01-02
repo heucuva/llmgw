@@ -126,6 +126,11 @@ export function appendTurns(messages, current, rich) {
   for (const turn of current.turns || []) {
     const assistant = message('assistant', turn.assistant, current.agent);
     rich?.(assistant, turn.assistant);
+    if (turn.skill_suggestions?.length) {
+      const hint = document.createElement('small');
+      hint.textContent = `Suggested skills (not attached): ${turn.skill_suggestions.join(', ')}`;
+      assistant.append(hint);
+    }
     messages.append(message('user', turn.user), assistant);
   }
 }

@@ -386,7 +386,7 @@ func (handler *Handler) replace(next Config, services map[string]*npu.Service) e
 	api.workers = workers
 	api.registry = registry
 	api.planning = planning
-	api.readLoop = next.ReadLoop.withDefaults()
+	api.configurePrompts(next)
 	api.options.NPUs = services
 	api.options.Fingerprint = next.Fingerprint()
 	api.history = classificationHistory{capacity: workers.runtime.HistoryPrefixes}

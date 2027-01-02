@@ -141,6 +141,10 @@ func TestAnthropicPlanner(t *testing.T) {
 			switch req.URL.Path {
 			case "/coordinator/v1/messages":
 				data, _ := io.ReadAll(req.Body)
+				if api == ResponsesAPI && strings.Contains(string(data), "runSubagent") {
+					t.Error("coordinator advertised a filtered client tool")
+				}
+
 				if plans.Add(1) == 1 {
 					if !strings.Contains(string(data), `"name":"llmgw_delegate"`) {
 						t.Error("missing native delegate schema")
@@ -165,6 +169,12 @@ func TestAnthropicPlanner(t *testing.T) {
 			config.Model("coordinator").Protocol = AnthropicMessages
 			config.Model(DefaultName).Protocol = AnthropicMessages
 			config.Model(DefaultName).PlanningAPI = api
+			if api == ResponsesAPI {
+				config.Workflows = map[string]WorkflowDefinition{agentWorkflow: {
+					ClientDelegation: new(true), Steps: []WorkflowStep{{Name: "plan", Type: plannerPool}},
+				}}
+				config.Planner.ToolSelection.Exclude = []string{"runSubagent"}
+			}
 		})
 
 		out := workflowPost(handler, auth, ResponsesAPI, map[string]any{

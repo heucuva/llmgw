@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/heucuva/llmgw/internal/compaction"
@@ -34,6 +35,7 @@ type completionBudget struct {
 }
 
 type generationRequest struct {
+	offered    json.RawMessage
 	api        string
 	body       map[string]json.RawMessage
 	budget     completionBudget
@@ -109,6 +111,14 @@ func (gateway *router) preflight(ctx context.Context, selected *reservation, nee
 	for {
 		taskProgress(ctx).report(progressStage{Stage: "checking_input", Pool: selected.worker.Pool})
 		request := generationRequest{api: selected.facts.API, body: maps.Clone(body)}
+		projected := body
+		if needs.menu != nil {
+			needs.menu.project(ctx, gateway, selected, request.body, activity)
+			if history != nil {
+				projected = maps.Clone(request.body)
+			}
+		}
+
 		if history == nil && !needs.pinnedInput {
 			workflow := selected.workflow
 			if needs.followReadFlow {
@@ -119,11 +129,12 @@ func (gateway *router) preflight(ctx context.Context, selected *reservation, nee
 		}
 
 		selected.worker.messagesControls = needs.controls
+		request.offered = request.body["tools"]
 		status, err := request.prepare(ctx, selected.worker, needs.effort, history)
 		if !needs.pinnedInput && status == http.StatusRequestEntityTooLarge && ctx.Err() == nil {
 			policy := gateway.planning.Compaction.withDefaults()
 			canSummarize := !summaryTried && policy.allowsSource(selected.worker)
-			status, err = gateway.compactOverage(ctx, *selected, *needs, &request, body, history, policy, canSummarize, activity, err)
+			status, err = gateway.compactOverage(ctx, *selected, *needs, &request, projected, history, policy, canSummarize, activity, err)
 			summaryTried = summaryTried || canSummarize
 		} else if !needs.pinnedInput && err == nil && compaction.Policy(gateway.planning.Compaction).SupportsEarlyCompaction() {
 			request.compactEarly(ctx, selected.worker, compaction.Policy(gateway.planning.Compaction.withDefaults()), activity)
@@ -237,6 +248,19 @@ func (gateway *router) compactOverage(ctx context.Context, selected reservation,
 	}
 
 	worker := selected.worker
+	if worker.messagesCache == nil && (history == nil || len(history.Turns) == 0) && (history != nil || selected.workflow == chatWorkflow) &&
+		slices.Contains(policy.Methods, compaction.ToolArguments) {
+		candidate := maps.Clone(source)
+		if compaction.Policy(policy).CompactArguments(api, candidate) {
+			status, err := request.recheck(ctx, worker, needs.effort, api, maps.Clone(candidate), history)
+			if status != http.StatusRequestEntityTooLarge || ctx.Err() != nil {
+				return status, err
+			}
+
+			source = candidate
+		}
+	}
+
 	status, err := request.recount(ctx, worker, needs.effort, api, source, history, compaction.Policy(policy), activity, overage)
 	if status == http.StatusRequestEntityTooLarge && policy.Strategy == compaction.Adaptive && ctx.Err() == nil {
 		if sizes := compaction.RetainedBytes(request.api, request.body); sizes != "" {

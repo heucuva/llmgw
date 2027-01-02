@@ -14,7 +14,7 @@ cleanup() {
   rmdir "$root"
 }
 trap cleanup EXIT
-"$binary" --config "$profile" setup --non-interactive --listen 127.0.0.1:18280
+bash "$(dirname "$0")/smoke-profile.sh" "$binary" "$profile"
 "$binary" service check "$profile"
 original=$(sha256sum "$profile")
 for start in 1 2; do

@@ -184,6 +184,11 @@ separate from the [local administrative runner](workflows.md). See the
 agent and a tool-free summary pipeline. The [Chat tier selector](planning.md#workflow-pools-and-inputs)
 is built in and uses the profile's pool memberships.
 
+Use [`planner.tool_selection`](planning.md#workflow-tool-selection) to
+control which client functions named chat, coordinators and delegated workers
+see. The default filters large menus. Set `enabled: false` to restore the
+previous behavior. This does not change the workflow router or grant tools.
+
 The top-level `read_loop` supplies defaults. To change a limit for one
 listener workflow, add `read_loop` alongside `steps` in its existing
 definition, for example `read_loop: {max_identical: 10, read_ttl: 2m}`.
@@ -194,6 +199,62 @@ overrides and how the gateway counts reads across workers and runs.
 > not preserve handwritten comments. Guided replacement verifies a sibling
 > `.pre-setup-*.bak` first. Back up custom profiles before scripted changes.
 > `serve` and `cli` read the profile without rewriting it.
+
+## Model prompts
+
+Override individual gateway instructions in the top-level `prompts` section.
+No profile migration is needed. For example:
+
+```yaml
+prompts:
+  tool_call_correction: >-
+    No calls ran. Retry with only the offered functions, unique IDs and
+    arguments matching their JSON schemas. If blocked, explain what is missing.
+  discovery_feedback: 'Use only the newly offered tools. Do not guess names.'
+  doctor_notes:
+    quickstart: 'Run llmgw setup, then llmgw serve. Use llmgw doctor to check the profile.'
+  workflow_examples:
+    - {task: "Explain the test failure.", workload: standard}
+    - {task: "Fix the failing tests.", workload: "workflow:agent"}
+```
+
+Use `setup --explicit-defaults --output PATH` with a new path to inspect the
+effective text as annotated YAML or expanded JSON. Omitted strings use the
+[embedded messages](../internal/gateway/prompts/messages.yaml). Empty strings
+also select the default; whitespace-only wording is invalid. Apply changes
+through a reviewed, drained profile reload or restart. Doctor identifies an
+individual fragment that reaches `runtime.request_bytes` without displaying
+its contents. Combined messages and tools still need to fit the model budget.
+
+| Keys under `prompts` | Use |
+| --- | --- |
+| `tool_call_correction`, `discovery_feedback` | Private invalid-call retry and private tool-search result. |
+| `research_system`, `research_planning`, `research_synthesis`, `research_review` | Common system instruction followed by the applicable report stage. Preserve the expected JSON response shapes. |
+| `decision`, `skill_draft` | Structured decisions and skill generation from quoted conversation turns. |
+| `memory_context`, `note_context`, `skill_context`, `workspace_context`, `doctor_context` | Headers for transient references. `user_request_label` separates each reference from the request. |
+| `text_attachment` | Label preceding a JSON-quoted text file. |
+| `doctor_notes` | Override individual topics: `overview`, `quickstart`, `doctor`, `health`, `memory`, `webchat`, `access`, `routing`. Use general, non-sensitive product information only. |
+| `workflow_examples` | Ordered classifier examples. Labels unavailable for a request are skipped. `[]` disables workflow examples, not ordinary workload examples. |
+| `probe_prompt`, `probe_tool_prompt`, `probe_schema_prompt`, `probe_embedding` | Plain/streaming, tool, structured and embedding probes. An explicit `--probe-prompt` takes precedence. |
+| `hosted_flow` | Model-step template. Include `{prompt}`, `{data}` and `{outputs}` exactly once each. |
+| `work_context` | Background event and dependency template. Include `{data}` and `{goal}` exactly once each. |
+| `read_matches` | Repeated-read details. Include `{tool}`, `{ttl}` and `{times}` exactly once each. |
+
+Templates substitute their listed fields once, without interpreting braces
+inside inserted data. Changing `hosted_flow` or `work_context` changes the
+binding for previously reviewed runs or work. Recheck outstanding work before
+changing these templates. Prompt wording never grants permissions, bypasses
+consent, or replaces schema, citation or tool validation.
+
+Existing settings stay under their original keys, including `classification`,
+`router.workflow_prompt`, workflow steps, `planner`, `read_loop` and
+`reasoning_watchdog`. Without an explicit `workflow_examples` list, the
+calibrated examples are used only with the shipped workflow prompt and an
+available agent workflow. A custom workflow prompt can opt in by supplying a list.
+The tool-family selector and discovery **description** still use
+`planner.tool_selection.classifier_prompt` (include `{families}`) and
+`planner.tool_selection.discovery_prompt`, with
+[embedded defaults](../internal/toolmenu/prompts/).
 
 ## Guided setup
 
@@ -262,7 +323,7 @@ selection.
 - **Full** also offers classifier settings, model capabilities, loopback
   listener, workspace, listener and admin credentials, web console, budgets
   and CLI API. Advanced JSON or YAML prompts cover workflow definitions, routing,
-  runtime, planner/cache, tool policies and pool overrides. Initialize new
+  runtime, planner/cache, model prompts, tool policies and pool overrides. Initialize new
   administration vaults from the CLI.
 
 Full setup suggests the current working directory as the workflow project.
@@ -364,7 +425,13 @@ maps the output limit to `options.num_predict` and accepts `temperature`,
 `top_p` and stop sequences. It translates JSON and newline-delimited
 streaming replies to Chat JSON and SSE, including `prompt_eval_count` and
 `eval_count` when reported. Separate thinking fields stay out of the answer.
-No tools, media, Responses or arbitrary Ollama options are supported.
+The preset is text-only. Set `disable_chat_tools: false` on a tool-capable
+native model to translate Chat function schemas, assistant calls and matching
+tool results. Use automatic selection or `tool_choice: none`, not forced
+choices. Native calls require object arguments and a successful `stop`;
+llmgw assigns IDs when absent and validates the entire batch before emitting
+any calls. Return results using those IDs. The client still executes the tools.
+No media, Responses or arbitrary Ollama options are supported.
 Use a local `token_counter` if you configure a context limit.
 
 ### Hosted Chat presets
@@ -1331,6 +1398,11 @@ is 1-64; `max_follow` cannot exceed it. `max_bytes` bounds input and
 collected text and must fit the encrypted quota, which also holds metadata,
 findings and other sessions. Report timeout is at most 24h. `model_tokens`
 is the per-pass output limit (0 disables synthesis, maximum 65536).
+`max_planning_rounds` defaults to 0. Set it to 1-8 with positive `model_tokens`
+to permit [additional model-planned searches](clients.md#registered-research-pages).
+Each round can incur an extra model generation and provider search. A client
+must request the rounds explicitly; source, follow-up, byte and time limits
+are shared across the entire report.
 All requests and jobs share `max_concurrent`. Restart to apply changes.
 
 ### Managed WASI tools

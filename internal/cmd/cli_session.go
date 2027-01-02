@@ -67,9 +67,10 @@ type cliSession struct {
 }
 
 type cliTurn struct {
-	ID        string
-	User      string
-	Assistant string
+	Suggestions []string `json:"skill_suggestions,omitempty"`
+	ID          string
+	User        string
+	Assistant   string
 }
 
 type cliDraft struct {
@@ -302,7 +303,13 @@ func (chat *conversation) sendSessionTurn(ctx context.Context, prompt, draftRevi
 	}
 
 	chat.history = append(chat.history, message{Role: "user", Content: cleanText(prompt)})
-	return chat.showAnswer(ctx, turn.Assistant, false)
+	if err := chat.showAnswer(ctx, turn.Assistant, false); err != nil {
+		return err
+	}
+	if len(turn.Suggestions) != 0 {
+		fmt.Fprintln(chat.status, "Suggested skills (not attached):", cleanText(strings.Join(turn.Suggestions, ", ")))
+	}
+	return nil
 }
 
 func (chat *conversation) editDraft(ctx context.Context, method, text string) error {

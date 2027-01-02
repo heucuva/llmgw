@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -252,6 +253,7 @@ type router struct {
 	session     string
 	workers     *pool
 	planning    planningPolicy
+	prompts     ModelPrompts
 	readLoop    ReadLoopPolicy
 	documents   *documents.Cache
 	working     sync.Map
@@ -416,7 +418,7 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 		return nil, err
 	}
 	api.planning, _ = config.Planner.compile()
-	api.readLoop = config.ReadLoop.withDefaults()
+	api.configurePrompts(config)
 	api.history.capacity = api.workers.runtime.HistoryPrefixes
 	mux := http.NewServeMux()
 	handler := &Handler{Handler: mux, router: api, config: config.WithPools()}
@@ -977,7 +979,7 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 	if files {
 		needs.targetPool, needs.files = gateway.files.Pool, gateway.files
 		if errors.Is(err, errMissingUser) && needs.messages.document {
-			task.user, err = defaultMediaPlaceholder, nil
+			task.user, err = gateway.workers.rules.MediaPlaceholder, nil
 		}
 	}
 
@@ -1012,7 +1014,7 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 			return
 		}
 
-		progress := gateway.track(entry.ID, api, req.Header.Get(ProgressIDHeader), activity.start)
+		progress := gateway.track(entry, api, req.Header.Get(ProgressIDHeader), activity.start)
 		defer gateway.progress.Delete(progress.id)
 		ctx = context.WithValue(ctx, progressKey{}, &progress.main)
 	}
@@ -1041,11 +1043,29 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	needs.direct = !canRun || req.Header.Get(RunHeader) == directFlow
+	switch {
+	case namedAgent:
+		needs.directReason = "named_agent"
+	case namedPurpose:
+		needs.directReason = "purpose"
+	case files:
+		needs.directReason = "file_input"
+	case !canRun:
+		needs.directReason = "workflow_permission"
+	case req.Header.Get(RunHeader) == directFlow:
+		needs.directReason = "direct_requested"
+	}
+
+	needs.direct = needs.directReason != ""
 	if err := gateway.selectWorkflow(req, api, body, task, &needs, &control); err != nil {
 		writeError(out, http.StatusBadRequest, err.Error())
 		return
 	}
+
+	if needs.direct {
+		taskProgress(ctx).setWorkflow(cmp.Or(needs.workflow, directFlow))
+	}
+
 	planRequest := control.workflow != "" || gateway.workers.planner != nil && needs.choices == nil && !needs.direct && (control.resumeID != "" ||
 		(gateway.planning.Mode == toolsMode && planningRequest(api, body)) ||
 		(gateway.planning.Mode == adaptiveMode && pendingHandoff(api, body)))
@@ -1207,6 +1227,16 @@ func (gateway *router) route(out http.ResponseWriter, req *http.Request) {
 
 		sendPlan(out, api, string(body["stream"]) == "true", turn)
 		return
+	}
+
+	if selected.workflow == chatWorkflow && body["tools"] != nil {
+		turns, turnErr := plannerTurns(api, body)
+		if turnErr != nil && activity.logger != nil {
+			activity.printf("#%d tool_selection history=unavailable fallback=latest", activity.id)
+		}
+
+		needs.menu = newToolWindow("chat", selected.workflow, "", turns)
+		needs.menu.task = userRequest(task.user)
 	}
 
 	attempt := 1
@@ -1381,8 +1411,18 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 
 	history := gateway.historyFor(needs.identity)
 	classifierInput := history.prepare(api, task)
-	if !activity.component && !needs.direct {
+	var agentInput string
+	if !activity.component && !needs.direct && needs.choices != nil {
 		classifierInput.choices = needs.choices
+		agentInput = "unavailable"
+		// VS Code may send workspace context as separate, earlier user turns.
+		if _, agent := needs.choices.labels[workflowLabel+agentWorkflow]; agent {
+			classifierInput.text = task.turns[len(task.turns)-1].text
+			agentInput = "latest"
+			if classifierInput.text != strings.TrimSpace(task.user) {
+				agentInput = "wrapped"
+			}
+		}
 	}
 
 	needs.match = classifierInput.match
@@ -1485,6 +1525,7 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 	classify := err == nil && work == ""
 	if classify {
 		activity.classifyInput = classifierInput.mode
+		activity.agentInput = agentInput
 		workload := func() error {
 			result, err := gateway.workers.classify(ctx, classifier, classifierInput, facts, activity)
 			work = result
@@ -1596,7 +1637,7 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 			preference.Workflow = needs.choices.chat
 		}
 
-		workflow = gateway.planning.workflow(work, task, body, preference.Workflow)
+		workflow = gateway.planning.workflow(work, api, task, body, preference.Workflow)
 		var definition *compiledWorkflow
 		if gateway.registry != nil {
 			if gateway.registry.disabled[workflow] || gateway.workers.planner == nil && gateway.registry.definitions[workflow] == nil {
@@ -1659,6 +1700,10 @@ func (gateway *router) assign(ctx context.Context, api string, body map[string]j
 
 func (gateway *router) reserveAnswer(ctx context.Context, body map[string]json.RawMessage, needs *requirements, activity *requestLog, selected reservation, classification time.Duration) (reservation, int, error) {
 	activity.stage = "route"
+	if !activity.component {
+		taskProgress(ctx).setWorkflow(cmp.Or(selected.workflow, directFlow))
+	}
+
 	queueFacts := selected.facts
 	queueFacts.API = selected.queueAPI
 	worker, release, err := gateway.workers.acquireWorker(ctx, selected.work, selected.facts.API, queueFacts, *needs)

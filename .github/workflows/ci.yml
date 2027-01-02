@@ -95,7 +95,7 @@ jobs:
           cp deploy/Containerfile /etc/ssl/certs/ca-certificates.crt "$RUNNER_TEMP/image"
           cp "$RUNNER_TEMP/llmgw" "$RUNNER_TEMP/image/"
           mkdir "$RUNNER_TEMP/profile"
-          "$RUNNER_TEMP/llmgw" --config "$RUNNER_TEMP/profile/config.yaml" setup --non-interactive --listen 127.0.0.1:18280
+          bash deploy/smoke-profile.sh "$RUNNER_TEMP/llmgw" "$RUNNER_TEMP/profile/config.yaml"
           chmod 755 "$RUNNER_TEMP/profile"
           chmod 644 "$RUNNER_TEMP/profile/config.yaml"
       - name: Docker, Compose and Podman smoke

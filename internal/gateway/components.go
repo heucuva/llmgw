@@ -161,10 +161,13 @@ func (plan *planState) accepts(call functionCall) bool {
 		return false
 	}
 
-	return slices.ContainsFunc(plan.Tools, func(tool planTool) bool { return tool.Function.Name == call.Function.Name })
+	return slices.ContainsFunc(plan.Tools, func(tool planTool) bool {
+		return tool.Function.Name == call.Function.Name && tool.Function.acceptsArguments(call.Function.Arguments)
+	})
 }
 
 func (gateway *router) complete(ctx context.Context, selected *reservation, body map[string]json.RawMessage, needs *requirements, history *responseHistory, activity *requestLog) (planTurn, int, error) {
+	corrections := 0
 	for {
 		request, status, err := gateway.preflight(ctx, selected, needs, body, history, activity)
 		if err != nil {
@@ -187,6 +190,44 @@ func (gateway *router) complete(ctx context.Context, selected *reservation, body
 			continue
 		}
 
+		if err == nil && len(turn.ToolCalls) > 0 {
+			var next map[string]json.RawMessage
+			var scratch *responseHistory
+			offered := map[string]json.RawMessage{"tools": request.offered, "tool_choice": body["tool_choice"]}
+			if !validPlannedCalls(offered, turn.ToolCalls) {
+				err = errInvalidBatch
+			} else if needs.menu != nil {
+				next, scratch, err = needs.menu.discover(turn, body, history, worker.Name)
+				if err != nil {
+					err = errInvalidBatch
+				}
+			}
+
+			if next != nil {
+				body, history = next, scratch
+				continue
+			}
+		}
+
+		if errors.Is(err, errInvalidBatch) {
+			if limit := gateway.planning.ToolCallRetries; limit != nil && corrections < *limit && ctx.Err() == nil && request.offered != nil {
+				var messages []planTurn
+				if json.Unmarshal(body["messages"], &messages) == nil {
+					corrections++
+					body = maps.Clone(body)
+					body["messages"] = planJSON(append(messages, textTurn("system", gateway.prompts.ToolCallCorrection)))
+					if activity.logger != nil {
+						activity.printf("#%d tool_call_correction retry=%d", activity.id, corrections)
+					}
+
+					continue
+				}
+			}
+
+			status, err = http.StatusBadGateway, planFailure(errInvalidBatch.Error())
+			turn = planTurn{}
+		}
+
 		selected.release()
 		if !errors.Is(err, errInsufficientQuota) {
 			return turn, status, err
@@ -200,6 +241,10 @@ func (gateway *router) complete(ctx context.Context, selected *reservation, body
 
 func (gateway *router) completeAttempt(ctx context.Context, selected *reservation, request generationRequest, needs requirements, history *responseHistory, activity *requestLog) (planTurn, int, error) {
 	worker := selected.worker
+	if needs.menu != nil && needs.menu.replay != nil {
+		ctx = context.WithValue(ctx, coordinatorReplayKey{}, *needs.menu.replay)
+	}
+
 	if history.Worker != "" && history.Worker != worker.Name {
 		*history = responseHistory{}
 	}
@@ -308,6 +353,10 @@ func (gateway *router) generateTurn(ctx context.Context, selected reservation, r
 
 		message := result.Choices[0].Message
 		turn = message.planTurn
+		if err == nil && len(turn.ToolCalls) > 0 && result.Choices[0].Finish != "" && result.Choices[0].Finish != "stop" && result.Choices[0].Finish != "tool_calls" {
+			return planTurn{}, http.StatusBadGateway, planFailure("unsuccessful model tool response")
+		}
+
 		if selected.compacting && (len(turn.ToolCalls) != 0 || result.Choices[0].Finish != "stop" ||
 			message.FunctionCall != nil && string(message.FunctionCall) != "null" || message.Refusal != nil && string(message.Refusal) != "null" ||
 			metrics.Usage != nil && metrics.Usage.CompletionTokens > request.budget.limit) {
@@ -361,13 +410,8 @@ func (gateway *router) generateTurn(ctx context.Context, selected reservation, r
 		}
 	}
 
-	seen := make(map[string]bool)
-	for _, call := range turn.ToolCalls {
-		if call.ID == "" || seen[call.ID] || call.Type != "function" || !json.Valid([]byte(call.Function.Arguments)) {
-			return planTurn{}, http.StatusBadGateway, planFailure("invalid model function call")
-		}
-
-		seen[call.ID] = true
+	if !validCallBatch(turn.ToolCalls, "stop") {
+		return planTurn{}, http.StatusBadGateway, errInvalidBatch
 	}
 
 	completed = true
@@ -412,6 +456,16 @@ func (gateway *router) runComponent(ctx context.Context, owner string, plan *pla
 
 	needs.identity = owner
 	needs.role = part.Role
+	if len(tools) > 0 {
+		needs.menu = newToolWindow("worker", plan.Workflow, part.Role, messages)
+		if part.Source != nil {
+			needs.menu.task, err = part.Source.task(plan.Messages)
+			if err != nil {
+				return http.StatusBadRequest, err
+			}
+		}
+	}
+
 	needs.targetPool = part.TargetPool
 	needs.workflow, needs.workload = plan.Workflow, part.Work
 	if plan.flow != nil && part.Source != nil {

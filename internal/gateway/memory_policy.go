@@ -39,6 +39,20 @@ func localEmbeddingURL(raw string) bool {
 }
 
 func (config Config) validateMemory() error {
+	if skills := config.Sessions.Skills; skills != nil && skills.SuggestionSpace != "" {
+		replicas := config.EmbeddingSpaces[skills.SuggestionSpace].Replicas
+		if len(replicas) == 0 {
+			return errors.New("sessions.skills.suggestion_space must name a configured space")
+		}
+
+		for _, name := range replicas {
+			model := config.Model(name)
+			if model == nil || !localEmbeddingURL(model.BaseURL) {
+				return errors.New("skill suggestion replicas must all use numeric loopback")
+			}
+		}
+	}
+
 	memory := config.Sessions.Memory
 	if memory == nil {
 		return nil

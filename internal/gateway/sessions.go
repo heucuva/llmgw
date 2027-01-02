@@ -42,6 +42,7 @@ type SessionPolicy struct {
 }
 
 type sessionIndex struct {
+	Vectors     map[string]memoryVector      `json:"memory_vectors,omitempty"`
 	Devices     map[string]*pairedDevice     `json:"devices,omitempty"`
 	Media       map[string]*storedMedia      `json:"media,omitempty"`
 	Reports     map[string]*storedReport     `json:"reports,omitempty"`
@@ -132,7 +133,8 @@ func (policy SessionPolicy) validate() error {
 		}
 
 		if recall := memory.Recall; recall != nil && (recall.MaxResults < 1 || recall.MaxResults > memory.MaxNotes ||
-			recall.MaxBytes < 1 || recall.MaxBytes > memory.MaxBytes) {
+			recall.MaxBytes < 1 || recall.MaxBytes > memory.MaxBytes || recall.IndexBytes < 0 ||
+			recall.IndexBytes > policy.QuotaBytes || recall.IndexBytes > 0 && recall.EmbeddingSpace == "") {
 			return errors.New("sessions.memory.recall requires positive max_results and max_bytes within the note limits")
 		}
 
@@ -218,6 +220,9 @@ func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bo
 
 	if index.Notes == nil {
 		index.Notes = make(map[string]storedNote)
+	}
+	if index.Vectors == nil {
+		index.Vectors = make(map[string]memoryVector)
 	}
 
 	if index.Reports == nil {
@@ -414,11 +419,22 @@ func (policy SessionPolicy) access(store *apikey.AssistantStore, visit func(sess
 		}
 
 		changed, err := visit(index, now)
-		if err != nil || !changed && !expired {
+		if err != nil {
 			return nil, err
 		}
 
-		return json.Marshal(index)
+		pruned := index.pruneVectors(policy)
+		if !changed && !expired && !pruned {
+			return nil, nil
+		}
+
+		encoded, err := json.Marshal(index)
+		if err == nil && len(index.Vectors) != 0 && int64(len(encoded)) > int64(policy.QuotaBytes) {
+			clear(index.Vectors)
+			return json.Marshal(index)
+		}
+
+		return encoded, err
 	})
 }
 

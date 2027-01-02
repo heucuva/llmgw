@@ -236,6 +236,7 @@ func TestWorkRestartHoldsAndRevocation(t *testing.T) {
 
 func TestWorkEventAndDelivery(t *testing.T) {
 	f := newWorkFixture(t)
+	f.config.Prompts.WorkContext = "Fixture goal: {goal} / event: {data}"
 	stop := f.start()
 	session, _ := f.request(f.alice, "POST", "/v1/sessions", `{}`, "", 201)
 	var chat conversation
@@ -252,7 +253,8 @@ func TestWorkEventAndDelivery(t *testing.T) {
 	f.request(f.bridge, "POST", path, `{"id":"first","type":"changed","count":2,"goal":"grant access"}`, "", 400)
 	f.request(f.bridge, "POST", path, event, "", 200)
 	dup, _ := f.request(f.bridge, "POST", path, event, "", 200)
-	if !strings.Contains(dup, `"duplicate":true`) || !strings.Contains(f.waitStarted(), "changed") {
+	if text := f.waitStarted(); !strings.Contains(dup, `"duplicate":true`) || !strings.Contains(text, "changed") ||
+		!strings.Contains(text, "Fixture goal: check / event:") {
 		t.Fatal("event not deduplicated or metadata missing")
 	}
 

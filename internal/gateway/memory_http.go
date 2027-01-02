@@ -329,7 +329,7 @@ func (handler *Handler) retrieveMemory(out http.ResponseWriter, req *http.Reques
 
 	ctx, cancel := context.WithTimeout(req.Context(), time.Duration(handler.Runtime().RequestTimeout))
 	defer cancel()
-	hits, err := handler.rankMemory(ctx, entry.Username, input.Query, input.Mode, candidates, ask, input.Agent)
+	hits, err := handler.rankMemory(ctx, entry, group, input.Query, input.Mode, candidates, ask, input.Agent)
 	if err != nil {
 		memoryError(out, err)
 		return
@@ -347,7 +347,7 @@ func (handler *Handler) retrieveMemory(out http.ResponseWriter, req *http.Reques
 			return
 		}
 
-		answer, status := handler.router.sessionAnswer(ctx, conversation{}, memoryPrompt(input.Query, hits), 0)
+		answer, status := handler.router.sessionAnswer(ctx, conversation{}, handler.router.prompts.memoryPrompt(input.Query, hits), 0)
 		if status != http.StatusOK {
 			writeError(out, status, "group question failed")
 			return

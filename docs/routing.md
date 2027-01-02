@@ -300,7 +300,14 @@ still use that history. Tool results cannot set the user-only `[rescue]` marker.
 
 Chat and Responses are matched separately, by normalized text and role at
 message boundaries. For VS Code user messages ending
-in `<userRequest>...</userRequest>`, only the enclosed request is used.
+in `<userRequest>...</userRequest>` or `<user_query>...</user_query>`, only
+the enclosed request is used. Copilot Chat also sends turns starting with a
+`<current_datetime>` timestamp. For those turns the gateway omits the timestamp
+and any trailing `<tagged_files>` block from the classification text.
+When automatic classification can select
+`agent`, the classifier uses the latest user turn rather than sampling
+earlier workspace messages along with it. This does not change the history
+sent to the selected workflow or the handling of tool continuations.
 System and developer messages, image bytes, tool definitions and call arguments
 are excluded from the classifier sample. Without authentication all clients
 share one history. With listener keys the gateway separates histories, loop

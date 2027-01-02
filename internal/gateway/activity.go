@@ -225,6 +225,7 @@ type requestLog struct {
 	keyName        string
 	classifier     string
 	classifyInput  string
+	agentInput     string
 	classifyError  string
 	plannerError   string
 	quotaFailed    bool
@@ -312,6 +313,10 @@ func (activity *requestLog) selected(api string, work Workload, worker Endpoint,
 		reason += " category=" + needs.category
 	}
 
+	if needs.directReason != "" {
+		reason += " workflow_reason=" + needs.directReason
+	}
+
 	activity.printf("#%d route %s -> %q host=%q model=%q api=%s effort=%s vision=%t classifier=%q classify_input=%s classify=%s%s pool=%q",
 		activity.id,
 		work,
@@ -366,6 +371,10 @@ func (activity *requestLog) finish(ctx context.Context) {
 
 	if workflow := activity.Header().Get(WorkflowHeader); workflow != "" {
 		details += " workflow=" + workflow
+	}
+
+	if activity.agentInput != "" {
+		details += " agent_input=" + activity.agentInput
 	}
 
 	if category := activity.Header().Get(CategoryHeader); category != "" {

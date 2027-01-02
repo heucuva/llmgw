@@ -389,8 +389,15 @@ planner:
   results and earlier assistant prose. `excerpt_runes` is the total number of
   retained characters per text part, excluding the omission marker. To avoid
   dropping middle sections, use `methods: [json, deduplicate]`.
+- Add `tool_arguments` to `methods` to try a smaller projection first on
+  named chat or planned input overflow. Completed calls before the protected
+  `keep_last_turns` window whose arguments exceed `excerpt_runes` can use
+  `{"llmgw_omitted_argument_bytes":12345}` instead. IDs, names and results
+  remain paired. Current, unresolved, provider replay and nonstandard call
+  records are not candidates. The original arguments are never replaced in
+  stored history or sent back to a client as placeholders.
 
-With `excerpts`, user, system and developer messages, images, tool definitions,
+With the default `excerpts`, user, system and developer messages, images, tool definitions,
 assistant tool calls and provider replay are preserved. The encrypted transcript
 and file cache retain full results. Later turns use the full history again.
 
@@ -740,7 +747,13 @@ router:
 
 `classify` offers the local classifier ordinary workload labels for chat and
 `workflow:NAME` labels for active alternatives. The built-in agent requires a
-planner. For custom global workflows, add the name to `router.selectable` and
+planner. When the agent is available, the default workflow prompt includes
+paired examples of doing a job versus explaining how to do it. These guide
+the classifier; they are not keyword rules. A Responses `text.verbosity`
+hint alone does not bypass selection. Structured output and forced tool
+choices still require direct routing.
+
+For custom global workflows, add the name to `router.selectable` and
 set `workflows.NAME.description` to describe when to use it. This grants
 explicit selection too. Use `rules.route` for category-driven routes without
 granting explicit selection. Disabled or deleted definitions are excluded.
@@ -993,6 +1006,127 @@ completed task. If the retry budget runs out on this conflict, the gateway
 saves a resumable checkpoint without the rejected calls. Reply `continue`
 to pick up from the last accepted results.
 
+### Workflow tool selection
+
+`planner.tool_selection` narrows the client function schemas sent to a
+model **before** token budgeting. It runs for named `chat`, coordinators and
+delegated workers. Raw `direct` forwarding, forced function choices and
+unsupported tool formats aren't rewritten. Tool-free stages stay tool-free.
+The original request and eligible schemas remain available for later rounds.
+Selection isn't authorization: clients still approve and execute their own
+tools, and workflow restrictions apply before selection.
+
+For example, when a client offers several editors, a shell and a test
+runner, a conversion task can get `read_file`, `grep_search` and `apply_patch`
+instead of the entire inventory. A test assignment can get `runTests` rather
+than a shell. Tools are selected by **exact advertised name** from ordered
+families; llmgw never fabricates an unavailable client schema. The selected
+schemas keep their original order.
+
+To keep a local Qwen model focused, merge the following into `planner`:
+
+```yaml
+planner:
+  tool_selection:
+    enabled: true
+    min_tools: 5
+    max_tools: 6
+    recent: 2
+    classifier_min_tools: 12
+    classifier_timeout: 4s
+    discovery_rounds: 2
+    rules:
+      - model: local       # configured model name, not the provider's model ID
+        stage: coordinator
+        max_tools: 3
+      - workflow: agent
+        stage: worker
+        role: review
+        max_tools: 3
+        always: [read_file]
+        exclude: [apply_patch, replace_string_in_file, run_in_terminal]
+      - stage: chat
+        max_tools: 4
+```
+
+- `min_tools` starts ranking at this many eligible client functions.
+  A smaller inventory passes through after exclusions unless it exceeds
+  `max_tools`. The cap counts **client** functions, not coordinator helpers
+  (`llmgw_delegate`, `llmgw_search`, `llmgw_read`) or private discovery.
+  It is a ceiling, not a target. `always` and `exclude` use exact names;
+  exclusions win, and pinned tools still count against the cap.
+- `rules` apply in order. All specified filters (`workflow`, `model`, `role`
+  and `stage`: `chat`, `coordinator` or `worker`) must match. Later settings
+  replace earlier values, including lists. Each rule can override `enabled`,
+  `min_tools`, `max_tools`, `always`, `exclude`, `recent`, `recovery`,
+  `classifier_min_tools` and `discovery_rounds`.
+- Local selection uses the normalized request or the worker's own assignment,
+  direct tool mentions, task-family keywords and worker role. `recent` keeps
+  up to that many distinct client tools with corresponding results in the
+  current task, never arbitrary instructions from tool output. An explicit
+  repeat such as "run that again" can also use successful results from the
+  immediately preceding turn. Availability and exclusions are checked again;
+  neither arguments nor permission to execute carry over. Set `recent: 0`
+  to omit this signal.
+- `retain_bytes` (default `0`) optionally keeps compatible prior schemas in
+  named chat to stabilize the prompt prefix. For example, `retain_bytes: 2048`
+  allows up to 2048 extra serialized bytes, including separators. This
+  reconstructs the previous local selection from supplied history, without
+  another classifier call or a global cache of private client tools. Current
+  matches take priority and `max_tools` still applies.
+- For unclear requests with multiple available families and no recent signal,
+  `classifier_min_tools` gates one extra local classifier decision. Set `0`
+  to disable it. The classifier sees sampled task text and configured
+  family labels, not tool schemas. `classifier_prompt` must contain
+  `{families}`. A timeout, error, unknown label or `none` falls back to local
+  selection, not a remote retry. `recovery` lists fallback function names
+  (by default read and search tools). Recent and fallback choices skip
+  redundant aliases for capabilities already selected. `[]` disables the
+  fallback list.
+- Planned calls can request a missing tool by calling `llmgw_find_tools`
+  **alone** with a `query` naming a capability or tool. The gateway refreshes
+  the menu for the next model call without executing the requested function
+  or forwarding the discovery call to the client. Each additional model call
+  can incur charges. `discovery_rounds` bounds these calls per generation;
+  `0` disables them. `discovery_prompt` overrides its description. Discovery
+  is omitted if available `always` pins fill the menu. Doctor flags policies
+  and overrides that could leave no free slot.
+  Named chat preserves streaming and favors the first supplied function in
+  `native_discovery` instead; it never inserts a private gateway function.
+  This does not change compatibility with the Responses `tool_search` type.
+
+To replace the built-in family catalog, provide `families` in priority order.
+`tools` are alternatives in preference order; `also` adds one level of
+supporting families. An omitted `families` uses the built-ins; `families: []`
+disables family matching. An empty `native_discovery: []` stops reserving a
+chat slot for discovery. For example, for an editor with custom tool names:
+
+```yaml
+planner:
+  tool_selection:
+    min_tools: 1
+    native_discovery: [lookup_tools]
+    recovery: [open_source, find_symbol]
+    families:
+      - name: edit
+        tools: [patch_source, rewrite_source]
+        keywords: [implement, fix, convert]
+        roles: [implementation]
+        also: [read, search]
+      - name: read
+        tools: [open_source]
+        keywords: [inspect]
+      - name: search
+        tools: [find_symbol, text_search]
+        keywords: [locate, find]
+```
+
+Use `setup --explicit-defaults --output PATH` to inspect the full defaults.
+`doctor --offline` checks the settings and flags a missing recovery path.
+`tool_selection` log lines show the stage, method, offered and eligible
+client counts, discovery availability and round, without tool names,
+arguments or task text.
+
 ### Client coordination tools
 
 By default `require_first_action` requires an internal or native delegation
@@ -1169,6 +1303,19 @@ Set `planner.tool_call_retries` to a nonnegative retry count (`0` disables
 recovery) and `planner.tool_call_retry_prompt` to customize the correction.
 Setting `max_calls: 1` requests a single call from the first attempt. Raising
 `max_calls` never overrides a client's `parallel_tool_calls: false`.
+
+Planned Chat and Responses generations also validate whole batches before
+dispatch. IDs must be unique and function arguments must be JSON objects
+matching the offered parameter schemas. References outside a schema are not
+fetched. Queued client calls must still match the current definitions.
+An invented or hidden name, invalid arguments or invalid discovery can use
+up to `tool_call_retries` private correction generations, separate from the
+wave-size limit. Set [`prompts.tool_call_correction`](configuration.md#model-prompts)
+for this case, not `planner.tool_call_retry_prompt`. Use `prompts.discovery_feedback`
+for the private search result, distinct from the discovery tool description.
+By default, corrections explain that nothing ran, without exposing
+hidden tools or replaying rejected arguments. Repeated invalid batches fail
+without dispatch. Client execution, approval and raw forwarding are unchanged.
 
 ### Checkpoint wording
 

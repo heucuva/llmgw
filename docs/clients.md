@@ -598,7 +598,9 @@ Native OpenAI and Anthropic search require `allow_native:true` and
 **not** verified quotations from fetched pages. Search alone never fetches
 result links or uses a browser.
 
-POST to `/v1/research/start` for a durable report:
+The gateway profile controls the [research prompts](configuration.md#model-prompts)
+for planning, synthesis and review. Clients still need routing consent for
+model calls. POST to `/v1/research/start` for a durable report:
 
 ```json
 {
@@ -621,6 +623,18 @@ Named sources retain their original no-redirect/no-follow contract.
 `synthesize:true` **and** `allow_routing:true` opt into sending the question
 and collected evidence through the configured chat router for synthesis
 and a separate review. Do not opt in for data those routes may not receive.
+
+For model-planned follow-up searches set `planning_rounds` to a positive
+number within `research.web.reports.max_planning_rounds`, provide the
+provider/query pair and set `allow_routing:true`. This is independent of
+`synthesize`. The planner receives the question, initial query, search
+titles and gap descriptions, not uploaded text or private URLs. Generated
+queries can reveal information from that input to the chosen search provider.
+Every attempted model pass and search is recorded in usage. Empty, repeated
+or invalid plans stop further retrieval. All rounds share the report limits.
+Relevant results from distinct hosts are preferred before repeats. Matching
+copies retain citations but count only once for corroboration; distinct
+passages do not prove independent sourcing.
 
 `list` takes `{}`. `get`, `cancel` and `forget` take `{"id":"JOB"}`.
 Poll `get` for the running stage and terminal state: `completed`, `partial`,

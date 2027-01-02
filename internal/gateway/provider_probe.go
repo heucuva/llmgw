@@ -61,11 +61,12 @@ func (config Config) ProbeModel(ctx context.Context, name string, probe ModelPro
 		return errProviderAccount
 	}
 
+	prompts := config.modelPrompts()
 	if api == EmbeddingsAPI {
-		return config.probeEmbedding(ctx, worker, probe.Prompt)
+		return config.probeEmbedding(ctx, worker, cmp.Or(probe.Prompt, prompts.ProbeEmbedding))
 	}
 
-	body := probe.request(api, mode)
+	body := probe.request(api, mode, prompts)
 	if !worker.supports(requirements{messages: messagesNeeds(body), chatTools: mode == "tools" && api == ChatAPI}) {
 		return errors.New("capability disabled by the registration")
 	}
@@ -85,13 +86,13 @@ func (config Config) ProbeModel(ctx context.Context, name string, probe ModelPro
 	return worker.probeGeneration(ctx, api, mode, body)
 }
 
-func (probe ModelProbe) request(api, mode string) map[string]json.RawMessage {
+func (probe ModelProbe) request(api, mode string, prompts ModelPrompts) map[string]json.RawMessage {
 	body := map[string]json.RawMessage{"stream": planJSON(mode == "stream")}
-	prompt := defaultMessages.ProbePrompt
+	prompt := prompts.ProbePrompt
 	schema := json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}`)
 	switch mode {
 	case "tools":
-		prompt = defaultMessages.ProbeToolPrompt
+		prompt = prompts.ProbeToolPrompt
 		body["tool_choice"] = planJSON("required")
 		if api == ChatAPI {
 			body["tools"] = planJSON([]planTool{{Type: "function", Function: functionSpec{Name: probeFunction, Parameters: schema}}})
@@ -99,7 +100,7 @@ func (probe ModelProbe) request(api, mode string) map[string]json.RawMessage {
 			body["tools"] = planJSON([]map[string]any{{"type": "function", "name": probeFunction, "parameters": schema}})
 		}
 	case "structured":
-		prompt = defaultMessages.ProbeSchemaPrompt
+		prompt = prompts.ProbeSchemaPrompt
 		format := map[string]any{"name": probeFunction, "schema": schema, "strict": true}
 		if api == ChatAPI {
 			body["response_format"] = planJSON(map[string]any{"type": "json_schema", "json_schema": format})
@@ -220,7 +221,7 @@ func (config Config) probeEmbedding(ctx context.Context, worker Endpoint, prompt
 		return errors.New("expected an embedding space for the registration")
 	}
 
-	request := embeddingRequest{Model: worker.Model, Input: planJSON(cmp.Or(prompt, "OK")), Encoding: "float", count: 1}
+	request := embeddingRequest{Model: worker.Model, Input: planJSON(prompt), Encoding: "float", count: 1}
 	if len(planJSON(request)) > int(worker.runtime.RequestBytes) {
 		return errors.New("capability check exceeds runtime.request_bytes")
 	}

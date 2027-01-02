@@ -135,7 +135,7 @@ func (rules decisionRules) inspectTask(api string, body map[string]json.RawMessa
 		if role == "user" {
 			task.user = text
 			if text == "" && image {
-				task.user = defaultMediaPlaceholder
+				task.user = rules.MediaPlaceholder
 			}
 		}
 
@@ -160,7 +160,7 @@ func (rules decisionRules) inspectTask(api string, body map[string]json.RawMessa
 	}
 
 	if api == ResponsesAPI && messages[len(messages)-1].Type == "function_call_output" {
-		task.user = defaultToolPlaceholder
+		task.user = rules.ToolPlaceholder
 		return task, needs, nil
 	}
 

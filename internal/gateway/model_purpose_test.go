@@ -27,9 +27,11 @@ func purposeFixture(t *testing.T) *memoryFixture {
 
 func TestPurposeDecisions(t *testing.T) {
 	f := purposeFixture(t)
+	f.config.Prompts.Decision = "Rank fixture items."
 	provider := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		body, _ := io.ReadAll(req.Body)
-		if req.URL.Path != "/"+ChatAPI || !strings.Contains(string(body), `"strict":true`) || strings.Contains(string(body), "purpose:") {
+		if req.URL.Path != "/"+ChatAPI || !strings.Contains(string(body), `"strict":true`) ||
+			!strings.Contains(string(body), "Rank fixture items.") || strings.Contains(string(body), "purpose:") {
 			t.Error("expected direct schema-constrained Chat")
 		}
 
@@ -66,6 +68,7 @@ func TestPurposeDecisions(t *testing.T) {
 
 func TestPurposeFiles(t *testing.T) {
 	f := purposeFixture(t)
+	f.config.Prompts.TextAttachment = "Fixture attachment:"
 	f.config.ListenerAccess.Users["bob"] = append(f.config.ListenerAccess.Users["bob"], scopeFileRoute)
 	defer f.start()()
 	created, _ := f.request(f.alice, "POST", "/v1/attachments", `{"name":"note","text":"private-input"}`, "", 201)
@@ -108,7 +111,8 @@ func TestPurposeFiles(t *testing.T) {
 
 	send(f.alice, body, 200)
 	data := f.drain()
-	if strings.Count(data, "private-input") != 1 || strings.Contains(data, info.ID) || !strings.Contains(data, `"store":false`) {
+	if strings.Count(data, "private-input") != 1 || !strings.Contains(data, `Fixture attachment: \"private-input\"`) ||
+		strings.Contains(data, info.ID) || !strings.Contains(data, `"store":false`) {
 		t.Fatal("invalid private payload")
 	}
 

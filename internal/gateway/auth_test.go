@@ -646,7 +646,7 @@ func TestProgressScopes(t *testing.T) {
 		return strings.TrimSpace(reply.Body.String())
 	}
 	read("", http.StatusUnauthorized)
-	active := handler.router.track(owner.ID, ResponsesAPI, "", time.Now())
+	active := handler.router.track(owner, ResponsesAPI, "", time.Now())
 	var items []progressItem
 	if json.Unmarshal([]byte(read(first, http.StatusOK)), &items) != nil || len(items) != 1 || items[0].ID != active.id || items[0].API != ResponsesAPI {
 		t.Fatal("missing active request")
@@ -661,13 +661,19 @@ func TestProgressScopes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	other := handler.router.track(sibling.ID, ChatAPI, "8accf7d0-03c2-4386-a3e7-2600762a4966", time.Now())
+	other := handler.router.track(sibling, ChatAPI, "8accf7d0-03c2-4386-a3e7-2600762a4966", time.Now())
+	other.main.setWorkflow(agentWorkflow)
 	other.main.report(progressStage{Stage: "queued", Pool: plannerPool, Position: 2, Reason: "capacity"})
 	admin := handler.AdminProgress()
 	if len(admin) != 2 || !slices.ContainsFunc(admin, func(item RequestProgress) bool {
-		return item.ID == other.id && item.Stage == "queued" && item.Position == 2
+		return item.ID == other.id && item.Stage == "queued" && item.Position == 2 && item.Username == "alice" && item.Workflow == agentWorkflow
 	}) || strings.Contains(read(first, http.StatusOK), other.id) || strings.Contains(read(second, http.StatusOK), active.id) {
 		t.Fatal("admin and listener progress scopes differ from expected")
+	}
+
+	listener := read(second, http.StatusOK)
+	if strings.Contains(listener, `"username"`) || strings.Contains(listener, `"workflow"`) {
+		t.Fatal("admin-only request metadata appeared in listener progress")
 	}
 
 	encoded, err := json.Marshal(admin)
@@ -725,7 +731,7 @@ func TestProgressStream(t *testing.T) {
 			t.Fatal("missing initial empty progress snapshot")
 		}
 
-		active := handler.router.track(entry.ID, ChatAPI, "", time.Now())
+		active := handler.router.track(entry, ChatAPI, "", time.Now())
 		active.main.report(progressStage{Stage: "planning", Phase: "workers", Round: 1})
 		first, endFirst := active.main.worker(ctx)
 		second, endSecond := active.main.worker(ctx)

@@ -163,7 +163,7 @@ func TestOllamaContract(t *testing.T) {
 	for _, change := range []func(*Endpoint){
 		func(w *Endpoint) { w.Model = "qwen:CLOUD" }, func(w *Endpoint) { w.Model = "qwen:4b-cloud" },
 		func(w *Endpoint) { w.KeyEnv = "PROXY_KEY" }, func(w *Endpoint) { w.Remote = true },
-		func(w *Endpoint) { w.Account = "team" }, func(w *Endpoint) { w.DisableChatTools = false },
+		func(w *Endpoint) { w.Account = "team" }, func(w *Endpoint) { w.Vision = true },
 	} {
 		invalid := worker
 		change(&invalid)
@@ -186,6 +186,43 @@ func TestOllamaContract(t *testing.T) {
 		"stop": []any{"end"}, "top_p": 0.9, "temperature": 0.0, "num_predict": 3.0,
 	}) {
 		t.Fatalf("unexpected Ollama options: %s %v", data, err)
+	}
+}
+
+func TestOllamaNativeTools(t *testing.T) {
+	settings := Runtime{}.WithDefaults()
+	gen := ollamaGeneration{worker: Endpoint{
+		Target: Target{Protocol: OllamaChat, BaseURL: "http://127.0.0.1:11434", Model: "local:1"},
+		APIs:   []string{ChatAPI}, runtime: &settings,
+	}}
+	const payload = `{"messages":[{"role":"user","content":"run"},{"role":"assistant","tool_calls":[{"id":"old","type":"function","function":{"name":"run","arguments":"{}"}}]},{"role":"tool","tool_call_id":"old","content":"ok"}],"tools":[{"type":"function","function":{"name":"run","parameters":{"type":"object","required":["n"]}}}]}`
+	raw, err := gen.payload(ChatAPI, []byte(payload))
+	if err != nil || !strings.Contains(string(raw), `"tool_name":"run"`) || !strings.Contains(string(raw), `"arguments":{}`) {
+		t.Fatalf("native replay: %s %v", raw, err)
+	}
+
+	const first = `{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"run","arguments":{"n":1}}}]},"done":false}` + "\n"
+	const last = `{"message":{"role":"assistant","content":"","tool_calls":[{"id":"other","function":{"name":"run","arguments":{"n":2}}}]},"done":true,"done_reason":"stop"}` + "\n"
+	for i, text := range []string{last, first + last, first, first + strings.Replace(last, `"n":2`, "", 1),
+		first + strings.Replace(last, `"stop"`, `"length"`, 1), first + last + last, strings.Replace(first, `"function":`, `"id":"other","function":`, 1) + last} {
+		media := "application/json"
+		gen.streaming = i != 0
+		if gen.streaming {
+			media = "application/x-ndjson"
+		}
+
+		response, err := gen.response(&http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {media}}, Body: io.NopCloser(strings.NewReader(text))})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		body, err := io.ReadAll(response.Body)
+		response.Body.Close()
+		if err != nil || strings.Contains(string(body), `"finish_reason":"tool_calls"`) != (i < 2) ||
+			strings.Contains(string(body), `"error"`) != (i >= 2) || strings.Contains(string(body), `"id":"other"`) != (i < 2) ||
+			strings.Contains(string(body), `"id":"call_`) != (i == 1) || strings.Contains(string(body), "[DONE]") != (i == 1) {
+			t.Fatalf("native batch %d: %s %v", i, body, err)
+		}
 	}
 }
 

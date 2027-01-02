@@ -44,56 +44,76 @@ var internalTools = []planTool{
 	}},
 }
 
-func (policy planningPolicy) workflow(work Workload, task taskInput, body map[string]json.RawMessage, preferred string) string {
-	if !supportsPlan(task, body) {
+func (policy planningPolicy) workflow(work Workload, api string, task taskInput, body map[string]json.RawMessage, preferred string) string {
+	if planBypassReason(api, task, body) != "" {
 		return directFlow
 	}
 
 	return cmp.Or(preferred, policy.Workflows[work], directFlow)
 }
 
-func supportsPlan(task taskInput, body map[string]json.RawMessage) bool {
-	if len(task.turns) == 0 || task.turns[len(task.turns)-1].role != "user" ||
-		body["n"] != nil && string(body["n"]) != "1" {
-		return false
+// Only return fixed log labels here, never values supplied by the client.
+func planBypassReason(api string, task taskInput, body map[string]json.RawMessage) string {
+	if len(task.turns) == 0 || task.turns[len(task.turns)-1].role != "user" {
+		return "not_user_turn"
+	}
+
+	if body["n"] != nil && string(body["n"]) != "1" {
+		return "completion_count"
 	}
 
 	if raw := body["text"]; raw != nil {
 		var text struct {
-			Format struct{ Type string } `json:"format"`
+			Format    struct{ Type string } `json:"format"`
+			Verbosity *string               `json:"verbosity"`
 		}
-		if codec.Decode(raw, &text) != nil || text.Format.Type != "" && text.Format.Type != "text" {
-			return false
+		if codec.Decode(raw, &text) != nil {
+			return "text_options"
+		}
+
+		if text.Format.Type != "" && text.Format.Type != "text" {
+			return "text_format"
+		}
+
+		// Responses verbosity is a style hint, not a structured output contract.
+		if text.Verbosity != nil && (api != ResponsesAPI || !slices.Contains([]string{"low", "medium", "high"}, *text.Verbosity)) {
+			return "text_options"
 		}
 	}
 
 	if raw := body["response_format"]; raw != nil && string(raw) != "null" {
 		var format struct{ Type string }
 		if codec.Decode(raw, &format) != nil || format.Type != "text" {
-			return false
+			return "response_format"
 		}
 	}
 
 	switch string(body["tool_choice"]) {
 	case "", `"auto"`, "null":
+	case `"none"`:
+		return "tools_disabled"
 	default:
-		return false
+		return "tool_choice"
 	}
 
 	if raw := body["tools"]; raw != nil {
 		var tools []struct{ Type string }
 		if json.Unmarshal(raw, &tools) != nil {
-			return false
+			return "invalid_tools"
 		}
 
 		for _, tool := range tools {
+			if tool.Type == "tool_search" {
+				return "tool_search"
+			}
+
 			if tool.Type != "function" {
-				return false
+				return "non_function_tool"
 			}
 		}
 	}
 
-	return true
+	return ""
 }
 
 func planningRequest(api string, body map[string]json.RawMessage) bool {
@@ -502,6 +522,7 @@ func (gateway *router) plan(ctx context.Context, api string, body map[string]jso
 		return planTurn{}, http.StatusBadRequest, err
 	}
 
+	taskProgress(ctx).setWorkflow(cmp.Or(plan.Workflow, legacyRouting))
 	plan.responseHeaders(activity.Header())
 	defer plan.snapshotHeader(activity.Header())
 
@@ -636,6 +657,15 @@ func (runner *planTools) plannerTurn(requireAction bool) (planTurn, int, error) 
 
 	needs.planning = true
 	needs.privateDelegation = plan.Run != nil
+	if !plan.Reviewed && len(view.Tools) > 0 {
+		needs.menu = newToolWindow("coordinator", plan.Workflow, "", plan.Messages)
+		if plan.Workflow != "" {
+			needs.menu.hint = func(names []string) string {
+				return coordinationHint(policy.ClientPrompt, policy.ClientTools, view.Tools, names)
+			}
+		}
+	}
+
 	needs.chatTools = len(tools) > 0 || slices.ContainsFunc(messages, func(turn planTurn) bool {
 		return turn.Role == "tool" || len(turn.ToolCalls) > 0
 	})

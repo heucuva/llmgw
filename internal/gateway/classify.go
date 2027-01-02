@@ -28,10 +28,8 @@ func (policy ClassificationPolicy) rules() (decisionRules, error) {
 }
 
 var (
-	routeName               = routing.Name
-	defaultMediaPlaceholder = defaultMessages.Classification.MediaPlaceholder
-	defaultToolPlaceholder  = defaultMessages.Classification.ToolPlaceholder
-	defaultExamples         = defaultMessages.Classification.Examples
+	routeName       = routing.Name
+	defaultExamples = defaultMessages.Classification.Examples
 )
 
 func explicitClassification() ClassificationPolicy {

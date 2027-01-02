@@ -551,6 +551,24 @@ entry point. Rendered text remains untrusted and may include sensitive content.
 This policy limits the page, not a malicious browser installation or the
 total memory used by the browser process.
 
+### Private media and microphone access
+
+`media:read` grants the owner metadata and bytes. Add `media:write` for
+uploads, deletion and saved outputs; `media:run` for extraction, conversion
+and pool processing. `talk:use` with read permission enables volatile speech
+without granting file writes. Pool user lists apply independently. Hosted
+processing also requires `media:remote`, operator remote enablement and
+explicit request consent. Public destinations use checked DNS answers,
+HTTPS and no redirects. Media is not ordinary model routing or classifier
+input. Authorization to describe images does not grant generation.
+
+The gateway does not persist Talk microphone data. Hosted services receive
+the explicitly submitted content and may apply their own retention policies.
+Only enable trusted processors. Realtime history requires separate consent;
+completed exchanges become ordinary session text. Detached handoff requires
+the corresponding existing session and chat permissions. No ambient capture,
+wake word, automatic reconnect or microphone access for MCP Apps.
+
 ### WebChat sign-in
 
 Only a direct, non-browser listener client can request a code with an empty
@@ -568,10 +586,12 @@ grant occupying capacity until expiry.
 
 Use only the configured loopback URL. Forwarded requests are rejected;
 mutations require the exact browser origin. There is no shared sign-in cookie.
-The page keeps only the grant and expiry in `sessionStorage`. The non-secret
+The page keeps the grant, expiry and capability flags in `sessionStorage`. The non-secret
 theme preference uses `localStorage` separately. The browser surface excludes
-admin operations, attachments, notes, listener credentials, tools, live control, task
-management, detached sends, sharing and exports regardless of key privileges.
+admin operations, legacy text attachments, notes, listener credentials, live
+control, task management, ordinary detached sends, sharing and exports.
+Optional [Media and Talk](clients.md#media-and-talk) adds owner file access
+and explicit reviewed text handoff, not arbitrary session control.
 
 ### Manage keys and unlock slots
 

@@ -68,6 +68,10 @@ func (handler *Handler) WebChat(assets http.Handler) http.Handler {
 	permissions := handler.router.permissions
 	api := http.NewServeMux()
 	apps := handler.config.MCP != nil
+	media := handler.config.Sessions.Media != nil
+	if media {
+		api.HandleFunc("POST /v1/media/{action}", permissions.require(scopeMediaRead, handler.serveMedia))
+	}
 	if apps {
 		api.HandleFunc("POST /v1/mcp/{action}", permissions.require(scopeMCPRead, permissions.require(scopeMCPApp, handler.mcpRequest)))
 	}
@@ -87,6 +91,10 @@ func (handler *Handler) WebChat(assets http.Handler) http.Handler {
 		out.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 		out.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
 		out.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+		if media {
+			out.Header().Set("Content-Security-Policy", strings.Replace(out.Header().Get("Content-Security-Policy"), "img-src 'self'", "img-src 'self' blob:; media-src blob:", 1))
+			out.Header().Set("Permissions-Policy", "camera=(), microphone=(self)")
+		}
 		origin := req.Header.Values("Origin")
 		read := req.Method == http.MethodGet || req.Method == http.MethodHead
 		site := req.Header.Get("Sec-Fetch-Site")
@@ -187,7 +195,8 @@ addEventListener("message", function start(e) {
 		if login {
 			out.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(out).Encode(map[string]any{"grant": token, "expires_at": grant.expires,
-				"apps": apps && permissions.allows(grant.entry.Username, scopeMCPApp) && permissions.allows(grant.entry.Username, scopeMCPConnect) && permissions.allows(grant.entry.Username, scopeMCPRead)})
+				"media": media && permissions.allows(grant.entry.Username, scopeMediaRead),
+				"apps":  apps && permissions.allows(grant.entry.Username, scopeMCPApp) && permissions.allows(grant.entry.Username, scopeMCPConnect) && permissions.allows(grant.entry.Username, scopeMCPRead)})
 			return
 		}
 

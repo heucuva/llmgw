@@ -180,6 +180,9 @@ func (handler *Handler) beginDrain(revision string) <-chan struct{} {
 	handler.change.State = "draining"
 	handler.drained = make(chan struct{})
 	handler.coding.drain()
+	for _, cancel := range handler.media.live {
+		cancel()
+	}
 	for _, report := range handler.reports {
 		report.cancel()
 	}

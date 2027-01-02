@@ -649,6 +649,15 @@ export function dashboard(status, page, controlling) {
   text('load-value', unlimited ? 'Unlimited' : capacity ? `${Math.round(used / capacity * 100)}%` : 'N/A');
   options(byID('model-pool'), [['', 'All pools'], ...pools.map(pool => [pool.name, pool.name])]);
   if (page === 'overview') {
+    const media = Object.entries(status.media || {});
+    const summary = byID('media-summary');
+    summary.hidden = !media.length;
+    summary.replaceChildren(...media.map(([name, stats]) => {
+      const row = document.createElement('p');
+      const cost = stats.usd_per_unit == null ? 'price unknown' : `est. $${(stats.quantity * stats.usd_per_unit).toFixed(4)}`;
+      row.textContent = `${name} · ${stats.operation} · ${stats.remote ? 'hosted' : 'local'} · ${stats.active}/${stats.capacity} active · ${stats.calls} admitted · ${stats.failed} failed · ${stats.quantity.toFixed(2)} ${stats.unit} · ${cost}`;
+      return row;
+    }));
     const total = completed + failed + canceled;
     text('uptime', state === 'running' ? `Up ${uptime}` : '');
     text('requests', number(total));

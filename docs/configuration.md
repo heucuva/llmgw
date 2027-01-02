@@ -978,6 +978,116 @@ UTF-8 bytes each. `runtime.request_bytes` still limits JSON requests. Code
 and grant lifetimes are capped by the original key's expiry. Omit the
 policy to disable these endpoints. Policy changes require a restart.
 
+### Private media and Talk
+
+Optional `sessions.media` requires an initialized assistant vault and named
+listener users. Merge into an existing sessions profile, retaining its other
+settings. Restart to change this policy. Nothing is installed or downloaded
+by the gateway.
+
+```yaml
+listener_access:
+  users:
+    alice: [sessions:read, sessions:write, chat, webchat:login, media:read, media:write, media:run, talk:use]
+sessions:
+  idle_ttl: 24h
+  quota_bytes: 33554432
+  media:
+    max_files: 12
+    max_file_bytes: 4194304
+    max_bytes: 16777216
+    max_pixels: 12000000
+    max_pages: 80
+    max_duration: 60s
+    max_concurrent: 3
+    timeout: 90s
+    ttl: 24h
+    pools:
+      ears:
+        operation: transcribe
+        protocol: worker
+        model: local-stt
+        endpoints: [http://127.0.0.1:8821/run, http://127.0.0.1:8822/run]
+        users: [alice]
+        capacity: 2
+        unit: second
+      narrator:
+        operation: speech
+        protocol: worker
+        model: local-tts
+        endpoints: [http://127.0.0.1:8823/run]
+        users: [alice]
+        capacity: 1
+        unit: character
+        voices:
+          calm: {voice: reader, instructions: "Speak slowly and clearly."}
+```
+
+Each pool has **one operation, protocol, model and trust boundary**. Register
+full submission URLs, not base URLs. Replicas rotate at admission; no retries
+or fallback. Use numeric loopback HTTP(S) or exact public HTTPS endpoints on
+443. For hosted pools enable `allow_remote`, grant `media:remote`, and obtain
+per-operation `allow_remote: true`. Set `key_env` to a dedicated bearer token
+environment variable name when required. Credentials never come from callers.
+Quota bytes count original files per owner; leave room for base64, metadata
+and other encrypted records in the global quota. Each runtime request and
+reply limit must fit base64 plus metadata. Maximum 40 million pixels, 1,000
+pages, one hour duration and one hour processing timeout.
+
+| Operation | Input | Output | Protocols |
+| --- | --- | --- | --- |
+| `vision` | image + prompt | text | worker, openai Chat Completions |
+| `audio`, `video` | corresponding file + prompt | text | worker |
+| `transcribe` | audio, optional prompt | text | worker, openai audio/transcriptions |
+| `image`, `edit` | prompt; edit also requires an image | image | worker, openai images/generations or images/edits (GPT Image base64 PNG) |
+| `music`, `movie` | prompt | audio or video respectively | worker, replicate |
+| `speech` | text + persona | PCM16 WAV | worker, openai audio/speech (raw 24 kHz PCM) |
+| `realtime` | manual PCM turn + persona | streamed PCM and text | openai Realtime WebSocket |
+
+`worker` receives one JSON POST: `operation`, `model`, `prompt`, plus
+`type` (MIME) and `data` (standard base64) for input files, or `voice` and
+`instructions` for speech. Return HTTP 2xx `application/json` containing
+`{"text":"..."}` or `{"type":"image/png","data":"..."}` with the appropriate
+MIME type and bytes. No URL results, paths, tools or redirects. A disconnect
+means stop processing. Deploy workers with logging and retention disabled
+for speech. `speech` and `realtime` require named `voices`.
+
+Example hosted pool entries **under `pools`**, subject to all hosted grants:
+
+```yaml
+live:
+  protocol: openai
+  operation: realtime
+  model: gpt-realtime
+  endpoints: [https://api.openai.com/v1/realtime]
+  key_env: LLMGW_VOICE_TOKEN
+  users: [alice]
+  capacity: 1
+  unit: second
+  voices: {calm: {voice: marin, instructions: "Be concise."}}
+film:
+  protocol: replicate
+  operation: movie
+  model: "REPLACE_WITH_EXACT_64_HEX_VERSION"
+  endpoints: [https://api.replicate.com/v1/predictions]
+  output_hosts: [replicate.delivery]
+  key_env: LLMGW_FILM_TOKEN
+  users: [alice]
+  capacity: 1
+  unit: call
+```
+
+Use a separate pinned prediction version for music. The model must accept
+`input.prompt` and return one file URL or a single-element URL array. Register
+each exact output host; file downloads receive no bearer token. For Realtime
+use the HTTPS handshake URL without query; the gateway selects the model,
+manual turn detection and `gpt-4o-mini-transcribe` input transcription.
+`unit` is `call`, `image` (image operations), `character` (speech), or
+`second` (audio/video, including both directions for Realtime). Optional
+`usd_per_unit` is a nonnegative estimate, not a provider invoice. Omit for
+unknown price. See [processor installation](operations.md#media-processors)
+and [clients](clients.md#media-and-talk).
+
 ### Research sources
 
 With `api_keys` configured, operators can enable [one-page retrieval](clients.md#registered-research-pages)

@@ -1501,6 +1501,27 @@ inbox. When the policy allows it again, it catches up once unless it was
 manually paused. Restoring a backup also restores the saved series state;
 review the recurrence policy before starting a restored instance.
 
+## Private media and spoken turns
+
+The [media library](clients.md#media-and-talk) is separate from legacy text
+attachments and conversation history. Files belong to the durable owner and
+username, not a session. They are encrypted with assistant state and included
+in assistant backups, never copied into a fork, share, transfer or relink.
+Uploading or generating a file does not attach it to a model request. A new
+conversion or edit has its own ID and expiry. Deleting the original neither
+deletes derivatives nor recalls provider disclosures.
+
+Staged Talk recognizes audio without saving it. Explicitly sending reviewed
+text uses normal session generation, including the existing routing and
+accounting policy. Queue and child handoff use the same durable receipts,
+authorization, budgets and capacity limits as typed work. Realtime instead
+claims one ordinary, unarchived, non-agent parent session and opens one
+provider connection. It sends no previous turns unless separately authorized;
+only prior user and assistant text from the selected context is eligible.
+It commits the final transcript pair under the original session revision,
+not a second chat generation. Partial output and microphone bytes stay out
+of durable session state. Refresh after interruption to check for a commit.
+
 ## Private text attachments
 
 An owner can keep named UTF-8 text files in the encrypted assistant store,

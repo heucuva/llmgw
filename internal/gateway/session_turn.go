@@ -420,7 +420,7 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 		noteDigest = workDigest([]any{"skills", input.Skills, noteDigest})
 	}
 
-	if input.Detach && (req.Context().Value(webChatKey{}) != nil || !handler.router.permissions.allows(entry.Username, scopeSessionDetach) || handler.config.Sessions.MaxDetached == 0) {
+	if input.Detach && (req.Context().Value(webChatKey{}) != nil && req.Context().Value(talkHandoffKey{}) != true || !handler.router.permissions.allows(entry.Username, scopeSessionDetach) || handler.config.Sessions.MaxDetached == 0) {
 		writeError(out, http.StatusForbidden, "detached session turns are not enabled for this user")
 		return
 	}

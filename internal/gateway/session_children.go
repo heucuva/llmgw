@@ -110,7 +110,7 @@ func (handler *Handler) delegateSession(out http.ResponseWriter, req *http.Reque
 
 	child := conversation{ID: rand.Text(), Parent: parent, Agent: input.Agent, AgentRevision: input.AgentRevision}
 	var flight *sessionFlight
-	err = handler.withSessions(entry, func(index sessionIndex, owner string, now time.Time, policy SessionPolicy) (bool, error) {
+	err = handler.withSessionContext(req.Context(), entry, func(index sessionIndex, owner string, now time.Time, policy SessionPolicy) (bool, error) {
 		session := index.Sessions[parent]
 		if session == nil || session.Owner != owner || session.Username != entry.Username {
 			return false, errSessionMissing

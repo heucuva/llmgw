@@ -1,5 +1,6 @@
 import { icons } from './vendor.js';
 import { mountApp } from './mcp-app.js';
+import { mediaPanel } from './media.js';
 
 icons();
 const byId = id => document.getElementById(id);
@@ -12,6 +13,9 @@ const workspace = byId('workspace');
 const notice = byId('notice');
 const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 let grant, expiryTimer, current, draft, active;
+const closeMedia = mediaPanel(() => grant, () => current, () => {
+  if (grant && current) byId('refresh').click();
+}, () => reset('Sign-in expired.'));
 let appLease, unmount, appExpiry;
 const appDialog = byId('app-dialog');
 const appList = byId('app-list');
@@ -99,6 +103,7 @@ function controls() {
 }
 
 function reset(message = '') {
+  closeMedia();
   closeApp();
   active?.abort();
   active = grant = current = draft = null;
@@ -126,6 +131,7 @@ function reset(message = '') {
 function checkExpiry() {
   if (!grant) return;
   byId('apps').hidden = !grant.apps;
+  byId('media').hidden = !grant.media;
   const remaining = Date.parse(grant.expires_at) - Date.now();
   if (!(remaining > 0)) {
     reset('Sign-in expired.');

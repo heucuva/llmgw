@@ -48,6 +48,20 @@ label { display: block; margin: 20px 0 7px; font-weight: 720 }
 #theme label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px }
 h1 { font-size: 20px; font-weight: 780 }
 h2 { font-size: 17px }
+#media-panel { width: min(620px, 96vw); max-height: 92dvh; overflow: auto }
+#media-panel .toolbar { position: sticky; top: 0; background: var(--surface); padding: 8px 0; z-index: 1 }
+#media-panel .toolbar h2 { margin-right: auto }
+#media-panel summary { cursor: pointer; font-weight: 750; margin-top: 12px }
+#media-panel label { margin: 10px 0 }
+#media-panel select { padding: 7px; border-radius: 6px; color: inherit; background: var(--paper); font: inherit; max-width: 100% }
+#media-panel .actions { flex-wrap: wrap; margin-block: 10px }
+#media-panel pre { max-height: 15em; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere }
+#media-panel input[type=checkbox] { width: auto }
+#media-preview > * { display: block; max-width: 100%; max-height: 32dvh; margin-top: 10px }
+#media-preview a { color: var(--accent); overflow-wrap: anywhere }
+#talk-hold { touch-action: none; user-select: none }
+#talk-status.recording { color: var(--danger) }
+#talk { border-top: 1px solid var(--rule); margin-top: 18px; padding-block: 14px }
 p, small, #draft-state { color: var(--muted); font-size: 13px; overflow-wrap: anywhere }
 #entry { display: grid; place-items: center; overflow: auto; padding: 24px; background: linear-gradient(115deg, var(--surface), var(--paper)) }
 #login { width: min(100%, 368px); padding-bottom: 5dvh }

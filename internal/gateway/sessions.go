@@ -17,6 +17,7 @@ import (
 const sessionFormat = 1
 
 type SessionPolicy struct {
+	Media                 *MediaPolicy         `json:"media,omitempty"`
 	Coding                *CodingPolicy        `json:"coding,omitempty"`
 	Skills                *SkillPolicy         `json:"skills,omitempty"`
 	Incognito             *IncognitoPolicy     `json:"incognito,omitempty"`
@@ -39,6 +40,7 @@ type SessionPolicy struct {
 }
 
 type sessionIndex struct {
+	Media       map[string]*storedMedia      `json:"media,omitempty"`
 	Reports     map[string]*storedReport     `json:"reports,omitempty"`
 	Coding      map[string]*codingSession    `json:"coding,omitempty"`
 	Skills      map[string]*learnedSkill     `json:"skills,omitempty"`
@@ -379,6 +381,12 @@ func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bo
 			changed = true
 		}
 	}
+
+	pruned, err := index.initMedia(now)
+	if err != nil {
+		return sessionIndex{}, false, err
+	}
+	changed = changed || pruned
 
 	return index, changed, nil
 }

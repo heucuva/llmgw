@@ -215,6 +215,77 @@ automation, durable queue or automatic retry. Expiry, revocation, key
 rotation, profile drain or process exit invalidate access. Do not rely on
 these notifications for durable reminders.
 
+## Media and Talk
+
+Use the direct numeric-loopback listener with a named key. These commands
+do not start a gateway or load an operator profile. `--api-key-file` and
+`--api-key-env` work as for WebChat. [Enable pools](configuration.md#private-media-and-talk)
+first. For example:
+
+```powershell
+llmgw media capabilities --api-key-env LLMGW_KEY
+llmgw media upload --input .\report.pdf --type application/pdf --api-key-env LLMGW_KEY
+llmgw media list --api-key-env LLMGW_KEY
+llmgw media extract --id FILE_ID --api-key-env LLMGW_KEY
+llmgw media convert --id VIDEO_ID --type image/png --name still.png --api-key-env LLMGW_KEY
+llmgw media run --pool film --text-file .\prompt.txt --name clip.mp4 --allow-remote --api-key-env LLMGW_KEY
+llmgw media get --id FILE_ID --output .\copy.pdf --api-key-env LLMGW_KEY
+llmgw media delete --id FILE_ID --api-key-env LLMGW_KEY
+llmgw talk listen --input .\sample.wav --pool ears --api-key-env LLMGW_KEY
+llmgw talk listen --mic --pool ears --api-key-env LLMGW_KEY
+llmgw talk say --pool narrator --persona calm --text-file .\message.txt --play --api-key-env LLMGW_KEY
+llmgw talk reply --session ID --revision REV --pool narrator --persona calm --text-file .\reviewed.txt --api-key-env LLMGW_KEY
+llmgw talk realtime --session ID --revision REV --mic --pool live --persona calm --allow-remote --play --api-key-env LLMGW_KEY
+```
+
+Talk input is mono 24 kHz signed PCM16 WAV. On Windows, `--mic` opens the
+device only while holding Space in an interactive console. Release to submit.
+M, Escape, losing console focus or the recording cutoff discards the turn.
+Ctrl+C interrupts the command. Without `--play` synthesized audio is returned
+as base64 JSON, not played. Do not redirect private output to shared logs.
+`reply` submits reviewed text through normal session routing and requests
+successive speech chunks. For longer work replace `reply` with `queue` or
+`delegate`, omit voice flags and, for delegation, add `--agent NAME
+--agent-revision REV`. `talk capabilities --session ID` lists permitted
+children. Accepted detached tasks continue after disconnect.
+
+In WebChat select a conversation, then **Media & Talk**. The private library
+supports upload, preview/playback, download, extraction, conversion, processing
+and deletion. To speak, choose a recognition pool and optional voice, hold
+**Hold to talk** (or Space while focused), allow microphone access, then
+release. Review or correct the text before sending, queuing or delegating.
+With **Realtime** selected, release sends audio directly for a spoken reply;
+history is a separate one-turn choice. Press again to interrupt playback.
+Mute or Stop discards active capture and interrupts processing. Closing the
+panel releases media resources. Reopening it never restarts the microphone.
+
+### Media HTTP API
+
+All actions use authenticated JSON `POST /v1/media/ACTION`, with the same
+paths under the dedicated WebChat origin using a browser grant. Unknown
+fields are rejected. Use `{}` for `list` or `capabilities` (optionally
+`session` for agent choices). `upload` takes `name`, `type` and base64
+`data`. `get`, `delete`, `extract` take `id`; `get` returns `file` metadata
+and `data`, `extract` returns numbered `pages` with `text`. `convert` also
+requires target `type` and `name`. `run` takes `pool`, `prompt` and, as
+appropriate, source `id`, output `name`, `persona` and `allow_remote`.
+Example: `{"pool":"describe","id":"FILE_ID","prompt":"Describe the image"}`.
+Binary writes return immutable metadata including ID, digest and expiry.
+Text responses and generated file metadata include a separate `charge`.
+
+`listen`, `say`, `realtime`, `queue` and `delegate` require
+`activated:true`. `listen` takes `pool` and WAV `data`; `say` takes
+`pool`, `prompt` and `persona`. For `realtime` supply `pool`, `persona`,
+WAV `data`, selected `session`, unquoted `revision` and unique `turn`;
+optionally `allow_history:true` (`--allow-history` in the CLI).
+The response is NDJSON with `event`: `user`, `delta`, `assistant` carry
+`text`; `audio` carries base64 raw 24 kHz mono PCM16 in `audio`. Only
+`done` with a new `revision` and `charge` confirms commit. On `interrupted`
+or a broken connection stop playback and refresh; never resend automatically.
+`queue` and `delegate` take `session`, `revision`, `turn` and reviewed
+`prompt`, **not audio**. Delegation also requires `agent` and `agent_revision`.
+Normal chat uses the [session turn API](sessions.md) separately.
+
 ## Windows read-aloud
 
 On Windows, `speech voices` lists the installed Microsoft system voices

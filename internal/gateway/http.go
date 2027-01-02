@@ -271,6 +271,7 @@ type router struct {
 }
 
 type Handler struct {
+	media    mediaRuntime
 	coding   codingHub
 	mcp      mcpHub
 	runtimes *runtimeFleet
@@ -303,6 +304,7 @@ type Handler struct {
 }
 
 func (handler *Handler) Close() error {
+	handler.stopMedia()
 	handler.stopReports()
 	handler.coding.close()
 	for _, slot := range handler.config.extensions {
@@ -570,6 +572,9 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 			handler.turns = make(map[string]*sessionFlight)
 			if config.Sessions.Coding != nil {
 				handler.registerCoding(register)
+			}
+			if config.Sessions.Media != nil {
+				register("POST /v1/media/{action}", scopeMediaRead, handler.serveMedia)
 			}
 			handler.registerConversationRoutes(register)
 			if config.ListenerAccess.Identity != nil {

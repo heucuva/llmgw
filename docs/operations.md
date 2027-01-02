@@ -193,6 +193,33 @@ not checkpoint unsaved changes. Confirmed `revoke` replaces saved state
 with an encrypted revocation record. Use a different name for new work.
 Revoking a local profile does not log out other devices or undo site activity.
 
+## Media processors
+
+Native formats are PNG, JPEG, UTF-8 plain text, DOCX and PCM16 WAV
+(one or two channels). PDF extraction requires Poppler `pdftotext`.
+MP4, WebM, MP3 and Ogg require FFprobe and FFmpeg; use streamable media
+with supported codecs. Convert between PNG/JPEG, extract a PNG video still,
+or convert an audio track to mono 24 kHz WAV. A scan without extractable
+text needs separate OCR. DOCX references follow explicit or last-rendered
+page breaks, not a new print layout.
+
+Install and maintain trusted tools separately, including their libraries.
+Under `sessions.media.tools` add only the required `pdftotext`, `ffmpeg` and
+`ffprobe` keys, each with `path` (absolute local executable) and `sha256`
+(64 hex digits; on Windows use `Get-FileHash -Algorithm SHA256`). The
+gateway verifies each executable before use, fixes arguments and demuxers,
+pipes content, bounds output and removes its temporary working directory.
+Run under a low-privilege OS account; the working directory is not a sandbox.
+
+The admin overview reports pool configuration and aggregate admission,
+failure, concurrency, units and estimated costs for the running process.
+It has no private file or audio viewer. Admission is bounded, not a durable
+media queue. Disconnect or shutdown interrupts pending work; cancellation of
+known prediction IDs is best effort. Check provider billing before resubmitting,
+including after timeouts, invalid output or a final vault quota failure.
+Expired files are pruned on successful assistant-state access. Existing
+encrypted backups may still contain deleted files until separately retired.
+
 ## Research jobs
 
 [Reports](clients.md#web-search-and-reports) share the encrypted assistant

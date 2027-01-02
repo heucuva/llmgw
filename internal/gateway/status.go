@@ -39,6 +39,7 @@ type FileReadStats struct {
 }
 
 type Status struct {
+	Media map[string]MediaStats `json:"media,omitempty"`
 	CapacityStats
 	FileReadStats
 	ProviderAccounts map[string]providerStatus `json:"provider_accounts,omitempty"`
@@ -564,6 +565,17 @@ func (handler *Handler) status(admin bool) Status {
 		}
 	}
 
+	if admin && handler.config.Sessions != nil && handler.config.Sessions.Media != nil {
+		handler.media.mu.Lock()
+		result.Media = make(map[string]MediaStats)
+		for name, pool := range handler.config.Sessions.Media.Pools {
+			s := handler.media.stats[name]
+			s.Operation, s.Unit = pool.Operation, pool.Unit
+			s.Capacity, s.Remote, s.USD = pool.Capacity, pool.remote(), pool.USD
+			result.Media[name] = s
+		}
+		handler.media.mu.Unlock()
+	}
 	result.Change = handler.change
 	result.Models = slices.DeleteFunc(result.Models, func(model ModelStatus) bool { return len(model.Pools) == 0 })
 	for index := range result.Models {

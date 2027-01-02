@@ -68,7 +68,7 @@ func (application *app) root() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-			if application.path != "" || cmd.Name() == "webchat" || cmd.Name() == "cli" && cmd.Flags().Changed("session") {
+			if application.path != "" || cmd.Name() == "webchat" || cmd.Name() == "media" || cmd.Name() == "talk" || cmd.Name() == "cli" && cmd.Flags().Changed("session") {
 				return nil
 			}
 
@@ -93,6 +93,7 @@ func (application *app) root() *cobra.Command {
 	root.AddCommand(application.models(), application.providers(), application.assistant())
 	root.AddCommand(webChatCommand())
 	root.AddCommand(application.acp())
+	root.AddCommand(mediaCommand(false), mediaCommand(true))
 	root.AddCommand(application.setup(), application.cli(), application.serve(), application.status(), application.cache(), npuCommand())
 	application.workflowCommands(root)
 	rootCommands.addTo(root)

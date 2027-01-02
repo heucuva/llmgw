@@ -39,6 +39,7 @@
         <button aria-label="Search" title="Search"><i data-lucide="search"></i></button>
       </form>
       <button id="apps" hidden>Open MCP App</button>
+      <button id="media" hidden>Media &amp; Talk</button>
       <dialog id="app-dialog"><button id="close-app">Close app</button><div id="app-list"></div></dialog>
       <h2>Conversations</h2>
       <nav id="list" aria-label="Conversations"></nav>
@@ -69,6 +70,56 @@
       </footer>
     </section>
   </main>
+  <dialog id="media-panel" aria-labelledby="media-title">
+    <div class="toolbar">
+      <h2 id="media-title">Private media</h2>
+      <button id="media-cancel">Stop</button>
+      <button id="media-close">Close</button>
+    </div>
+    <p id="media-state" role="status"></p>
+    <details id="media-library" open>
+      <summary>Owner library</summary>
+      <label>Saved files <select id="media-files"></select></label>
+      <div class="actions">
+        <button id="media-get">Preview</button><button id="media-extract">Extract pages</button>
+        <button id="media-delete">Delete</button>
+      </div>
+      <div id="media-preview"></div>
+      <label>Upload a file <input id="media-file" type="file"></label>
+      <div class="actions"><button id="media-upload">Upload</button>
+        <select aria-label="Convert to" id="media-type"><option>image/png</option><option>image/jpeg</option><option>audio/wav</option></select>
+        <button id="media-convert">Convert</button>
+      </div>
+      <label>Output filename for conversion or generation <input id="media-name" autocomplete="off"></label>
+      <label>Processing pool <select id="media-pool"></select></label>
+      <label>Voice <select id="media-persona"></select></label>
+      <label>Prompt or text <textarea id="media-prompt" rows="2"></textarea></label>
+      <button id="media-run">Run once</button>
+      <pre id="media-result"></pre>
+    </details>
+    <section id="talk" hidden>
+      <h2>Talk</h2>
+      <p id="talk-session"></p>
+      <label>Recognition or Realtime <select id="talk-pool"></select></label>
+      <label>Reply voice pool <select id="talk-voice"></select></label>
+      <label>Persona <select id="talk-persona"></select></label>
+      <label id="talk-history-option" hidden><input type="checkbox" id="talk-history"> Send this conversation’s previous text to Realtime once</label>
+      <p>Hold to record. Release to transcribe for review, or to send directly in Realtime. Microphone audio is never saved here.</p>
+      <div class="actions">
+        <button class="primary" id="talk-hold">Hold to talk</button>
+        <button id="talk-mute" aria-pressed="false">Mute</button>
+        <strong id="talk-status" role="status">Mic off</strong>
+      </div>
+      <div id="talk-review">
+        <label>Review transcript <textarea id="talk-text" rows="3" spellcheck="false"></textarea></label>
+        <div class="actions">
+          <button id="talk-send">Send to chat</button><button id="talk-queue">Queue text</button>
+          <select id="talk-agent" aria-label="Child agent"></select><button id="talk-delegate">Delegate text</button>
+        </div>
+      </div>
+      <pre id="talk-result" aria-live="polite"></pre>
+    </section>
+  </dialog>
   <dialog id="create" aria-labelledby="new-title">
     <form id="new-form">
       <h2 id="new-title">New conversation</h2>

@@ -78,6 +78,11 @@ const (
 	scopeResearchWeb     = "research:web"
 	scopeResearchNative  = "research:native"
 	scopeResearchReport  = "research:report"
+	scopeMediaRead       = "media:read"
+	scopeMediaWrite      = "media:write"
+	scopeMediaRun        = "media:run"
+	scopeMediaRemote     = "media:remote"
+	scopeTalk            = "talk:use"
 	scopeNotifyPair      = "notifications:pair"
 	scopeNotifySend      = "notifications:send"
 	scopePair            = "identity:pair"
@@ -117,6 +122,8 @@ func (access ListenerAccess) InferenceLimitCoverage() (limited, total int) {
 
 func listenerScope(scope string) bool {
 	switch scope {
+	case scopeMediaRead, scopeMediaWrite, scopeMediaRun, scopeMediaRemote, scopeTalk:
+		return true
 	case scopeResearchWeb, scopeResearchNative, scopeResearchReport:
 		return true
 	case scopeCodingRead, scopeCodingRun, scopeCodingImport, scopeCodingApprove, scopeCodingDelegate, scopeCodingA2A:

@@ -16,6 +16,12 @@ const (
 	scopeEmbeddings      = "embeddings"
 	scopeModels          = "models:read"
 	scopeAgentCardsRead  = "agent-cards:read"
+	scopeCodingRead      = "coding:read"
+	scopeCodingRun       = "coding:run"
+	scopeCodingImport    = "coding:import"
+	scopeCodingApprove   = "coding:approve"
+	scopeCodingDelegate  = "coding:delegate"
+	scopeCodingA2A       = "coding:a2a"
 	scopeStatus          = "status:read"
 	scopeHealth          = "health:read"
 	scopeProgress        = "progress:read"
@@ -108,6 +114,8 @@ func (access ListenerAccess) InferenceLimitCoverage() (limited, total int) {
 
 func listenerScope(scope string) bool {
 	switch scope {
+	case scopeCodingRead, scopeCodingRun, scopeCodingImport, scopeCodingApprove, scopeCodingDelegate, scopeCodingA2A:
+		return true
 	case scopeSkillRead, scopeSkillUse, scopeSkillWrite, scopeSkillShare, scopeExtensions:
 		return true
 	case scopeDecide, scopeFileRoute, scopeMCPConnect, scopeMCPServe, scopeMCPApp:

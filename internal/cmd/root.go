@@ -92,6 +92,7 @@ func (application *app) root() *cobra.Command {
 	root.AddCommand(extensionsCommand(), skillsCommand(), browserCommand(), recoveryCommand(), diagnosticsCommand())
 	root.AddCommand(application.models(), application.providers(), application.assistant())
 	root.AddCommand(webChatCommand())
+	root.AddCommand(application.acp())
 	root.AddCommand(application.setup(), application.cli(), application.serve(), application.status(), application.cache(), npuCommand())
 	application.workflowCommands(root)
 	rootCommands.addTo(root)

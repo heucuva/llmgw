@@ -175,6 +175,33 @@ It does not edit `PATH`. The executable search order is `runtime.ollama_binary`,
 the portable Windows installation, then `PATH`. If you change
 `runtime.ollama_port`, update the local model URLs as well.
 
+## Coding runtime lifecycle
+
+1. Prepare a dedicated home, register the real workspace, and verify the
+   executable digest for each [coding runtime](configuration.md#coding-runtimes).
+   Sign in using the intended CLI and that home's `CODEX_HOME` (`.codex`)
+   or `CLAUDE_CONFIG_DIR` (`.claude`), not the operator's normal profile.
+   For Claude Code use v2.1.268 or later: earlier `auth status` responses
+   lack `configDirectory`. For ACP, verify the adapter's own account policy.
+2. Grant only the needed [listener scopes](security.md). Restart, check
+   `list`, and use a [coding session](clients.md#coding-sessions) or the
+   ACP bridge. The gateway checks direct CLI sign-in before sending a
+   prompt. A failed check never selects an API key or gateway provider.
+   Consult the CLI or hosted account for actual charges; reported usage
+   is not a gateway invoice.
+3. After an interruption, inspect the workspace and external task before
+   sending anything else. Stopping a child cannot undo changes. A remote
+   peer may still be working if its cancellation was not confirmed.
+   Non-resumable ACP sessions lose their process on idle expiry, drain or
+   restart. Start a new session explicitly if continued work is needed.
+4. Before changing a registration, use `forget` on any inactive native
+   records you no longer need. Changed registrations **retain** prior
+   records and thread names without rebinding or exposing them. Restore
+   the original registration to access them. Inbound A2A contexts are
+   also retained and cannot be forgotten via the coding API. Both count
+   against the owner's `max_sessions` and the assistant vault quota.
+   Size these limits for retention and reuse A2A `contextId` for follow-ups.
+
 ## Extension lifecycle
 
 Configure [trusted slots](configuration.md#native-extension-host) first.

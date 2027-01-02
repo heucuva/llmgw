@@ -524,8 +524,115 @@ These cards support discovery only. They omit agent instructions, revisions,
 project names and paths, delegation settings, users, limits and session data.
 The empty `a2a_operations` array is intentional: this is **not** an
 [A2A 1.0 AgentCard](https://a2a-protocol.org/v1.0.0/specification/#441-agentcard)
-or service. There is no well-known card URL, task submission or messaging
-interface. Reading a card never starts inference.
+or service. Reading a card never starts inference. The separate A2A task
+service below requires its own registration and permissions.
+
+## Coding sessions
+
+Configure [coding runtimes](configuration.md#coding-runtimes) first. Use
+direct native loopback requests with the listener bearer key and the
+[coding scopes](security.md). POST JSON to `/v1/coding/ACTION`:
+
+| Action | Request and result |
+| --- | --- |
+| `list` | `{}` returns permitted registrations, billing modes, workspace names and session handles. |
+| `new` | `{"runtime":"editor","workspace":"project","thread":"review-42"}` creates a private handle. Omit `workspace` for hosted peers. `thread` is an optional unique owner-local name. No prompt is sent. |
+| `send` | `{"id":"SESSION","message_id":"UNIQUE","prompt":"Review the change."}` starts a turn; subsequent sends resume that native conversation. |
+| `get` | `{"id":"SESSION"}` or `{"thread":"review-42"}` returns the session, tasks, live text, pending permission and any delegation proposal. |
+| `decide` | `{"id":"SESSION","task":"TASK","review":"REVIEW","approved":true}` answers the current permission once. Use `false` to deny. Show the full operation and details before approving. |
+| `steer` | `{"id":"SESSION","task":"TASK","prompt":"Check the tests first."}` steers the current Codex turn. Unsupported adapters return 422; cancel and explicitly send another message if desired. |
+| `cancel` | `{"id":"SESSION","task":"TASK"}` stops that turn. A hosted cancellation without confirmation is interrupted, not reported as a confirmed remote stop. |
+| `forget` | `{"id":"SESSION"}` removes the inactive gateway record and releases its thread and idle process. It does not delete external history. |
+
+Poll `get` until the task leaves `running`. Results are `completed`,
+`failed`, `canceled` or `interrupted`. Reuse the original `message_id` for
+an identical retry; use a fresh one for intentional new work. Only one
+turn can run on a session at a time. The gateway checkpoints native IDs and
+tasks in encrypted assistant state. It never automatically resends uncertain
+work. Inspect external effects before resuming. ACP adapters without load
+or resume retain a process until idle expiry; after loss, that session is
+unavailable, not silently replaced. `billing` distinguishes `cli-managed`
+from `hosted-peer`. Per-task `usage` contains reported token counts or
+`reported_usd` when available; missing values are **unknown**, not zero
+or gateway API charges.
+
+Inbound contexts and records bound to a changed registration remain
+[retained and counted](operations.md#coding-runtime-lifecycle). They are
+not available to `forget`.
+
+### Native session catalog
+
+Send `catalog` with `runtime` and `workspace`. Review the returned title
+and opaque `review`. Repeat that selection with `review` at `attach` to
+continue the native session or `import` to copy a read-only text snapshot
+when `can_import` is true. The gateway rechecks the catalog; never pass a
+native ID, file path, arbitrary working directory or login credential.
+Availability depends on the adapter: ACP needs `session/list` and load
+or resume; snapshot import requires load. Codex uses `thread/list` and
+`thread/read`. Claude reads bounded workspace-matching session JSONL files
+under the dedicated home. Attach does not copy the transcript; the native
+harness may use its own prior context on the next turn.
+
+### Peer delegation and replies
+
+`delegate` takes a parent `id`, approved peer `runtime`, its `workspace`
+when local, a fresh `message_id`, explicit `prompt` and optional child
+`thread`. It returns a distinct child session. Use `send` on that handle
+for follow-ups. No parent history, permissions or tools are forwarded.
+
+A harness can instead propose a delegation by returning exactly:
+
+```json
+{"llmgw_delegate":{"runtime":"reviewer","workspace":"project","prompt":"Check this plan."}}
+```
+
+Nothing is sent automatically. Review `proposal` from `get`; submit its
+exact target and prompt with the parent `id`, `message_id`, `review` and
+`approved:true` to `delegate`. To deliver a completed child reply back to
+the parent, use `deliver` with the child `id`, child `task`, exact answer
+as `prompt`, a new `message_id` and `approved:true`. This starts a parent
+turn. Delivery is deduplicated by child task.
+
+### ACP IDE bridge
+
+Configure an IDE's ACP stdio command to run:
+
+```powershell
+llmgw --config D:\profiles\local.yaml acp --runtime editor --workspace project --api-key-env LLMGW_IDE_KEY
+```
+
+Use `--api-key-file` instead for a private listener token file. The bridge
+reserves stdin and stdout for ACP v1 JSON lines. It supports initialization,
+session creation, listing, loading with text replay, text prompts, progress,
+one-time permission responses and cancellation. The IDE's `cwd` must match
+the configured workspace. Additional directories, client MCP servers,
+terminal and filesystem RPCs are not granted. Disconnecting the IDE
+requests cancellation of the active turn.
+
+### A2A text tasks
+
+With `inbound` configured, authenticated local callers can discover
+`GET /.well-known/agent-card.json`. Use the advertised A2A 1.0 HTTP+JSON
+interface with `A2A-Version: 1.0` and the listener bearer key:
+
+```http
+POST /a2a/message:send
+Content-Type: application/json
+
+{"message":{"messageId":"msg-1","role":"ROLE_USER","parts":[{"text":"Review the changes."}]},"configuration":{"returnImmediately":true}}
+```
+
+Omit `returnImmediately` to wait. Use the returned `contextId` on a
+subsequent message to continue the conversation. Read `GET /a2a/tasks/ID`,
+list `GET /a2a/tasks` (including `contextId`, `status`, `pageSize`,
+`pageToken`, `historyLength`, `statusTimestampAfter` and `includeArtifacts`
+filters), or `POST /a2a/tasks/ID:cancel` with `{}`. Inbound tasks use
+separate owner-bound contexts, never automatically delegate or grant tool
+permissions, and do not expose private native sessions. This text interface
+does not advertise streaming, push subscriptions or file transfer.
+Outbound `a2a` registrations use their own bearer variable, not the listener
+key; the gateway sends text, polls tasks and requests cancellation only
+at the configured peer.
 
 ## OpenAI clients
 

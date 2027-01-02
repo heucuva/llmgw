@@ -271,6 +271,7 @@ type router struct {
 }
 
 type Handler struct {
+	coding   codingHub
 	mcp      mcpHub
 	runtimes *runtimeFleet
 	http.Handler
@@ -301,6 +302,7 @@ type Handler struct {
 }
 
 func (handler *Handler) Close() error {
+	handler.coding.close()
 	for _, slot := range handler.config.extensions {
 		slot.close()
 	}
@@ -560,6 +562,9 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 
 		if config.Sessions != nil {
 			handler.turns = make(map[string]*sessionFlight)
+			if config.Sessions.Coding != nil {
+				handler.registerCoding(register)
+			}
 			handler.registerConversationRoutes(register)
 			if config.ListenerAccess.Identity != nil {
 				handler.identity = newIdentityRuntime(config)

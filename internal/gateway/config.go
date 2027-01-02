@@ -268,6 +268,10 @@ func (config Config) Validate() error {
 			return err
 		}
 
+		if err := config.validateCoding(); err != nil {
+			return err
+		}
+
 		if config.Sessions.AllowThreadLinks && config.ListenerAccess.Identity == nil {
 			return errors.New("sessions.allow_thread_links requires listener_access.identity")
 		}

@@ -334,6 +334,12 @@ listener_access:
 | `embeddings` | Embed inputs in an accessible space. |
 | `models:read` | Model list and detail. Embedding aliases also require `embeddings`. |
 | `agent-cards:read` | Read explicitly [published agent descriptions](clients.md#native-agent-cards) on direct loopback, subject to each agent's allowlist. No A2A operations. |
+| `coding:read` | List permitted [coding runtimes and sessions](clients.md#coding-sessions) and read owned task text, progress and review details. |
+| `coding:run` | With coding read access, create, send, steer, cancel and forget sessions. This grants use of the configured CLI identity, actual workspace or hosted peer, not gateway inference. |
+| `coding:import` | With coding read and run, enumerate native sessions, attach or copy reviewed text into encrypted storage. |
+| `coding:approve` | With coding read and run, decide an exact, supported permission request once. No permanent approval. |
+| `coding:delegate` | With coding read and run, send an explicit message to a registered peer or deliver a reviewed child reply. |
+| `coding:a2a` | With `coding:run` and an inbound assignment, use the authenticated A2A text interface. No native session browsing or permission approval. |
 | `research:read` | List permitted [research sources](clients.md#registered-research-pages) and explicitly fetch their fixed public HTTPS pages. Requires per-source membership. No arbitrary URLs or automated use. |
 | `status:read` | Listener status, not administrative information. |
 | `health:read` | Enable and query [local health probes](operations.md#local-health-probes). Status codes only, without `status:read`, provider access or administration. |

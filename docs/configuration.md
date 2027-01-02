@@ -1623,6 +1623,71 @@ absolute local files to independent checksums, never commands to execute.
 Keep administrator-only material outside these roots. The
 [library API](sessions.md#reviewed-skills) does not install software.
 
+### Coding runtimes
+
+Add `coding` **under `sessions`** in an authenticated, assistant-vault-enabled
+profile. Omit it to disable coding sessions, the IDE bridge's listener API
+and A2A. For example:
+
+```yaml
+coding:
+  max_sessions: 32
+  max_concurrent: 4
+  max_bytes: 1048576
+  timeout: 10m
+  idle_ttl: 5m
+  runtimes:
+    editor:
+      user: alice
+      adapter: acp
+      executable: 'D:\tools\editor-acp.exe'
+      sha256: "REVIEWED_ADAPTER_SHA256"
+      home: 'D:\agents\alice-editor'
+      workspaces: {project: 'D:\src\example'}
+      permissions: [read, edit]
+      peers: [reviewer]
+    reviewer:
+      user: alice
+      adapter: codex
+      executable: 'D:\tools\codex.exe'
+      sha256: "REVIEWED_CODEX_SHA256"
+      home: 'D:\agents\alice-codex'
+      workspaces: {project: 'D:\src\example'}
+  inbound:
+    alice: {runtime: reviewer, workspace: project}
+```
+
+Register each runtime for **one listener user**. Give every local registration
+a separate private home, prepared and signed in outside llmgw. Use existing
+absolute, unlinked directories and a pinned executable, not a shell command.
+Optional fixed `args` precede adapter-specific arguments. `permissions`
+lists the kinds of requests that can be presented for **one-time** approval
+(`read`, `edit`, `execute`), not a grant. `peers` lists same-user targets
+for explicit delegation. `inbound` is optional; each entry exposes exactly
+one local assignment to that authenticated A2A caller.
+
+| Adapter | Runtime contract |
+| --- | --- |
+| `codex` | Native `app-server` stdio. Requires ChatGPT sign-in in `HOME/.codex`. Uses read-only sandbox and on-request approval, supports live steering. |
+| `claude` | Claude Code stream-JSON. Requires `auth status` to report a logged-in `claude.ai` account and the expected `HOME/.claude` config directory. No Console/API key fallback. |
+| `acp` | An installed ACP v1 stdio adapter for Copilot, Gemini, Muse or another approved harness. Use a separate registration per harness. The adapter owns sign-in, billing and native capabilities. |
+| `a2a` | Hosted HTTP+JSON text peer. Supply `user`, `adapter: a2a`, `url` (exact base without trailing slash) and `bearer_env`. No executable, home, workspace or local permissions. Non-loopback requires HTTPS and `allow_remote`. |
+
+Local children run **as the gateway OS user** in the actual project, not a
+private copy. Pins, a minimal environment and a dedicated home do not sandbox
+trusted programs or their descendants. Inspect their settings, project
+hooks, plugins, persistent permissions, account and billing before enabling.
+Do not reuse a home or hosted account across owners. The gateway neither
+supplies provider keys to children nor substitutes its inference pool.
+
+`max_sessions` is per owner; `max_concurrent` covers active operations and
+idle non-resumable ACP processes across the listener. `max_bytes` limits
+prompts, protocol lines, replies, progress and catalog data, within 16 MiB
+and the assistant quota. Allow room for protocol overhead. `timeout` is at
+most 24 hours and `idle_ttl` at most one hour. Changes require restart.
+Existing bindings require the same runtime registration. See
+[coding sessions and interoperability](clients.md#coding-sessions).
+
 ### Native extension host
 
 The public [Go SDK](../extension/extension.go) uses `llmgw.extension.v2`.

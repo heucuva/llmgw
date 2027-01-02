@@ -17,6 +17,7 @@ import (
 const sessionFormat = 1
 
 type SessionPolicy struct {
+	Coding                *CodingPolicy        `json:"coding,omitempty"`
 	Skills                *SkillPolicy         `json:"skills,omitempty"`
 	Incognito             *IncognitoPolicy     `json:"incognito,omitempty"`
 	LiveReplayBytes       units.ByteSize       `json:"live_replay_bytes,omitempty"`
@@ -38,6 +39,7 @@ type SessionPolicy struct {
 }
 
 type sessionIndex struct {
+	Coding      map[string]*codingSession    `json:"coding,omitempty"`
 	Skills      map[string]*learnedSkill     `json:"skills,omitempty"`
 	SkillRules  map[string]skillRule         `json:"skill_rules,omitempty"`
 	Flows       map[string]*hostedRun        `json:"hosted_runs,omitempty"`
@@ -231,6 +233,10 @@ func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bo
 
 	if index.Attachments == nil {
 		index.Attachments = make(map[string]storedAttachment)
+	}
+
+	if err := index.initCoding(); err != nil {
+		return sessionIndex{}, false, err
 	}
 
 	if err := index.initSkills(); err != nil {

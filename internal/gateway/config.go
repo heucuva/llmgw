@@ -99,6 +99,7 @@ func legacyCooldown(minutes int) (units.Duration, error) {
 }
 
 type Config struct {
+	control                *controlHub
 	Extensions             *ExtensionPolicy `json:"extensions,omitempty"`
 	extensions             map[string]*extensionSlot
 	MCP                    *MCPPolicy          `json:"mcp,omitempty"`
@@ -277,6 +278,10 @@ func (config Config) Validate() error {
 		}
 
 		if err := config.validateMedia(); err != nil {
+			return err
+		}
+
+		if err := config.validateControl(); err != nil {
 			return err
 		}
 

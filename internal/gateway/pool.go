@@ -70,6 +70,7 @@ func (busy *capacityError) Error() string {
 }
 
 type Endpoint struct {
+	node      *controlHub
 	extension *extensionSlot
 	contract  string
 	owned     *ownedRuntime
@@ -169,6 +170,9 @@ func (worker Endpoint) mappedEffort(requested string) string {
 }
 
 func (worker Endpoint) supports(needs requirements) bool {
+	if worker.node != nil && (needs.streaming || !slices.Contains(worker.node.policy.NodeModels[worker.Name].Users, needs.username)) {
+		return false
+	}
 	if worker.extension != nil && (needs.streaming || !worker.extension.available(needs.username)) {
 		return false
 	}
@@ -475,6 +479,9 @@ func newPool(config Config) *pool {
 		for _, member := range definition.Members {
 			model := config.Model(member.Model)
 			worker := definition.endpoint(*model, member)
+			if config.control != nil && config.control.policy.NodeModels[model.Name].Device != "" {
+				worker.node = config.control
+			}
 			worker.contract = config.ProviderContracts[model.Name]
 			for _, slot := range config.extensions {
 				if slot.rule.Model == model.Name {

@@ -232,14 +232,27 @@ func (gateway *router) sessionAnswer(ctx context.Context, chat conversation, use
 	return gateway.conversationAnswer(ctx, chat, sessionMessages(chat, user), parentLimit, nil)
 }
 
-func (gateway *router) conversationAnswer(ctx context.Context, chat conversation, messages json.RawMessage, parentLimit units.Count, live *liveTurn) (string, int) {
+type turnUsageKey struct{}
+
+func (gateway *router) conversationAnswer(ctx context.Context, chat conversation, messages json.RawMessage, parentLimit units.Count, live *liveTurn, effort ...string) (string, int) {
 	input := map[string]json.RawMessage{"messages": messages}
+	if len(effort) > 0 && effort[0] != "" {
+		input["reasoning_effort"] = planJSON(effort[0])
+	}
 	if parentLimit > 0 {
 		input["max_completion_tokens"] = planJSON(int(parentLimit))
 	}
 
 	data, status := gateway.generateConversation(ctx, ChatAPI, chat.modelAlias(), input, live)
 	defer clear(data)
+	if turn, ok := ctx.Value(turnUsageKey{}).(*sessionTurn); ok && status == http.StatusOK {
+		var fields chatUsageFields
+		if json.Unmarshal(data, &fields) == nil && fields.Usage != nil {
+			u := fields.Usage
+			turn.InputTokens = max(0, u.PromptTokens, u.InputTokens)
+			turn.OutputTokens = max(0, u.CompletionTokens, u.OutputTokens)
+		}
+	}
 	return sessionChatAnswer(data, status)
 }
 
@@ -319,7 +332,8 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 		return
 	}
 
-	if input.Live && (!input.Detach || input.Queue || !handler.nativeSession(req) ||
+	daily, isDaily := req.Context().Value(dailyKey{}).(DailyRequest)
+	if input.Live && (!input.Detach || input.Queue || !isDaily && !handler.nativeSession(req) ||
 		handler.config.Sessions.LiveReplayBytes == 0 || !handler.router.permissions.allows(entry.Username, scopeSessionLive)) {
 		writeError(out, http.StatusForbidden, "live attachment requires a permitted immediate native detached turn")
 		return
@@ -420,7 +434,10 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 		noteDigest = workDigest([]any{"skills", input.Skills, noteDigest})
 	}
 
-	if input.Detach && (req.Context().Value(webChatKey{}) != nil && req.Context().Value(talkHandoffKey{}) != true || !handler.router.permissions.allows(entry.Username, scopeSessionDetach) || handler.config.Sessions.MaxDetached == 0) {
+	if isDaily && (daily.Attachment != "" || daily.Effort != "") {
+		noteDigest = workDigest([]string{"daily", daily.Attachment, daily.FileRevision, daily.Effort})
+	}
+	if input.Detach && (req.Context().Value(webChatKey{}) != nil && !isDaily && req.Context().Value(talkHandoffKey{}) != true || !handler.router.permissions.allows(entry.Username, scopeSessionDetach) || handler.config.Sessions.MaxDetached == 0) {
 		writeError(out, http.StatusForbidden, "detached session turns are not enabled for this user")
 		return
 	}
@@ -503,6 +520,13 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 		}
 
 		var workspace string
+		if isDaily && daily.Attachment != "" {
+			a := index.Attachments[daily.Attachment]
+			if a.Owner != owner || a.Username != entry.Username || a.File.Revision != daily.FileRevision {
+				return false, errSessionChanged
+			}
+			workspace = a.File.Text
+		}
 		if input.Workspace != nil {
 			if err := handler.router.checkAgent(chat, entry.Username); err != nil {
 				return false, err
@@ -530,7 +554,7 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 		if input.Queue && errors.Is(claimErr, errDetachedLimit) {
 			session.Receipt = newSessionReceipt(turn.ID, now)
 			pending := pendingTurn{User: turn.User, DraftRevision: input.DraftRevision}
-			return true, index.enqueue(session, pending, entry, *policy.DetachedQueue, now)
+			return true, index.enqueue(req.Context(), session, pending, entry, *policy.DetachedQueue, now)
 		}
 
 		if claimErr != nil {
@@ -538,6 +562,7 @@ func (handler *Handler) serveSessionTurn(out http.ResponseWriter, req *http.Requ
 		}
 
 		flight.noteTexts, flight.noteDigest = texts, noteDigest
+		flight.effort = daily.Effort
 		flight.workspace = workspace
 		flight.skills = skills
 		if input.Recall != nil {

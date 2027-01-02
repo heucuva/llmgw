@@ -263,6 +263,7 @@ func (s *session) dispatch(ctx context.Context) error {
 		s.Config.AssistantVault = s.previous.AssistantVault
 		s.Config.Sessions = s.previous.Sessions
 		s.Config.Agents = s.previous.Agents
+		s.Config.AgentTemplates, s.Config.AgentTeams = s.previous.AgentTemplates, s.previous.AgentTeams
 		s.Config.AgentCards = s.previous.AgentCards
 		s.Config.ManagedTools = s.previous.ManagedTools
 		s.Config.Research = s.previous.Research

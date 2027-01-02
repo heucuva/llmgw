@@ -71,6 +71,7 @@ func (live *liveTurn) end(commit string) {
 }
 
 type sessionStream struct {
+	usage                  *json.RawMessage
 	live                   *liveTurn
 	text                   strings.Builder
 	start, offset          int
@@ -133,6 +134,9 @@ func (stream *sessionStream) accept(data string) bool {
 		return false
 	}
 
+	if chunk.Usage != nil {
+		stream.usage = chunk.Usage
+	}
 	if len(chunk.Choices) == 0 {
 		return chunk.Usage != nil
 	}
@@ -155,7 +159,7 @@ func (stream *sessionStream) finish(body []byte) ([]byte, int) {
 		return nil, http.StatusBadGateway
 	}
 
-	return planJSON(map[string]any{"choices": []any{map[string]any{
+	return planJSON(map[string]any{"usage": stream.usage, "choices": []any{map[string]any{
 		"finish_reason": "stop", "message": textTurn("assistant", stream.text.String()),
 	}}}), http.StatusOK
 }

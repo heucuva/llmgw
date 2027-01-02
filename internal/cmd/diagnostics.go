@@ -81,6 +81,18 @@ func diagnosticsCommand() *cobra.Command {
 		return errors.New("invalid diagnostic flags")
 	})
 	diagnostics := &cobra.Command{Use: "diagnostics", Short: "Inspect gateway policy offline"}
-	diagnostics.AddCommand(check)
+	onboarding := &cobra.Command{
+		Use: "onboarding PROFILE", Short: "Report configured accounts, chat clients, pairing and connectors as JSON (offline)",
+		Args: cobra.ExactArgs(1), PersistentPreRunE: offlineInspection,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			config, status := offlineProfile(args[0], limit)
+			if status != recoveryPresent {
+				return errors.New("onboarding requires a valid readable profile")
+			}
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(config.Onboarding())
+		},
+	}
+	onboarding.Flags().Int64Var(&limit, "profile-bytes", defaultProfileBytes, "Maximum local profile size in bytes")
+	diagnostics.AddCommand(check, onboarding)
 	return diagnostics
 }

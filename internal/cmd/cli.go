@@ -31,6 +31,8 @@ type message struct {
 }
 
 type conversation struct {
+	paired    *dailyRemote
+	effort    string
 	session   *cliSession
 	settings  gateway.Runtime
 	baseURL   string
@@ -57,7 +59,7 @@ func (application *app) cli() *cobra.Command {
 				return session.run(cmd, args)
 			}
 
-			for _, name := range []string{"listen", "session-timeout", "session-request-bytes", "session-reply-bytes"} {
+			for _, name := range []string{"listen", "session-timeout", "session-request-bytes", "session-reply-bytes", "identity", "unlock-file", "ca"} {
 				if cmd.Flags().Changed(name) {
 					return fmt.Errorf("--%s requires --session", name)
 				}

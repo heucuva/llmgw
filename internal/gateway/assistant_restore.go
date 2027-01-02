@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/heucuva/llmgw/internal/apikey"
@@ -28,7 +29,7 @@ type AssistantRestore struct {
 
 func (policy SessionPolicy) RestoreState(store *apikey.AssistantStore, source, revision, rollback string) (AssistantRestore, error) {
 	var result AssistantRestore
-	preview, replacing, err := store.Restore(int64(policy.QuotaBytes), source, revision, rollback, func(data []byte) error {
+	preview, replacing, err := store.RestoreFiltered(int64(policy.QuotaBytes), source, revision, rollback, func(data []byte) ([]byte, error) {
 		index, _, err := policy.decode(data, time.Now())
 		result.Sessions = len(index.Sessions)
 		for _, session := range index.Sessions {
@@ -57,7 +58,11 @@ func (policy SessionPolicy) RestoreState(store *apikey.AssistantStore, source, r
 		}
 		result.Reminders = len(index.Reminders)
 		result.Attachments = len(index.Attachments)
-		return err
+		if err != nil || len(index.Devices) == 0 {
+			return nil, err
+		}
+		index.Devices = nil
+		return json.Marshal(index)
 	})
 	result.Revision, result.Replacing, result.Applied = preview, replacing, revision != "" && err == nil
 	return result, err

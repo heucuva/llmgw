@@ -62,6 +62,14 @@ const (
 	scopeAttachmentRead  = "attachments:read"
 	scopeAttachmentWrite = "attachments:write"
 	scopeControlRead     = "control:read"
+	scopeControlPair     = "control:pair"
+	scopeControlAdmin    = "control:admin"
+	scopeControlReload   = "control:reload"
+	scopeDaily           = "chat:daily"
+	scopeNodeHost        = "nodes:host"
+	scopeNodeFiles       = "nodes:files"
+	scopeNodeModels      = "nodes:models"
+	scopeNodeNotify      = "nodes:notify"
 	scopeWebChatLogin    = "webchat:login"
 	scopeToolsRead       = "tools:read"
 	scopeToolsInvoke     = "tools:invoke"
@@ -122,6 +130,8 @@ func (access ListenerAccess) InferenceLimitCoverage() (limited, total int) {
 
 func listenerScope(scope string) bool {
 	switch scope {
+	case scopeControlPair, scopeControlAdmin, scopeControlReload, scopeDaily, scopeNodeHost, scopeNodeFiles, scopeNodeModels, scopeNodeNotify:
+		return true
 	case scopeMediaRead, scopeMediaWrite, scopeMediaRun, scopeMediaRemote, scopeTalk:
 		return true
 	case scopeResearchWeb, scopeResearchNative, scopeResearchReport:

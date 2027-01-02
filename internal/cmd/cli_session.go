@@ -35,6 +35,20 @@ var sessionCommands = [][]string{
 	{"/detach TEXT", "start a turn that continues after disconnect"},
 	{"/task", "show the latest detached task"},
 	{"/cancel ID", "cancel the selected session's active turn"},
+	{"/agents", "authorized agents, templates and projects"},
+	{"/agent NAME [PROJECT]", "create and switch to an agent conversation"},
+	{"/side TEXT", "fork a separate conversation and ask there"},
+	{"/reasoning LEVEL", "default, low, medium or high for subsequent sends"},
+	{"/activity /usage /jobs", "thread, current task, usage or related work"},
+	{"/live TEXT", "explicit resumable turn; never automatically resubmitted"},
+	{"/resume ID", "check provisional or committed text"},
+	{"/steer ID TEXT", "follow up; also /queue, /stop_and_send or /fork"},
+	{"/files /file ID", "list or review private text attachments"},
+	{"/attach ID REV TEXT", "allow routing that revision with one message"},
+	{"/notifications /approvals", "private inbox or pending decisions"},
+	{"/approve ID /deny ID", "decide a pending request"},
+	{"/share USER [APPROVAL]", "request or apply reviewed sharing"},
+	{"/shares /shared ID /unshare USER", "manage or read snapshot grants"},
 	{"/help", "session commands"},
 	{"/exit", "quit"},
 }
@@ -67,6 +81,7 @@ type cliTask struct {
 }
 
 type sessionCLIOptions struct {
+	device       controlOptions
 	selected     string
 	listen       string
 	timeout      time.Duration
@@ -75,6 +90,7 @@ type sessionCLIOptions struct {
 }
 
 func (options *sessionCLIOptions) flags(cmd *cobra.Command) {
+	options.device.flags(cmd)
 	defaults := gateway.DefaultConfig()
 	settings := defaults.Runtime.WithDefaults()
 	flags := cmd.Flags()
@@ -102,12 +118,31 @@ func (options sessionCLIOptions) run(cmd *cobra.Command, args []string) error {
 	}
 
 	settings := gateway.Runtime{RequestTimeout: units.Duration(options.timeout), RequestBytes: units.ByteSize(options.requestBytes), ReplyBytes: units.ByteSize(options.replyBytes)}
-	chat, err := directChatClient(cmd, options.listen, settings)
-	if err != nil {
-		return err
+	var chat *conversation
+	if options.device.identity != "" {
+		if cmd.Flags().Changed("listen") || cmd.Flags().Changed("api-key-file") || cmd.Flags().Changed("api-key-env") {
+			return errors.New("paired chat does not accept listener credentials or --listen")
+		}
+		account, err := options.device.account(cmd, nil)
+		if err != nil {
+			return err
+		}
+		defer clear(account.Seed)
+		if account.Role != "client" {
+			return errors.New("paired chat requires a client identity")
+		}
+		chat = &conversation{settings: settings, out: cmd.OutOrStdout(), status: cmd.ErrOrStderr(), paired: &dailyRemote{options.device, account}}
+	} else {
+		if options.device.pass != "" || options.device.ca != "" {
+			return errors.New("use --identity with --unlock-file or --ca")
+		}
+		local, err := directChatClient(cmd, options.listen, settings)
+		if err != nil {
+			return err
+		}
+		chat = local
+		defer chat.client.CloseIdleConnections()
 	}
-
-	defer chat.client.CloseIdleConnections()
 	input := cmd.InOrStdin()
 	file, terminal := input.(*os.File)
 	interactive := len(args) == 0 && terminal && term.IsTerminal(int(file.Fd()))
@@ -138,6 +173,9 @@ func (options sessionCLIOptions) run(cmd *cobra.Command, args []string) error {
 }
 
 func (chat *conversation) sessionRequest(ctx context.Context, method, path string, input any, tag string, status int, result any) (string, error) {
+	if chat.paired != nil || chat.effort != "" && strings.HasSuffix(path, "/turns") && status == http.StatusOK {
+		return chat.dailySession(ctx, method, path, input, tag, result)
+	}
 	var data []byte
 	if input != nil {
 		var err error
@@ -431,5 +469,5 @@ func (chat *conversation) sessionCommand(ctx context.Context, text string, width
 		return false, chat.selectSession(ctx, strings.TrimSpace(id))
 	}
 
-	return false, errors.New("unknown session command; type /help for session commands")
+	return false, chat.dailyCommand(ctx, text)
 }

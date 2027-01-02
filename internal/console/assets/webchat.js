@@ -1,6 +1,7 @@
 import { icons } from './vendor.js';
 import { mountApp } from './mcp-app.js';
 import { mediaPanel } from './media.js';
+import { dailyPanel } from './daily.js';
 
 icons();
 const byId = id => document.getElementById(id);
@@ -13,6 +14,8 @@ const workspace = byId('workspace');
 const notice = byId('notice');
 const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 let grant, expiryTimer, current, draft, active;
+const daily = dailyPanel({byId, request, run, status, prompt, controls, canLeave, select, loadList,
+  current: () => current, ticket: () => grant, clearDraft: () => { draft = null; }});
 const closeMedia = mediaPanel(() => grant, () => current, () => {
   if (grant && current) byId('refresh').click();
 }, () => reset('Sign-in expired.'));
@@ -103,6 +106,7 @@ function controls() {
 }
 
 function reset(message = '') {
+  daily.reset();
   closeMedia();
   closeApp();
   active?.abort();
@@ -131,6 +135,7 @@ function reset(message = '') {
 function checkExpiry() {
   if (!grant) return;
   byId('apps').hidden = !grant.apps;
+  byId('daily').hidden = !grant.daily;
   byId('media').hidden = !grant.media;
   const remaining = Date.parse(grant.expires_at) - Date.now();
   if (!(remaining > 0)) {
@@ -226,7 +231,7 @@ async function loadList() {
 
 function render() {
   byId('title').textContent = title(current);
-  byId('detail').textContent = [current.agent && `agent:${current.agent}`, current.id, current.archived && 'Archived', current.parent && 'Child task'].filter(Boolean).join(' / ');
+  byId('detail').textContent = [current.agent && `agent:${current.agent}`, current.project, current.id, current.archived && 'Archived', current.parent && 'Child task'].filter(Boolean).join(' / ');
   composer.hidden = Boolean(current.parent || current.archived);
   messages.replaceChildren();
   for (const turn of current.turns || []) {
@@ -238,6 +243,7 @@ function render() {
       const text = document.createElement('p');
       text.textContent = turn[role];
       article.append(name, text);
+      if (role === 'assistant' && grant.daily) daily.rich(article, turn.assistant);
       messages.append(article);
     }
   }
@@ -250,6 +256,7 @@ function render() {
 
 function select({ data, tag }) {
   if (data.id !== current?.id) {
+    daily.leave();
     prompt.value = '';
     draft = null;
   }
@@ -266,7 +273,10 @@ function enter(ticket) {
   byId('entry').hidden = true;
   workspace.hidden = byId('logout').hidden = byId('toggle').hidden = false;
   navigation(matchMedia('(max-width: 700px)').matches);
-  run(loadList);
+  run(async () => {
+    await loadList();
+    if (ticket.daily) await daily.start();
+  });
 }
 
 byId('login').onsubmit = async event => {
@@ -346,13 +356,15 @@ prompt.onkeydown = event => {
 };
 composer.onsubmit = event => {
   event.preventDefault();
+  if (grant.daily && daily.command(prompt.value)) return;
   run(async () => {
     const input = { id: crypto.randomUUID(), user: prompt.value };
     if (draft?.user === input.user) input.draft_revision = draft.revision;
     byId('send').hidden = true;
     byId('stop').hidden = false;
     status('Waiting for reply...');
-    const { data, tag } = await request(`sessions/${current.id}/turns`, 'POST', input, { 'If-Match': current.tag });
+    const { data, tag } = daily.custom() ? await daily.send(input) :
+      await request(`sessions/${current.id}/turns`, 'POST', input, { 'If-Match': current.tag });
     current.tag = tag;
     (current.turns ??= []).push(data);
     if (input.draft_revision) draft = null;

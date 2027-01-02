@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/heucuva/llmgw/internal/adminauth"
 	"github.com/heucuva/llmgw/internal/apikey"
 	"github.com/heucuva/llmgw/internal/codec"
+	"github.com/heucuva/llmgw/internal/gateway"
 )
 
 func (s *session) yes(id, title string, current bool, yes, no string) (bool, error) {
@@ -235,6 +238,70 @@ func (s *session) gatewaySettings() error {
 	return nil
 }
 
+func (s *session) onboarding() error {
+	config := &s.Config
+	for _, section := range []struct {
+		id, title string
+		target    any
+	}{
+		{"assistant-vault", "Separate encrypted assistant vault configuration (paths only)", &config.AssistantVault},
+		{"listener-access", "Named users and scopes: chat:daily, sessions:read/write, chat, webchat:login; add control:pair/read only for pairing", &config.ListenerAccess},
+		{"sessions", "Session limits and optional daily, webchat and control listeners. Use separate ports. Never put credentials here", &config.Sessions},
+		{"templates", "Versioned agent templates (map of name to version and instructions)", &config.AgentTemplates},
+	} {
+		if err := s.settings(section.id, section.title, section.target); err != nil {
+			return err
+		}
+	}
+	if config.ListenerAccess != nil {
+		options := []Choice{choice("skip", "Keep existing agents", "No new agent.")}
+		for _, name := range slices.Sorted(maps.Keys(config.AgentTemplates)) {
+			options = append(options, choice("template:"+name, name, "Create a private agent with this template."))
+		}
+		options = append(options, choice("blank", "No template", "Create an agent with its own instructions."))
+		value, err := s.ask("template", "Select a template for a new agent", "skip", options...)
+		if err != nil {
+			return err
+		}
+		if value != "skip" {
+			name, err := s.ask("agent-name", "New agent name", "")
+			if err != nil {
+				return err
+			}
+			if _, exists := config.Agents[name]; name == "" || exists {
+				return fmt.Errorf("select a new, nonempty agent name")
+			}
+			user, err := s.ask("agent-user", "Named listener user with chat permission", "")
+			if err != nil {
+				return err
+			}
+			text, err := s.ask("agent-instructions", "Agent instructions (not a secret)", "")
+			if err != nil {
+				return err
+			}
+			template, _ := strings.CutPrefix(value, "template:")
+			if value == "blank" {
+				template = ""
+			}
+			config.Agents = maps.Clone(config.Agents)
+			if config.Agents == nil {
+				config.Agents = make(map[string]gateway.AgentProfile)
+			}
+			config.Agents[name] = gateway.AgentProfile{Template: template, Users: []string{user}, Instructions: text}
+		}
+	}
+	check := config.Onboarding()
+	s.notes = append(s.notes, fmt.Sprintf("After saving, verify %d model registrations and %d accounts with diagnostics onboarding, then models --probe NAME --capability chat (a real request). Check connector health in Activity.", len(check.Providers), len(check.Accounts)))
+	if check.Pairing != nil {
+		grant, err := json.Marshal(check.Pairing)
+		if err != nil {
+			return err
+		}
+		s.notes = append(s.notes, "Pair only after startup. Review this client grant, save privately and run control invite --input grant.json, then control pair on the device: "+string(grant))
+	}
+	return nil
+}
+
 func (s *session) policies() error {
 	advanced, err := s.yes("advanced", "Customize advanced workflow, access, storage and runtime policies?", false,
 		"Review individual policy sections and enter JSON or YAML overrides.",
@@ -244,6 +311,18 @@ func (s *session) policies() error {
 	}
 
 	config := &s.Config
+	if config.APIKeys != nil {
+		custom, err := s.yes("onboarding", "Configure private chat, agents and device pairing?", false,
+			"Review listener users, vault, private clients, agent templates and onboarding checks.", "Keep existing settings.")
+		if err != nil {
+			return err
+		}
+		if custom {
+			if err := s.onboarding(); err != nil {
+				return err
+			}
+		}
+	}
 	var ratings map[string]int
 	var tasks map[string]map[string]int
 	for _, section := range []struct {

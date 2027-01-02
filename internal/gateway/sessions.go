@@ -17,6 +17,8 @@ import (
 const sessionFormat = 1
 
 type SessionPolicy struct {
+	Control               *ControlPolicy       `json:"control,omitempty"`
+	Daily                 *DailyPolicy         `json:"daily,omitempty"`
 	Media                 *MediaPolicy         `json:"media,omitempty"`
 	Coding                *CodingPolicy        `json:"coding,omitempty"`
 	Skills                *SkillPolicy         `json:"skills,omitempty"`
@@ -40,6 +42,7 @@ type SessionPolicy struct {
 }
 
 type sessionIndex struct {
+	Devices     map[string]*pairedDevice     `json:"devices,omitempty"`
 	Media       map[string]*storedMedia      `json:"media,omitempty"`
 	Reports     map[string]*storedReport     `json:"reports,omitempty"`
 	Coding      map[string]*codingSession    `json:"coding,omitempty"`
@@ -95,10 +98,12 @@ type conversation struct {
 }
 
 type sessionTurn struct {
-	Cursor    string `json:"cursor,omitempty"`
-	ID        string `json:"id"`
-	User      string `json:"user"`
-	Assistant string `json:"assistant"`
+	InputTokens  int    `json:"input_tokens,omitempty"`
+	OutputTokens int    `json:"output_tokens,omitempty"`
+	Cursor       string `json:"cursor,omitempty"`
+	ID           string `json:"id"`
+	User         string `json:"user"`
+	Assistant    string `json:"assistant"`
 }
 
 func (policy SessionPolicy) validate() error {
@@ -188,6 +193,15 @@ func (policy SessionPolicy) decode(data []byte, now time.Time) (sessionIndex, bo
 	var index sessionIndex
 	if codec.Decode(data, &index) != nil || index.Version != sessionFormat || index.Sessions == nil {
 		return sessionIndex{}, false, errors.New("invalid or unsupported assistant state version")
+	}
+
+	if index.Devices == nil {
+		index.Devices = make(map[string]*pairedDevice)
+	}
+	for id, d := range index.Devices {
+		if d == nil || d.ID != id || d.Owner == "" || !apikey.ValidName(d.Key.ID) || !apikey.ValidName(d.Key.Username) || len(d.Receipts) > controlHistory {
+			return sessionIndex{}, false, errors.New("invalid paired device")
+		}
 	}
 
 	if !index.validFlows() {

@@ -70,6 +70,9 @@ func (page *providerPage) decode(protocol string, data []byte) bool {
 }
 
 func (config Config) DiscoverModels(ctx context.Context, name string) ([]ProviderModel, error) {
+	if config.Sessions != nil && config.Sessions.Control != nil && config.Sessions.Control.NodeModels[name].Device != "" {
+		return nil, errors.New("paired services do not have an HTTP catalog")
+	}
 	if config.ownsServer(name) {
 		return nil, errors.New("dedicated local models use the registered model only")
 	}

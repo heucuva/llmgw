@@ -78,8 +78,7 @@ func (s *storedSession) replacing(id string) bool {
 
 func (s *storedSession) holdFollowups() {
 	for i := range s.Followups {
-		p := &s.Followups[i].Pending
-		p.Entry, p.Order, p.Revision = nil, 0, rand.Text()
+		s.Followups[i].Pending.hold()
 	}
 }
 
@@ -140,7 +139,7 @@ func (handler *Handler) sessionFollowups(out http.ResponseWriter, req *http.Requ
 	var revision string
 	destination := id
 	state := taskQueued
-	err := handler.withSessions(entry, func(index sessionIndex, owner string, now time.Time, p SessionPolicy) (bool, error) {
+	err := handler.withSessionContext(req.Context(), entry, func(index sessionIndex, owner string, now time.Time, p SessionPolicy) (bool, error) {
 		s := index.Sessions[id]
 		if s == nil || s.Owner != owner || s.Username != entry.Username || s.Conversation.Parent != "" {
 			return false, errSessionMissing
@@ -188,7 +187,7 @@ func (handler *Handler) sessionFollowups(out http.ResponseWriter, req *http.Requ
 		}
 
 		if !send {
-			return true, index.reserveWaiting(s, &s.Followups[0].Pending, entry, *p.DetachedQueue)
+			return true, index.reserveWaiting(req.Context(), s, &s.Followups[0].Pending, entry, *p.DetachedQueue)
 		}
 
 		digest := item.digest()
@@ -272,7 +271,7 @@ func (handler *Handler) sessionFollowups(out http.ResponseWriter, req *http.Requ
 			return false, errDetachedLimit
 		}
 
-		if err := index.reserveWaiting(s, &item.Pending, entry, *p.DetachedQueue); err != nil {
+		if err := index.reserveWaiting(req.Context(), s, &item.Pending, entry, *p.DetachedQueue); err != nil {
 			return false, err
 		}
 

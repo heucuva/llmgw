@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>body{font:16px system-ui;color:#183c34;background:white}canvas{width:100%;max-width:480px}button{padding:10px;margin:4px}</style>
+<body><p>Starting isolated view...</p>
+<script>
+addEventListener('message', function launch(event) {
+  if (event.source !== parent || parent === self || typeof event.data !== 'string' || event.data.length > 8192) return;
+  removeEventListener('message', launch);
+  const source = `"use strict";
+    const send = self.postMessage.bind(self);
+    for (const name of ['Worker','SharedWorker','BroadcastChannel','fetch','WebSocket','XMLHttpRequest','EventSource','importScripts','postMessage']) {
+      Object.defineProperty(self,name,{value:undefined,configurable:false});
+    }
+    function render(items) {
+      const json = JSON.stringify(items);
+      if (json.length > 8192) throw Error('render limit');
+      send(json);
+    }
+    self.onmessage = ({data}) => update(data);
+    ${event.data}
+    update('start');`;
+  const url = URL.createObjectURL(new Blob([source],{type:'text/javascript'}));
+  const worker = new Worker(url);
+  URL.revokeObjectURL(url);
+  let count = 0, timer;
+  function stop() {
+    worker.terminate();
+    clearTimeout(timer);
+    document.body.textContent = 'Widget stopped: invalid output, time or event limit.';
+  }
+  function budget() { timer = setTimeout(stop,1000); }
+  budget();
+  setTimeout(stop,60000);
+  worker.onerror = stop;
+  worker.onmessage = ({data}) => {
+    clearTimeout(timer);
+    if (++count > 64 || typeof data !== 'string' || data.length > 8192) return stop();
+    try {
+      const items = JSON.parse(data);
+      if (!Array.isArray(items) || items.length > 64) return stop();
+      const canvas = document.createElement('canvas');
+      canvas.width = 480;
+      canvas.height = 240;
+      const ctx = canvas.getContext('2d');
+      document.body.replaceChildren();
+      for (const [type,...args] of items) {
+        if (['text','button'].includes(type) && typeof args[0] === 'string') {
+          const node = document.createElement(type === 'button' ? 'button' : 'p');
+          node.textContent = args[0].slice(0,512);
+          if (type === 'button') node.onclick = () => {
+            node.disabled = true;
+            budget();
+            worker.postMessage(node.textContent);
+          };
+          document.body.append(node);
+        } else if (type === 'rect' && args.length === 5 && args.slice(0,4).every(n => Number.isFinite(n) && Math.abs(n) <= 480) && /^#[0-9a-f]{6}$/i.test(args[4])) {
+          ctx.fillStyle = args[4];
+          ctx.fillRect(...args.slice(0,4));
+          document.body.append(canvas);
+        } else return stop();
+      }
+    } catch (error) { stop(); }
+  };
+});
+</script>

@@ -239,10 +239,70 @@ text before sending leaves the previously saved draft intact unless you save
 the replacement first. A stale revision cannot overwrite a newer draft.
 Refresh the conversation or explicitly load the latest draft after a conflict.
 
-Sends are attached to the browser request. Stopping, disconnecting, signing
+Ordinary sends are attached to the browser request. Stopping, disconnecting, signing
 out or grant expiry cancels pending generation, but a provider may already
 have billed for it or a reply may already have committed. Check the transcript
 before sending again. The page never automatically retries a send.
+
+### Daily operations and recovery
+
+Enable `sessions.daily` and grant `chat:daily` plus `sessions:read`. The
+[daily clients](clients.md#daily-chat) share the primary owner's history.
+Use `POST /v1/daily/capabilities` with `{}` for the allowed methods, then
+`POST /v1/daily/METHOD` with JSON. The primary listener requires a direct
+native request; WebChat uses its current tab grant. Paired clients use
+the same method names over the control socket and must hold the corresponding
+device scopes as well. The ordinary WebChat login is not an admin credential.
+
+For example, `sessions.get` takes `session`; `sessions.create` accepts
+`title` and an optional `agent` with the exact `agent_revision` from
+`agents.list` and an optional `project`. `sessions.fork` requires the
+original `session` and `revision`. `sessions.send` takes these plus a
+new `turn` and `user` text. An attachment needs `allow_file:true`,
+`attachment` and `file_revision`; its contents are not copied into history.
+Use fresh request IDs for mutations. The paired protocol remembers the
+latest 128 mutation IDs per device and rejects repeats, including changed
+payloads. This is not an unlimited exactly-once guarantee.
+
+For **explicit** `resume:true` sends, `sessions:detach`, `sessions:live`,
+detached capacity and live replay must be enabled. The turn can continue
+after disconnect. WebChat keeps the turn and session IDs in the tab and
+rechecks them after reload. `sessions.resume` returns bounded provisional
+text only for the original key and turn. `gap:true` means some earlier
+text was evicted. Use `sessions.activity` and reload committed history to
+resolve uncertainty; never infer success from provisional text.
+
+`sessions.steer` takes `session`, `revision`, `after` (active turn ID),
+a new `turn`, `user` and `mode` (`steer`, `queue`, `stop_and_send` or
+`fork`). Read the returned `location` to identify the destination. Paired
+follow-ups retain the submitting device's restricted scopes. Revocation or
+re-enrollment before dispatch holds the work for owner review; it does not
+transfer the submission to the replacement registration. Review the held
+item through the primary listener before confirming its current revision.
+
+`usage.session` reports `turns`, `user_bytes`, `assistant_bytes`,
+`input_tokens`, `output_tokens` and `measured_turns` for retained history.
+These are not account-wide billing totals. `sessions.activity` includes
+`task`, `pending`, the active turn ID if present, and authorized thread
+details. `sessions.share` takes `session`, `revision` and `recipient`.
+When independent review is required, a different authorized user decides
+via `approvals.decide` with `approval` and `decision`. Repeat the original
+share with the approved ID. Only the reviewed snapshot is shared.
+
+**Encrypted browser draft** is separate from the server draft. Enable
+`offline_drafts`, then explicitly encrypt the composer text in Dashboard.
+This works from a loaded dashboard even if connectivity is interrupted.
+Web Crypto uses PBKDF2-SHA256 and AES-GCM with fresh salt and IV, bound to
+the signed-in key and conversation. Only ciphertext and encryption parameters
+persist in local storage. Recover after reconnecting with that identity and
+entering the independent passphrase. Remove the copy before rotating keys
+or retiring a browser. There is no background sync or password recovery.
+
+`interactive_widgets` separately enables reviewed worker code in an opaque
+sandbox, not in the main WebChat origin. Scripts are limited to 8,192
+characters and the view accepts up to 64 render messages of up to 8,192
+characters each. The frame has no gateway credentials, navigation bridge or
+external resources. Close, logout, expiry or a failed grant check tears it down.
 
 ## Pinned agents
 

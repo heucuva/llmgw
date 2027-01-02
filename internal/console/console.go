@@ -75,6 +75,8 @@ func newConsole(host, path string, handler *gateway.Handler, store *apikey.Store
 	}
 
 	console.api.HandleFunc("GET /api/status", console.status)
+	console.api.HandleFunc("GET /api/onboarding", console.onboarding)
+	console.api.HandleFunc("POST /api/onboarding", console.onboarding)
 	console.api.HandleFunc("GET /api/cache", console.cache)
 	console.api.HandleFunc("GET /api/cache/{ref}", console.cache)
 	console.api.HandleFunc("GET /api/profile", console.readProfile)
@@ -269,7 +271,7 @@ func (console *Console) ServeHTTP(out http.ResponseWriter, req *http.Request) {
 	}
 
 	switch req.URL.Path {
-	case "/api/chat", "/api/keys", "/api/keys/selection", "/api/reload":
+	case "/api/chat", "/api/keys", "/api/keys/selection", "/api/reload", "/api/onboarding":
 		console.controlMu.Lock()
 		if console.state != "running" {
 			console.controlMu.Unlock()
@@ -277,7 +279,7 @@ func (console *Console) ServeHTTP(out http.ResponseWriter, req *http.Request) {
 			return
 		}
 
-		if req.URL.Path == "/api/chat" {
+		if req.URL.Path == "/api/chat" || req.URL.Path == "/api/onboarding" {
 			console.chats.Add(1)
 			defer console.chats.Done()
 		}
@@ -286,6 +288,32 @@ func (console *Console) ServeHTTP(out http.ResponseWriter, req *http.Request) {
 	}
 
 	console.api.ServeHTTP(out, req)
+}
+
+func (console *Console) onboarding(out http.ResponseWriter, req *http.Request) {
+	if console.gateway == nil {
+		http.Error(out, "Gateway is not running", 503)
+		return
+	}
+	if req.Method == http.MethodPost {
+		var in struct {
+			Model    string `json:"model"`
+			Revision string `json:"revision"`
+			Reviewed bool   `json:"reviewed"`
+		}
+		data, err := io.ReadAll(http.MaxBytesReader(out, req.Body, 4096))
+		if err != nil || jsonv2.Unmarshal(data, &in, jsonv2.RejectUnknownMembers(true)) != nil || !in.Reviewed {
+			http.Error(out, "Select and review a provider check first", 400)
+			return
+		}
+		if err := console.gateway.VerifyProvider(req.Context(), in.Revision, in.Model); err != nil {
+			http.Error(out, "Chat probe refused or failed. Refresh and check account, permissions and API support.", 409)
+			return
+		}
+		respond(out, map[string]bool{"matched": true})
+		return
+	}
+	respond(out, console.gateway.Onboarding())
 }
 
 func (console *Console) extensionControl(out http.ResponseWriter, req *http.Request) {

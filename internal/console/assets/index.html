@@ -78,6 +78,12 @@
         <div><h2>Capacity</h2><div class="figures"><span><b id="active"></b>in flight</span><span><b id="queued"></b>queued</span><span><b id="slots"></b>slots used</span></div></div>
       </div>
       <div id="media-summary" hidden></div>
+      <details id="onboarding">
+        <summary>Setup and connector health</summary>
+        <button id="check-onboarding">Refresh checklist</button>
+        <button id="guide-onboarding">Guided setup</button>
+        <div id="onboarding-report" role="status"></div>
+      </details>
       <div id="live-summary" class="section-title" hidden>
         <h2>Live requests</h2><span id="progress-summary" class="muted"></span>
         <a class="more" href="#live-requests">View all<i data-lucide="arrow-right"></i></a>

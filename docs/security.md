@@ -24,6 +24,33 @@ listener token for these runs. The [remembered name](configuration.md#console-li
 is a preference, not a credential. Public `/v1` requests on keyed listeners
 still require the actual token. No listener key grants administration.
 
+## Device credentials
+
+[Control](clients.md#paired-control) is off by default. A one-use local
+invitation binds the issuing user, durable owner, original listener key,
+role, ordered scopes and command list. Guard it like a short-lived secret.
+Only its digest is held in memory. Expiry, consumption, drain or shutdown
+ends its validity. Use `control invite --output` for a new protected file.
+On Unix restrict passphrase and invitation files to the current user;
+on Windows grant access only to the current account, SYSTEM and local
+administrators. Use an independent device passphrase, not a gateway key.
+
+The client keeps its Ed25519 seed and endpoint in a local encrypted vault;
+the registration is stored in the encrypted assistant state. Every connection
+requires a fresh signed nonce and checks the original key and grant. Revocation
+disconnects that device. Replacing its listener key requires pairing again.
+Restoring an assistant snapshot discards paired devices rather than reviving
+revoked credentials. A control policy change other than named node routes
+requires new invitations; remove obsolete registrations locally.
+
+`control:pair` is primary-listener-only. `control:read` is the minimum
+client grant, not an implicit grant to read conversations. `control:admin`
+and `control:reload` belong to admin devices only. `nodes:host` is for
+outbound nodes. `nodes:notify`, `nodes:files` and `nodes:models` authorize
+only the corresponding classes of command. No node permission exists for
+shells, MCP publication, camera, screen, clipboard, location, desktop input
+or activity journals. Do not place unrelated files in the exchange directory.
+
 ## Administration sign-in
 
 The JSON or YAML profile's `admin` section controls the web console and local

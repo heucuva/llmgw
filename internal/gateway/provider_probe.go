@@ -24,7 +24,7 @@ type ModelProbe struct {
 }
 
 func (config Config) ProbeModel(ctx context.Context, name string, probe ModelProbe) error {
-	if config.ownsServer(name) {
+	if config.ownsServer(name) || config.Sessions != nil && config.Sessions.Control != nil && config.Sessions.Control.NodeModels[name].Device != "" {
 		return errors.New("use the running gateway for dedicated local models")
 	}
 

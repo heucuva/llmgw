@@ -269,6 +269,45 @@ byID('apply-profile').onclick = async () => {
 function dirty() { return revision && initial !== source.value; }
 const setupCommand = setupCommands({ api, byID, element, show, text, dirty, copyKey,
   saved: () => { revision = undefined; refresh().catch(report); } });
+byID('guide-onboarding').onclick = () => {
+  location.hash = 'chat';
+  setupCommand('/setup');
+};
+byID('check-onboarding').onclick = async () => {
+  const output = byID('onboarding-report');
+  output.replaceChildren();
+  try {
+    const report = await (await api('onboarding')).json();
+    const c = report.checks;
+    for (const [name, state] of Object.entries(report.accounts)) output.append(element('p', `Account ${name}: ${state}`));
+    for (const [name, state] of Object.entries(report.providers)) {
+      const line = element('p', `Model ${name}: ${state} `);
+      if (['configured','hosted'].includes(state)) {
+        const probe = element('button','Verify Chat');
+        probe.onclick = async () => {
+          if (!confirm(`Send a real Chat capability probe to ${name}? This can incur provider charges.`)) return;
+          probe.disabled = true;
+          try {
+            await api('onboarding',{method:'POST',headers:{'Content-Type':'application/json'},
+              body:JSON.stringify({model:name,revision:report.revision,reviewed:true})});
+            line.append(' Verified.');
+          } catch (error) { line.append(' '+error.message); }
+          finally { probe.disabled = false; }
+        };
+        line.append(probe);
+      }
+      output.append(line);
+    }
+    output.append(element('p',`Agents: ${c.agents}; templates: ${c.templates}. Add one in Guided setup / Advanced policies.`),
+      element('p',`Daily chat ${c.daily ? 'enabled' : 'off'}; WebChat ${c.webchat ? 'enabled' : 'off'}; daily users: ${c.daily_users || 0}.`),
+      element('p',`Live MCP grants: ${c.mcp_live_leases || 0}; configured connections: ${c.mcp_configured || 0}; registered channels: ${c.channels_configured || 0}.`),
+      element('p',`Control ${c.control ? 'enabled' : 'off'}; pairing users: ${c.pairing_users || 0}; online devices: ${c.devices_online || 0}; online nodes: ${c.nodes_online || 0}.`));
+    if (report.example) {
+      output.append(element('p','Review scopes and save this example as grant.json. On the gateway, the owner runs llmgw control invite --input grant.json using their listener key. Transfer the resulting JSON privately, then run llmgw control pair --input invite.json --identity DEVICE --address URL. Refresh to check presence.'),
+        element('pre',JSON.stringify(report.example,null,2)));
+    }
+  } catch (error) { report(error); }
+};
 function lineNumbers() {
   const count = source.value.split('\n').length;
   text('lines', Array.from({ length: count }, (_, index) => index + 1).join('\n'));

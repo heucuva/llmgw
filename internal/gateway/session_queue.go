@@ -21,6 +21,8 @@ type DetachedQueuePolicy struct {
 // Entry contains listener key metadata, never the bearer token. A hold
 // discards that authority and invalidates any previous review.
 type pendingTurn struct {
+	Device        string        `json:"device,omitempty"`
+	Enrollment    string        `json:"enrollment,omitempty"`
 	User          string        `json:"user"`
 	DraftRevision string        `json:"draft_revision,omitempty"`
 	Revision      string        `json:"revision"`
@@ -50,10 +52,13 @@ func (session *storedSession) validPending(turns map[string]bool) bool {
 }
 
 func (session *storedSession) holdTurn(now time.Time) {
-	session.Pending.Order = 0
-	session.Pending.Entry = nil
-	session.Pending.Revision = rand.Text()
+	session.Pending.hold()
 	session.Receipt.finish(taskHeld, now)
+}
+
+func (pending *pendingTurn) hold() {
+	pending.Device, pending.Enrollment = "", ""
+	pending.Entry, pending.Order, pending.Revision = nil, 0, rand.Text()
 }
 
 func (index sessionIndex) holdPending(now time.Time) bool {
@@ -85,8 +90,8 @@ func (index sessionIndex) nextQueued() *storedSession {
 	return first
 }
 
-func (index sessionIndex) enqueue(session *storedSession, pending pendingTurn, entry apikey.Entry, limits DetachedQueuePolicy, now time.Time) error {
-	if err := index.reserveWaiting(session, &pending, entry, limits); err != nil {
+func (index sessionIndex) enqueue(ctx context.Context, session *storedSession, pending pendingTurn, entry apikey.Entry, limits DetachedQueuePolicy, now time.Time) error {
+	if err := index.reserveWaiting(ctx, session, &pending, entry, limits); err != nil {
 		return err
 	}
 
@@ -95,7 +100,7 @@ func (index sessionIndex) enqueue(session *storedSession, pending pendingTurn, e
 	return nil
 }
 
-func (index sessionIndex) reserveWaiting(session *storedSession, pending *pendingTurn, entry apikey.Entry, limits DetachedQueuePolicy) error {
+func (index sessionIndex) reserveWaiting(ctx context.Context, session *storedSession, pending *pendingTurn, entry apikey.Entry, limits DetachedQueuePolicy) error {
 	var total, owned int
 	var last uint64
 	for _, other := range index.Sessions {
@@ -130,6 +135,10 @@ func (index sessionIndex) reserveWaiting(session *storedSession, pending *pendin
 	}
 
 	pending.Order, pending.Entry, pending.Revision = last+1, &entry, rand.Text()
+	if device, ok := ctx.Value(pairedKey{}).(pairedDevice); ok {
+		pending.Device, pending.Enrollment = device.ID, device.enrollment()
+	}
+
 	return nil
 }
 
@@ -150,7 +159,7 @@ func (handler *Handler) pendingSessionTurn(out http.ResponseWriter, req *http.Re
 	id, turn := req.PathValue("id"), req.PathValue("turn")
 	var pending pendingTurn
 	var state taskState
-	err := handler.withSessions(entry, func(index sessionIndex, owner string, now time.Time, policy SessionPolicy) (bool, error) {
+	err := handler.withSessionContext(req.Context(), entry, func(index sessionIndex, owner string, now time.Time, policy SessionPolicy) (bool, error) {
 		session := index.Sessions[id]
 		if session == nil || session.Owner != owner || session.Username != entry.Username ||
 			session.Pending == nil || session.Receipt.ID != turn {
@@ -171,7 +180,7 @@ func (handler *Handler) pendingSessionTurn(out http.ResponseWriter, req *http.Re
 			return false, err
 		}
 
-		return true, index.enqueue(session, pending, entry, *policy.DetachedQueue, now)
+		return true, index.enqueue(req.Context(), session, pending, entry, *policy.DetachedQueue, now)
 	})
 	switch {
 	case errors.Is(err, errPendingChanged):
@@ -268,7 +277,19 @@ func (handler *Handler) dispatchQueued(ctx context.Context) error {
 			}
 
 			chat = session.Conversation
-			if owner == "" || session.Owner != owner || entry.Expired(now) || handler.router.checkAgent(chat, entry.Username) != nil {
+			claimCtx := ctx
+			authorized := owner != "" && session.Owner == owner && !entry.Expired(now)
+			if head.Device != "" || head.Enrollment != "" {
+				device, hub := index.Devices[head.Device], handler.config.control
+				authorized = authorized && device != nil && hub != nil && device.Owner == owner &&
+					device.Key.ID == entry.ID && device.Key.Username == entry.Username &&
+					device.enrollment() == head.Enrollment && hub.permitted(*device)
+				if authorized {
+					claimCtx = context.WithValue(ctx, pairedKey{}, *device)
+				}
+			}
+
+			if !authorized || handler.router.checkAgent(chat, entry.Username) != nil {
 				if session.Pending != nil {
 					session.holdTurn(now)
 				} else {
@@ -286,7 +307,7 @@ func (handler *Handler) dispatchQueued(ctx context.Context) error {
 			}
 
 			var claimErr error
-			flight, claimErr = handler.claimSessionTurn(ctx, entry, chat, turn.ID, head.DraftRevision, true, false)
+			flight, claimErr = handler.claimSessionTurn(claimCtx, entry, chat, turn.ID, head.DraftRevision, true, false)
 			if claimErr != nil {
 				return false, claimErr
 			}

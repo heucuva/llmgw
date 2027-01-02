@@ -15,6 +15,7 @@ import (
 var errDetachedLimit = errors.New("detached session turn capacity reached")
 
 type sessionFlight struct {
+	effort      string
 	live        *liveTurn
 	history     map[string][]planTurn
 	group       []planTurn
@@ -57,7 +58,11 @@ func (handler *Handler) claimSessionTurn(ctx context.Context, entry apikey.Entry
 	if detached {
 		handler.detached++
 		handler.active++
-		ctx = context.WithValue(context.Background(), identityKey{}, entry)
+		detachedCtx := context.WithValue(context.Background(), identityKey{}, entry)
+		if device, ok := ctx.Value(pairedKey{}).(pairedDevice); ok {
+			detachedCtx = context.WithValue(detachedCtx, pairedKey{}, device)
+		}
+		ctx = detachedCtx
 	}
 
 	deadline := time.Now().Add(time.Duration(handler.router.workers.runtime.RequestTimeout))
@@ -157,7 +162,8 @@ func (handler *Handler) completeSessionTurn(flight *sessionFlight, entry apikey.
 	}
 
 	messages := conversationMessages(*chat, user, flight.history, flight.group)
-	answer, status := handler.router.conversationAnswer(flight.ctx, *chat, messages, flight.parentLimit, flight.live)
+	ctx := context.WithValue(flight.ctx, turnUsageKey{}, turn)
+	answer, status := handler.router.conversationAnswer(ctx, *chat, messages, flight.parentLimit, flight.live, flight.effort)
 	if flight.ctx.Err() != nil {
 		return http.StatusRequestTimeout, nil
 	}
@@ -247,7 +253,7 @@ func (handler *Handler) sessionTurnStatus(out http.ResponseWriter, req *http.Req
 	var saved sessionTurn
 	var revision string
 	state := taskRunning
-	err := handler.withSessions(entry, func(index sessionIndex, owner string, now time.Time, policy SessionPolicy) (bool, error) {
+	err := handler.withSessionContext(req.Context(), entry, func(index sessionIndex, owner string, now time.Time, policy SessionPolicy) (bool, error) {
 		session := index.Sessions[id]
 		if session == nil || session.Owner != owner || session.Username != entry.Username {
 			return false, errSessionMissing

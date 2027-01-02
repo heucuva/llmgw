@@ -7,6 +7,82 @@ that can handle a workload. A **member** connects a registration to a pool
 and can override settings just for that pool. Register the same model once
 and reuse its name in several pools to share capacity across them.
 
+## Paired control and daily clients
+
+Both are optional. Merge this example into an existing [encrypted sessions
+profile](sessions.md#enable-sessions) with named listener users. Use distinct
+ports for the primary API, WebChat and control. Restart `serve` after policy
+changes. No separate listener starts in a private CLI gateway.
+
+```yaml
+sessions:
+  idle_ttl: 24h
+  quota_bytes: 16777216
+  max_detached: 2
+  max_control_connections: 4
+  live_replay_bytes: 65536
+  daily:
+    offline_drafts: false
+    interactive_widgets: false
+  webchat:
+    listen: 127.0.0.1:8091
+    code_ttl: 2m
+    grant_ttl: 1h
+    max_codes: 8
+    max_grants: 4
+  control:
+    listen: 127.0.0.1:8092
+    max_devices: 16
+    max_connections: 8
+    invite_ttl: 5m
+    admin_http: false
+    openclaw: false
+    node_commands: [notify]
+listener_access:
+  users:
+    alice: [chat, chat:daily, webchat:login, sessions:read, sessions:write, sessions:live, sessions:detach, control:pair, control:read]
+```
+
+Omit `control` to disable it. `max_devices` is 1-1024, `max_connections`
+is positive and no larger than the device limit, and `invite_ttl` is
+positive and at most 15 minutes. The older `max_control_connections`
+applies to local session streams, not paired control. A non-loopback bind
+requires explicit `certificate` and `private_key` absolute PEM paths.
+`discovery` is an optional short service label for a specific non-loopback
+IPv4 bind. See [deployment](operations.md#control-deployment).
+
+Enable `daily: {}` independently of control for [daily chat](clients.md#daily-chat).
+No scope turns on a disabled module. For steering, also configure
+`detached_queue` with positive `max_followups`, `max_waiting` and
+`max_per_owner` and grant `sessions:steer` and `sessions:queue`.
+For text references configure `sessions.attachments`, grant `attachments:read`
+and `files:route`, and review the file revision before sending.
+
+**Paired model pool.** Enroll the node first with `chat` among `node_commands`.
+Record its public device ID. Register a new model with `remote: true`,
+`base_url: https://node.invalid`, a nonempty `model`, `apis: [chat/completions]`,
+`disable_chat_tools: true` and explicit capacity. Do not attach an account,
+key, native provider protocol, tools or vision. Set `allow_remote: true`.
+Add the registration as the **only** member of one ordinary text pool
+(for example `simple` to enable automatic routing there). Set the route
+under `sessions.control`:
+
+```yaml
+node_commands: [notify, chat]
+node_models:
+  desk_text:
+    device: "<64 lowercase hex characters from the node>"
+    service: desktop
+    users: [alice]
+```
+
+`desk_text` is the new registration name. Each permitted user needs `chat`
+and `nodes:models`. The node's own service selects its fixed local model;
+the URL above is a sentinel, not an HTTP service. Routed chat uses the
+gateway's usual classification, capacity and token accounting. Streaming
+and tool requests are unsupported on this route. Direct node calls, including
+embeddings, are not routed pool inference.
+
 ## Profile files
 
 New profiles default to `llmgw/config.yaml` under your operating system's

@@ -44,6 +44,18 @@ label { display: block; margin: 20px 0 7px; font-weight: 720 }
 #theme input { position: absolute; inset: 0; margin: 0; padding: 0; min-height: 0; height: 100%; opacity: 0; cursor: pointer }
 #theme svg { width: 20px; height: 20px; stroke-width: 2; pointer-events: none }
 #theme label:hover, #theme label:has(:checked) { color: light-dark(#171717, #fff) }
+#daily-panel, #widget-panel { width: min(94vw, 660px); max-height: 90dvh; overflow: auto; overflow-wrap: anywhere }
+#daily-panel .toolbar, #daily-actions, #daily-details, #daily-panel .actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0 }
+#daily-panel .toolbar { justify-content: space-between }
+#daily-panel button { height: auto; min-height: 40px; padding-block: 6px }
+#daily-panel select { padding: 6px; font: inherit }
+#daily-summary meter { width: 40%; accent-color: var(--accent) }
+#daily-result, article details { white-space: pre-wrap; font: 14px/1.6 monospace }
+#daily-result { max-height: 34dvh; overflow: auto }
+summary { cursor: pointer }
+.addition { color: var(--accent) }
+.deletion { color: var(--danger) }
+#widget-view iframe { width: 100%; height: 60dvh; border: 1px solid var(--border) }
 #theme label:has(:checked) { background: light-dark(#fff, #303030); box-shadow: 0 1px 3px #0002 }
 #theme label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px }
 h1 { font-size: 20px; font-weight: 780 }

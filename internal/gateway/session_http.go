@@ -90,6 +90,9 @@ func (handler *Handler) withSessionContext(ctx context.Context, entry apikey.Ent
 	handler.mu.Unlock()
 	return keys.WithOwner(entry, func(owner string) error {
 		return policy.access(store, func(index sessionIndex, now time.Time) (bool, error) {
+			if device, ok := ctx.Value(pairedKey{}).(pairedDevice); ok && (ctx.Err() != nil || device.match(index, owner) != nil) {
+				return false, errDevice
+			}
 			if grant, ok := ctx.Value(webChatKey{}).(webChatGrant); ok && !grant.valid(owner, now) {
 				return false, errWebChatDenied
 			}
@@ -171,7 +174,7 @@ func (handler *Handler) serveSession(out http.ResponseWriter, req *http.Request)
 			return
 		}
 
-		if req.Context().Value(webChatKey{}) != nil && patch != (sessionPatch{Title: patch.Title}) {
+		if req.Context().Value(webChatKey{}) != nil && req.Context().Value(dailyKey{}) == nil && patch != (sessionPatch{Title: patch.Title}) {
 			writeError(out, http.StatusForbidden, "webchat can only set the session title")
 			return
 		}

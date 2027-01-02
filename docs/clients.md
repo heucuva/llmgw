@@ -48,6 +48,141 @@ An explicit choice is remembered for this browser address across sign-outs.
 Selecting System clears the override. The admin console has its own origin
 and preference.
 
+## Daily chat
+
+With [daily access](configuration.md#paired-control-and-daily-clients),
+open **Dashboard** in WebChat or `llmgw cli --session ID`. Use the same
+owner in both clients. No administrator sign-in is needed. `/help` lists
+commands. The existing user interface remains available when daily access
+is disabled.
+
+* Choose an agent and project for a new conversation. `/agents` and
+  `/agent NAME [PROJECT]` do this in the terminal. Use `/side TEXT` to
+  ask on an independent branch. Switch back to the original ID afterwards.
+* Use `/activity`, `/usage`, `/jobs`, `/notifications` and `/approvals`.
+  The dashboard reports only this session's committed messages and token
+  counts when available. `/reasoning low|medium|high|default` sets the
+  terminal preference; use the selector in WebChat. The model must support it.
+* Use `/files`, `/file ID` then `/attach ID REV TEXT` in the terminal.
+  In WebChat preview a private text file and explicitly allow its revision
+  for one message. This may send the contents to a hosted model.
+* `/live TEXT` opts into a detached turn. `/resume ID` reads its available
+  text or committed answer. Use `/cancel ID` in the terminal, `/stop ID`
+  or **Stop turn** in WebChat. During a detached turn use `/steer ID TEXT`,
+  `/queue ID TEXT`, `/stop_and_send ID TEXT` or `/fork ID TEXT`.
+* Use `/share USER`, have a different authorized reviewer `/approve ID` or
+  `/deny ID`, then `/share USER APPROVAL`. Give the recipient the resulting
+  grant for `/shared ID`. `/shares` lists grants and `/unshare USER` revokes
+  one. WebChat provides the same actions on its dashboard.
+
+Assistant text is always readable as text. Fenced `diff` and `diagram`
+blocks offer colored changes and `A -> B` relationships. `chart` takes
+a JSON object of nonnegative values; `widget` takes `title` and `values`.
+If explicitly enabled, a `widget-js` block may define `function update(event)`
+calling `render([["text","Example"],["button","Next"],["rect",0,0,30,20,"#009966"]])`.
+The first event is `start`, then button labels. Review the code before
+launch. There is no navigation, network or chat API. Close to discard it.
+
+## Paired control
+
+On the primary machine, save the following as `grant.json`. Reduce scopes
+as needed. The issuing listener user needs `control:pair` and every
+requested permission. Do not send the listener key to the device.
+
+```json
+{"role":"client","scopes":["control:read","chat:daily","sessions:read","sessions:write","chat"]}
+```
+
+```powershell
+.\llmgw.exe control invite --input grant.json --output invite.json
+.\llmgw.exe control devices
+```
+
+Transfer the private invitation to the intended device. Pair with the
+verified address, then remove the invitation. Use a new identity path and
+a separate passphrase. `--unlock-file` accepts a protected passphrase file
+instead of a terminal prompt. For a private CA, supply `--ca issuer.pem`
+on every connection. Use `--listen` on the **issuing** host for a nondefault
+primary listener. `--address` is the separate WebSocket endpoint.
+
+```powershell
+.\llmgw.exe control discover --address wss://gateway.example:8092
+.\llmgw.exe control pair --address wss://gateway.example:8092 --input invite.json --identity desk.vault
+.\llmgw.exe control call --identity desk.vault --method snapshot
+.\llmgw.exe control watch --identity desk.vault
+.\llmgw.exe cli --session new --identity desk.vault
+```
+
+Without `--address`, `control discover` listens for LAN advertisements
+for seven seconds. Pairing prints the negotiated capabilities. A new
+connection replaces the previous connection for that device; use separate
+identities for concurrent clients. `control call` accepts `--input PARAMS.json`
+and `--id REQUEST_ID`. It prints the ID to stderr and JSON to stdout. After
+interruption reconnect and inspect the snapshot, not a blind repeat.
+To revoke, provide `{"id":"DEVICE_ID"}` to `control revoke --input revoke.json`
+on the original host. See [credential lifecycle](security.md#device-credentials).
+
+Native protocol 1 uses text JSON request frames (`type:req`, `id`, `method`,
+`params`), `res` replies with `ok` and `payload` or `error`, and sequenced
+`event` frames. Sign `connect.challenge` in `connect` before any other
+request. The gateway returns `hello-ok` with `auth`, `features`, `snapshot`
+and `policy`. Discover available methods there. Use `snapshot` after
+`snapshot.changed` or a gap. Ticks are every two seconds; limits are four
+concurrent operations, 16 KiB for connection setup and 4 MiB per later frame.
+Read-only discovery is also available at `GET /.well-known/llmgw`.
+
+**OpenClaw compatibility is limited.** With `openclaw: true`, use an
+`operator` invitation with `["operator.read"]` under `control:read`.
+The tested `@openclaw/gateway-client` **2026.12.25** CLI fixture uses
+protocol 4 exactly, empty caps, a V3 signed device challenge and the
+one-time token. Reconnect with the same identity and no invitation.
+The only advertised RPCs are `health` (`{"ok":true}`) and `system-presence`
+(`[]`, no other devices disclosed); the event is `tick`. This is not an
+OpenClaw chat, admin, node, hosted login or relay implementation.
+
+## Outbound nodes
+
+Add only the required commands to the gateway allowlist and issue a
+`node` invitation, for example:
+
+```json
+{"role":"node","scopes":["nodes:host","nodes:notify","nodes:files","nodes:models"],"commands":["notify","file.get","file.put","chat","embed"]}
+```
+
+Pair as above. Prepare a **dedicated empty directory**, outside personal,
+project and credential directories. Define only local services you trust
+in a device-side policy, for example:
+
+```json
+{"exchange":"C:\\NodeExchange","desktop":false,"services":{
+  "desktop":{"command":"chat","url":"http://127.0.0.1:8000/v1/chat/completions","model":"local-text"},
+  "vectors":{"command":"embed","url":"http://127.0.0.1:8000/v1/embeddings","model":"local-embed"}
+}}
+```
+
+Run `llmgw node host --identity node.vault --policy node.json` in a local
+terminal. Use `allow ID` or `deny ID` per request. `--grant notify,embed`
+preapproves just those commands for this connection. `off COMMAND` withdraws
+permission and stops pending work; `stop` ends the run. A new run starts
+fresh. Notifications are printable text up to 1,024 bytes. `desktop:true`
+selects optional Windows session notifications instead of terminal display.
+
+From a separately paired client with matching `nodes:*` scopes use
+`control call --identity client.vault --method node.notify --input call.json`
+with `{"device":"ID","text":"Build ready"}`. Use the same `device` for:
+
+| Method | Additional fields |
+| --- | --- |
+| `node.file.put` | `name` (single filename), `data` (base64, 1 byte through 2 MiB decoded) |
+| `node.file.get` | `name`; returns base64 `data` |
+| `node.chat` | `service`, `request` containing nonstreaming text `messages` |
+| `node.embed` | `service`, `request` containing one string `input` |
+
+Direct calls require the same owner. No paths, links, directory browsing,
+overwriting, endpoint selection or arbitrary commands. Only a dedicated
+[configured pool](configuration.md#paired-control-and-daily-clients) can
+route text across owners. A missing or denying node is never replaced.
+
 ## Terminal
 
 Run these commands from the release directory. PowerShell examples use

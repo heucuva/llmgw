@@ -52,6 +52,9 @@ func (target Endpoint) post(ctx context.Context, api string, payload any) (*http
 		return nil, err
 	}
 
+	if target.node != nil {
+		return target.nodeChat(ctx, api, data)
+	}
 	if target.managed != nil {
 		if err := target.beginRequest(); err != nil {
 			return nil, err
@@ -304,6 +307,7 @@ type Handler struct {
 }
 
 func (handler *Handler) Close() error {
+	handler.config.control.stop()
 	handler.stopMedia()
 	handler.stopReports()
 	handler.coding.close()
@@ -390,6 +394,9 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 	}
 
 	config.runtimes = config.newRuntimeFleet()
+	if config.Sessions != nil && config.Sessions.Control != nil {
+		config.control = newControlHub(*config.Sessions.Control)
+	}
 	slots, err := config.extensionSlots()
 	if err != nil {
 		return nil, err
@@ -421,6 +428,9 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 	api.history.capacity = api.workers.runtime.HistoryPrefixes
 	mux := http.NewServeMux()
 	handler := &Handler{Handler: mux, router: api, config: config.WithPools()}
+	if config.control != nil {
+		config.control.handler = handler
+	}
 	handler.runtimes = config.runtimes
 	serveModels := func(out http.ResponseWriter, req *http.Request) {
 		entry := api.logLookup(req, "models")
@@ -577,6 +587,12 @@ func NewWithOptions(config Config, options Options) (*Handler, error) {
 				register("POST /v1/media/{action}", scopeMediaRead, handler.serveMedia)
 			}
 			handler.registerConversationRoutes(register)
+			if config.control != nil {
+				register("POST /v1/control/{action}", scopeControlPair, handler.localControl)
+			}
+			if config.Sessions.Daily != nil {
+				register("POST /v1/daily/{action}", scopeDaily, handler.dailyRequest)
+			}
 			if config.ListenerAccess.Identity != nil {
 				handler.identity = newIdentityRuntime(config)
 				handler.registerIdentity(register)

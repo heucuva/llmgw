@@ -677,6 +677,46 @@ func TestInferenceWorkflows(t *testing.T) {
 	}
 }
 
+func TestSetupOnboarding(t *testing.T) {
+	config := gateway.DefaultConfig()
+	calls := 0
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`)
+	}))
+	defer worker.Close()
+	config.Model(gateway.DefaultName).BaseURL = worker.URL
+	h, err := gateway.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	web, key := New(testHost, filepath.Join(t.TempDir(), "profile.yaml"), h, nil, nil, time.ParseDuration)
+	request := func(method, token, body string, want int) string {
+		t.Helper()
+		req := httptest.NewRequest(method, "http://"+testHost+"/api/onboarding", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		out := httptest.NewRecorder()
+		web.ServeHTTP(out, req)
+		if out.Code != want {
+			t.Fatalf("onboarding %d: %s", out.Code, out.Body.String())
+		}
+		return out.Body.String()
+	}
+	request("GET", "ordinary", "", 401)
+	var report gateway.Onboarding
+	data := request("GET", key, "", 200)
+	if strings.Contains(data, worker.URL) || json.Unmarshal([]byte(data), &report) != nil || report.Revision == "" {
+		t.Fatal("invalid checklist")
+	}
+	request("POST", key, `{"model":"local","reviewed":true,"revision":"stale"}`, 409)
+	request("POST", key, `{"model":"local"}`, 400)
+	request("POST", key, `{"model":"local","reviewed":true,"revision":"`+report.Revision+`"}`, 200)
+	if calls != 1 {
+		t.Fatalf("unexpected provider calls: %d", calls)
+	}
+}
+
 func TestConsoleChatWorkflow(t *testing.T) {
 	const conversation = `{"inputs":{"tier":"high"},"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"previous"},{"role":"user","content":"follow up"}]}`
 	model := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {

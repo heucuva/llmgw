@@ -206,6 +206,11 @@ func (assistant *AssistantStore) Backup(limit int64, destination string, validat
 }
 
 func (assistant *AssistantStore) Restore(limit int64, source, revision, rollback string, validate func([]byte) error) (string, bool, error) {
+	return assistant.RestoreFiltered(limit, source, revision, rollback, func(data []byte) ([]byte, error) { return nil, validate(data) })
+}
+
+// RestoreFiltered can omit non-transferable grants before atomically replacing the live state.
+func (assistant *AssistantStore) RestoreFiltered(limit int64, source, revision, rollback string, validate func([]byte) ([]byte, error)) (string, bool, error) {
 	if revision != "" {
 		lock, err := assistant.LockSessions()
 		if err != nil {
@@ -229,7 +234,9 @@ func (assistant *AssistantStore) Restore(limit int64, source, revision, rollback
 		}
 
 		defer clear(plain)
-		if err := validate(plain); err != nil {
+		filtered, err := validate(plain)
+		defer clear(filtered)
+		if err != nil {
 			return err
 		}
 
@@ -268,6 +275,9 @@ func (assistant *AssistantStore) Restore(limit int64, source, revision, rollback
 			}
 		}
 
+		if filtered != nil {
+			return config.writeSnapshot(box, limit, filtered, replace)
+		}
 		return config.atomicWrite(config.AssistantStatePath(), sealed, replace)
 	})
 	return preview, replace, err

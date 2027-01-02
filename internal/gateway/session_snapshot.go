@@ -109,7 +109,7 @@ func (handler *Handler) shareSession(out http.ResponseWriter, req *http.Request)
 	var result any
 	var err error
 	if req.Method != http.MethodPost {
-		err = handler.withSessions(entry, func(index sessionIndex, owner string, now time.Time, policy SessionPolicy) (bool, error) {
+		err = handler.withSessionContext(req.Context(), entry, func(index sessionIndex, owner string, now time.Time, policy SessionPolicy) (bool, error) {
 			session := index.Sessions[id]
 			if session == nil || session.Owner != owner || session.Username != entry.Username {
 				return false, errSessionMissing
@@ -133,6 +133,12 @@ func (handler *Handler) shareSession(out http.ResponseWriter, req *http.Request)
 		policy := *handler.config.Sessions
 		err = options.Keys.WithSharingOwners(entry, recipient, func(owner, reader string, entries []apikey.Entry) error {
 			return policy.access(options.Assistant, func(index sessionIndex, now time.Time) (bool, error) {
+				if device, ok := req.Context().Value(pairedKey{}).(pairedDevice); ok && (req.Context().Err() != nil || device.match(index, owner) != nil) {
+					return false, errDevice
+				}
+				if grant, ok := req.Context().Value(webChatKey{}).(webChatGrant); ok && !grant.valid(owner, now) {
+					return false, errWebChatDenied
+				}
 				session := index.Sessions[id]
 				if session == nil || session.Owner != owner || session.Username != entry.Username || reader == "" {
 					return false, errSessionMissing

@@ -180,6 +180,9 @@ func (handler *Handler) beginDrain(revision string) <-chan struct{} {
 	handler.change.State = "draining"
 	handler.drained = make(chan struct{})
 	handler.coding.drain()
+	if hub := handler.config.control; hub != nil {
+		hub.disconnect("")
+	}
 	for _, cancel := range handler.media.live {
 		cancel()
 	}
@@ -314,6 +317,7 @@ func (handler *Handler) replace(next Config, services map[string]*npu.Service) e
 
 	next.runtimes = handler.runtimes
 	next.extensions = handler.config.extensions
+	next.control = handler.config.control
 	workers, err := configuredPool(next, services)
 	if err != nil {
 		return err

@@ -68,6 +68,10 @@ func (handler *Handler) WebChat(assets http.Handler) http.Handler {
 	permissions := handler.router.permissions
 	api := http.NewServeMux()
 	apps := handler.config.MCP != nil
+	daily := handler.config.Sessions.Daily != nil
+	if daily {
+		api.HandleFunc("POST /v1/daily/{action}", permissions.require(scopeDaily, handler.dailyRequest))
+	}
 	media := handler.config.Sessions.Media != nil
 	if media {
 		api.HandleFunc("POST /v1/media/{action}", permissions.require(scopeMediaRead, handler.serveMedia))
@@ -104,8 +108,17 @@ func (handler *Handler) WebChat(assets http.Handler) http.Handler {
 			return
 		}
 
-		if apps && read && req.URL.Path == "/" {
+		widgets := daily && handler.config.Sessions.Daily.Widgets
+		if (apps || widgets) && read && req.URL.Path == "/" {
 			out.Header().Set("Content-Security-Policy", out.Header().Get("Content-Security-Policy")+"; frame-src 'self'")
+		}
+		if read && req.URL.Path == "/widget-host" {
+			if !widgets {
+				http.NotFound(out, req)
+				return
+			}
+			out.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; worker-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts")
+			out.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), clipboard-read=(), clipboard-write=(), display-capture=()")
 		}
 		if apps && read && req.URL.Path == "/app-host" {
 			out.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts")
@@ -195,6 +208,7 @@ addEventListener("message", function start(e) {
 		if login {
 			out.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(out).Encode(map[string]any{"grant": token, "expires_at": grant.expires,
+				"daily": daily && permissions.allows(grant.entry.Username, scopeDaily),
 				"media": media && permissions.allows(grant.entry.Username, scopeMediaRead),
 				"apps":  apps && permissions.allows(grant.entry.Username, scopeMCPApp) && permissions.allows(grant.entry.Username, scopeMCPConnect) && permissions.allows(grant.entry.Username, scopeMCPRead)})
 			return

@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log"
@@ -445,7 +446,7 @@ func (application *app) runOnce(cmd *cobra.Command, startChat func(*conversation
 	}
 	defer server.Close()
 	servers := []*http.Server{server}
-	done := make(chan error, 2)
+	done := make(chan error, 3)
 	var profiles *gateway.Profiles
 	if startChat == nil {
 		profiles = session.monitorProfile(cmd, application.path, handler)
@@ -463,6 +464,34 @@ func (application *app) runOnce(cmd *cobra.Command, startChat func(*conversation
 			session.admin.Attach(config, handler, profiles, options.Keys)
 			defer session.admin.Detach("stopping")
 		}
+	}
+
+	if startChat == nil && config.Sessions != nil && config.Sessions.Control != nil {
+		p := config.Sessions.Control
+		address, err := net.Listen("tcp", p.Listen)
+		if err != nil {
+			return fmt.Errorf("control listener: %w", err)
+		}
+		defer address.Close()
+		control := &http.Server{Handler: handler.Control(profiles), BaseContext: server.BaseContext, MaxHeaderBytes: server.MaxHeaderBytes,
+			ReadHeaderTimeout: server.ReadHeaderTimeout, ReadTimeout: server.ReadTimeout, IdleTimeout: server.IdleTimeout, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13}}
+		defer control.Close()
+		servers = append(servers, control)
+		if p.Discovery != "" {
+			stop, err := announceControl(lifetime, p)
+			if err != nil {
+				return err
+			}
+			defer stop()
+		}
+		go func() {
+			if p.Certificate != "" {
+				done <- control.ServeTLS(address, p.Certificate, p.PrivateKey)
+				return
+			}
+			done <- control.Serve(address)
+		}()
+		fmt.Fprintln(cmd.ErrOrStderr(), "Paired control:", p.Listen)
 	}
 
 	if startChat == nil && config.Sessions != nil && config.Sessions.WebChat != nil {

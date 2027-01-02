@@ -94,6 +94,7 @@ func (application *app) root() *cobra.Command {
 	root.AddCommand(webChatCommand())
 	root.AddCommand(application.acp())
 	root.AddCommand(mediaCommand(false), mediaCommand(true))
+	root.AddCommand(controlCommand(), nodeCommand())
 	root.AddCommand(application.setup(), application.cli(), application.serve(), application.status(), application.cache(), npuCommand())
 	application.workflowCommands(root)
 	rootCommands.addTo(root)

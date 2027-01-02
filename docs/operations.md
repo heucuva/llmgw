@@ -2,6 +2,46 @@
 
 [Home](../README.md) | [Status](#watch-routing-and-performance) | [Costs](#estimated-costs) | [Console](#local-web-console) | [Cache](#browse-cached-files) | [Reload](#reloading-profiles) | [Logs](#routing-logs) | [Troubleshooting](#troubleshooting)
 
+## Control deployment
+
+Keep the primary API, WebChat and administrator console local. Only expose
+the optional [control listener](configuration.md#paired-control-and-daily-clients).
+Start with a separate loopback port. Validate the deployment with
+`llmgw diagnostics onboarding PROFILE` (offline JSON), then open **Activity >
+Setup and connector health** as an administrator. Refresh the checklist to
+see provider account readiness, live connector grants and node presence.
+**Verify Chat** and `llmgw models --probe NAME --capability chat` send real
+requests that may cost money. Guided setup offers private clients, agent
+templates and pairing guidance under advanced policies. Initialize new
+vaults separately; never paste credentials into setup answers.
+
+* **SSH:** forward a local loopback port to the remote loopback control
+  listener, for example `ssh -N -L 127.0.0.1:18092:127.0.0.1:8092 host`.
+  Pair to `ws://127.0.0.1:18092` and keep that forwarding active.
+* **Direct TLS or tailnet:** bind a specific interface address, configure
+  the server PEM chain and matching private key, and restrict inbound access
+  with firewall or tailnet ACLs. Use `wss://` with a certificate matching the
+  name or IP; the native client requires TLS 1.3. Trust private issuers via
+  `--ca`. Do not disable verification.
+* **Reverse proxy:** terminate TLS on a restricted host, forward only the
+  designated control routes to a loopback backend on the same machine, and
+  support the HTTP/1.1 WebSocket upgrade. Disable retries, buffering, caching
+  and body logging. Preserve browser Origin headers for rejection. Set idle
+  timeouts above the heartbeat interval. Never proxy the other listeners.
+* **LAN:** opt in with `discovery: workstation` to send short-lived
+  `_llmgw._tcp.local.` DNS-SD announcements to IPv4 multicast port 5353.
+  Advertised addresses are untrusted hints, not enrollment authority.
+
+Use a separate `admin` device with `control:admin` and optionally
+`control:reload`. `control call --method ...` supports `health`, `snapshot`,
+`usage.get`, `config.get`, `devices.list`, `devices.revoke` and, with reload
+authority, `config.reload`. Add `--http` only when `admin_http` is enabled.
+It uses a single-use `/challenge` and a signature bound to the entire `/rpc`
+request. Review the pending local changes from `config.get` and send
+`{"reviewed":true,"revision":"EXACT_REVISION"}` preserving the complete
+revision string. Reload drains connections. Reconnect to verify the outcome.
+There is no remote profile upload, key issuance, raw configuration or shell.
+
 ## Watch routing and performance
 
 Start `serve` in one terminal. In another, use `status` for a snapshot,

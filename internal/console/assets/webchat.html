@@ -48,6 +48,7 @@
     <section id="chat" aria-label="Selected conversation">
       <div class="toolbar">
         <div><h1 id="title">Private chat</h1><p id="detail"></p></div>
+        <button id="daily" hidden>Dashboard</button>
         <button id="refresh" aria-label="Refresh" title="Refresh"><i data-lucide="refresh-cw"></i></button>
       </div>
       <div id="messages" role="log" tabindex="0" aria-label="Messages"></div>
@@ -70,6 +71,21 @@
       </footer>
     </section>
   </main>
+  <dialog id="daily-panel" aria-labelledby="daily-title">
+    <div class="toolbar"><h2 id="daily-title">Session dashboard</h2><button id="daily-close">Close</button></div>
+    <p id="daily-status" role="status"></p>
+    <div id="daily-summary"></div>
+    <div id="daily-actions"></div>
+    <pre id="daily-result" tabindex="0"></pre>
+    <div id="daily-details"></div>
+    <details id="daily-offline" hidden>
+      <summary>Encrypted draft on this browser</summary>
+      <p>Independent of the server draft. Use a separate passphrase. Signing out leaves only the encrypted copy.</p>
+      <label>Draft passphrase <input id="draft-pass" type="password" autocomplete="new-password"></label>
+      <div class="actions"><button id="local-save">Encrypt message</button><button id="local-open">Recover</button><button id="local-clear">Remove</button></div>
+    </details>
+  </dialog>
+  <dialog id="widget-panel" aria-label="Isolated widget"><button id="widget-close">Close widget</button><div id="widget-view"></div></dialog>
   <dialog id="media-panel" aria-labelledby="media-title">
     <div class="toolbar">
       <h2 id="media-title">Private media</h2>
